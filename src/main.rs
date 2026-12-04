@@ -1,39 +1,17 @@
-use gpui_kit::component::{
-    button::{Button, ButtonVariants},
-    label::Label,
-};
+mod session;
+mod wings_app;
+
 use gpui_kit::*;
-
-struct HelloWorld;
-
-impl Render for HelloWorld {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(Label::new("Hello, World!"))
-            .child(
-                Button::new("hello")
-                    .primary()
-                    .label("Click me")
-                    .on_click(|_, _, _| println!("Clicked!")),
-            )
-    }
-}
+use wings_app::WingsApp;
 
 fn main() {
-    application()
-        .with_assets(assets::Assets)
-        .run(|cx| {
-            init(cx);
+    application().with_assets(assets::Assets).run(|cx| {
+        init(cx);
+        wings_app::bind_keys(cx);
 
-            open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| HelloWorld)
-            })
-            .expect("Failed to open window");
-        });
+        open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| WingsApp::new(window, cx))
+        })
+        .expect("Failed to open Wings window");
+    });
 }
