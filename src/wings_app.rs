@@ -1,7 +1,7 @@
 use gpui_kit::component::{ActiveTheme, Disableable, button::Button};
 use gpui_kit::*;
 
-use crate::session::{Session, SessionId};
+use crate::session::{Session, SessionConfig, SessionId};
 
 actions!(
     wings,
@@ -29,7 +29,10 @@ impl WingsApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let session = Session::new(1);
+        let session = Session::new(
+            "Session 1",
+            SessionConfig::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
+        );
         let active = Some(session.id());
         Self {
             sessions: vec![session],
@@ -46,11 +49,14 @@ impl WingsApp {
     }
 
     fn new_session(&mut self, _: &NewSession, _: &mut Window, cx: &mut Context<Self>) {
-        let session = Session::new(self.next_sequence);
+        let session = Session::new(
+            format!("Session {}", self.next_sequence),
+            SessionConfig::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
+        );
         self.next_sequence = self
             .next_sequence
             .checked_add(1)
-            .expect("Session IDs exhausted");
+            .expect("Session name sequence exhausted");
         self.active = Some(session.id());
         self.sessions.push(session);
         cx.notify();
