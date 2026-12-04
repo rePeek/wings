@@ -5,10 +5,11 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = "0.12.0"
+wings-session = { path = "crates/wings-session" }
 
 [dev-dependencies]
 gpui-kit = { version = "0.12.0", features = ["test-support"] }
 
 [workspace]
-members = ["crates/wings-llm"]
+members = ["crates/wings-llm", "crates/wings-session"]
 resolver = "2"
