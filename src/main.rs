@@ -1,4 +1,3 @@
-mod session;
 mod wings_app;
 
 use gpui_kit::*;

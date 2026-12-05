@@ -1,7 +1,7 @@
 use gpui_kit::component::{ActiveTheme, Disableable, button::Button};
 use gpui_kit::*;
 
-use crate::session::{Session, SessionConfig, SessionId};
+use wings_session::{Session, SessionConfig, SessionId};
 
 actions!(
     wings,
@@ -42,7 +42,7 @@ impl WingsApp {
         }
     }
 
-    fn active_ix(&self) -> Option<usize> {
+    fn active_index(&self) -> Option<usize> {
         self.sessions
             .iter()
             .position(|session| Some(session.id()) == self.active)
@@ -63,19 +63,19 @@ impl WingsApp {
     }
 
     fn next_session(&mut self, _: &NextSession, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.active_ix() {
-            self.activate((ix + 1) % self.sessions.len(), cx);
+        if let Some(index) = self.active_index() {
+            self.activate((index + 1) % self.sessions.len(), cx);
         }
     }
 
     fn previous_session(&mut self, _: &PreviousSession, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.active_ix() {
-            self.activate((ix + self.sessions.len() - 1) % self.sessions.len(), cx);
+        if let Some(index) = self.active_index() {
+            self.activate((index + self.sessions.len() - 1) % self.sessions.len(), cx);
         }
     }
 
-    fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let id = self.sessions[ix].id();
+    fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.sessions[index].id();
         if self.active != Some(id) {
             self.active = Some(id);
             cx.notify();
@@ -83,11 +83,13 @@ impl WingsApp {
     }
 
     fn close_session(&mut self, _: &CloseSession, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.active_ix() else { return };
-        self.sessions.remove(ix);
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        self.sessions.remove(index);
         self.active = self
             .sessions
-            .get(ix.min(self.sessions.len().saturating_sub(1)))
+            .get(index.min(self.sessions.len().saturating_sub(1)))
             .map(Session::id);
         // Closing a focused button must not leave shortcuts without a focus path.
         self.focus_handle.focus(window, cx);
@@ -98,8 +100,8 @@ impl WingsApp {
 impl Render for WingsApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self
-            .active_ix()
-            .map_or("No active session", |ix| self.sessions[ix].name());
+            .active_index()
+            .map_or("No active session", |index| self.sessions[index].name());
         div()
             .key_context("WingsApp")
             .track_focus(&self.focus_handle)
@@ -198,11 +200,11 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-tab", cx))
             .unwrap();
-        cx.update(|cx| assert_eq!(app.read(cx).active_ix(), Some(2)));
+        cx.update(|cx| assert_eq!(app.read(cx).active_index(), Some(2)));
         for expected in [Some(1), Some(0), None, None] {
             cx.update_window(handle, |_, window, cx| window.press("ctrl-w", cx))
                 .unwrap();
-            cx.update(|cx| assert_eq!(app.read(cx).active_ix(), expected));
+            cx.update(|cx| assert_eq!(app.read(cx).active_index(), expected));
         }
         for key in ["ctrl-tab", "ctrl-shift-tab", "ctrl-n"] {
             cx.update_window(handle, |_, window, cx| window.press(key, cx))
@@ -241,7 +243,7 @@ mod tests {
         cx.update(|cx| {
             let app = app.read(cx);
             assert_eq!(app.sessions.len(), 2);
-            assert_eq!(app.active_ix(), Some(1));
+            assert_eq!(app.active_index(), Some(1));
             assert_eq!(app.sessions[1].name(), "Session 3");
         });
     }
@@ -263,7 +265,7 @@ mod tests {
             window.press("ctrl-shift-tab", cx);
         })
         .unwrap();
-        cx.update(|cx| assert_eq!(app.read(cx).active_ix(), Some(0)));
+        cx.update(|cx| assert_eq!(app.read(cx).active_index(), Some(0)));
         cx.update_window(handle, |_, window, cx| window.click("close-session", cx))
             .unwrap();
         cx.run_until_parked();
@@ -284,7 +286,7 @@ mod tests {
             .unwrap();
         cx.update(|cx| {
             let app = app.read(cx);
-            assert_eq!(app.active_ix(), Some(0));
+            assert_eq!(app.active_index(), Some(0));
             assert_eq!(app.sessions[0].name(), "Session 2");
         });
     }
