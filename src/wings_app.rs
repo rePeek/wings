@@ -1,16 +1,26 @@
 use gpui_kit::component::{ActiveTheme, Disableable, button::Button};
 use gpui_kit::*;
 
+use crate::view::session::SessionView;
+use std::collections::HashMap;
+use wings::session_import::{self, SessionFormat};
 use wings_session::{Session, SessionConfig, SessionId};
 
 actions!(
     wings,
-    [NewSession, NextSession, PreviousSession, CloseSession]
+    [
+        NewSession,
+        NextSession,
+        PreviousSession,
+        CloseSession,
+        ImportSession
+    ]
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewSession, Some("WingsApp")),
+        KeyBinding::new("ctrl-o", ImportSession, Some("WingsApp")),
         KeyBinding::new("ctrl-tab", NextSession, Some("WingsApp")),
         KeyBinding::new("ctrl-shift-tab", PreviousSession, Some("WingsApp")),
         KeyBinding::new("ctrl-w", CloseSession, Some("WingsApp")),
@@ -23,6 +33,9 @@ pub(crate) struct WingsApp {
     active: Option<SessionId>,
     next_sequence: u64,
     focus_handle: FocusHandle,
+    views: HashMap<SessionId, Entity<SessionView>>,
+    importing: bool,
+    import_error: Option<String>,
 }
 
 impl WingsApp {
@@ -34,11 +47,16 @@ impl WingsApp {
             SessionConfig::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
         );
         let active = Some(session.id());
+        let view = cx.new(|cx| SessionView::new(&session, cx));
+        let views = HashMap::from([(session.id(), view)]);
         Self {
             sessions: vec![session],
             active,
             next_sequence: 2,
             focus_handle,
+            views,
+            importing: false,
+            import_error: None,
         }
     }
 
@@ -46,6 +64,79 @@ impl WingsApp {
         self.sessions
             .iter()
             .position(|session| Some(session.id()) == self.active)
+    }
+
+    fn add_session(&mut self, session: Session, cx: &mut Context<Self>) {
+        let id = session.id();
+        if self.sessions.iter().any(|existing| existing.id() == id) {
+            self.active = Some(id);
+        } else {
+            self.views
+                .insert(id, cx.new(|cx| SessionView::new(&session, cx)));
+            self.sessions.push(session);
+            self.active = Some(id);
+        }
+        cx.notify();
+    }
+
+    fn import_session(&mut self, _: &ImportSession, window: &mut Window, cx: &mut Context<Self>) {
+        if self.importing {
+            return;
+        }
+        self.importing = true;
+        self.import_error = None;
+        cx.notify();
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Pi JSONL or Wings JSON".into()),
+        });
+        cx.spawn_in(window, async move |owner, cx| {
+            let result = match prompt.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        Some(
+                            cx.background_spawn(async move {
+                                let format = match path.extension().and_then(|s| s.to_str()) {
+                                    Some(extension) if extension.eq_ignore_ascii_case("jsonl") => {
+                                        SessionFormat::Pi
+                                    }
+                                    Some(extension) if extension.eq_ignore_ascii_case("json") => {
+                                        SessionFormat::Wings
+                                    }
+                                    _ => {
+                                        return Err("Choose a .jsonl (Pi) or .json (Wings) file."
+                                            .to_owned());
+                                    }
+                                };
+                                session_import::import(path, format)
+                                    .map_err(|error| error.to_string())
+                            })
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => Some(Err(error.to_string())),
+                Err(error) => Some(Err(error.to_string())),
+            };
+            let _ = owner.update_in(cx, |this, window, cx| {
+                this.importing = false;
+                match result {
+                    Some(Ok(session)) => this.add_session(session, cx),
+                    Some(Err(error)) => {
+                        this.import_error = Some(format!("Couldn’t open session. {error}"))
+                    }
+                    None => {}
+                }
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn new_session(&mut self, _: &NewSession, _: &mut Window, cx: &mut Context<Self>) {
@@ -57,9 +148,7 @@ impl WingsApp {
             .next_sequence
             .checked_add(1)
             .expect("Session name sequence exhausted");
-        self.active = Some(session.id());
-        self.sessions.push(session);
-        cx.notify();
+        self.add_session(session, cx);
     }
 
     fn next_session(&mut self, _: &NextSession, _: &mut Window, cx: &mut Context<Self>) {
@@ -86,7 +175,8 @@ impl WingsApp {
         let Some(index) = self.active_index() else {
             return;
         };
-        self.sessions.remove(index);
+        let removed = self.sessions.remove(index);
+        self.views.remove(&removed.id());
         self.active = self
             .sessions
             .get(index.min(self.sessions.len().saturating_sub(1)))
@@ -109,6 +199,7 @@ impl Render for WingsApp {
             .on_action(cx.listener(Self::next_session))
             .on_action(cx.listener(Self::previous_session))
             .on_action(cx.listener(Self::close_session))
+            .on_action(cx.listener(Self::import_session))
             .flex()
             .flex_col()
             .size_full()
@@ -128,6 +219,8 @@ impl Render for WingsApp {
                     .flex()
                     .flex_wrap()
                     .gap_2()
+                    .child(Button::new("import-session").label(if self.importing { "Opening session…" } else { "Open session…" })
+                        .disabled(self.importing).on_click(|_, window, cx| window.dispatch_action(Box::new(ImportSession), cx)))
                     .child(
                         Button::new("new-session").label("New session").on_click(
                             |_, window, cx| window.dispatch_action(Box::new(NewSession), cx),
@@ -158,12 +251,15 @@ impl Render for WingsApp {
                             }),
                     ),
             )
+            .children(self.import_error.as_ref().map(|error| div().text_sm().text_color(cx.theme().danger).child(error.clone())))
+            .child(div().flex_1().min_h_0().w_full().children(self.active.and_then(|id| self.views.get(&id).cloned())))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Session viewer · Readonly"))
             .child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        "Ctrl+N: new · Ctrl+Tab: next · Ctrl+Shift+Tab: previous · Ctrl+W: close",
+                        "Ctrl+O: open · Ctrl+N: new · Ctrl+Tab: next · Ctrl+Shift+Tab: previous · Ctrl+W: close",
                     ),
             )
     }
@@ -288,6 +384,75 @@ mod tests {
             let app = app.read(cx);
             assert_eq!(app.active_index(), Some(0));
             assert_eq!(app.sessions[0].name(), "Session 2");
+        });
+    }
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::{WingsApp, bind_keys};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+
+    #[gpui_kit::test]
+    fn opens_files_switches_sessions_and_recovers_from_failure(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        std::fs::write(&path, concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"test\",\"timestamp\":\"time\",\"cwd\":\"/synthetic\"}\n",
+            "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"timestamp\":\"time\",\"message\":{\"role\":\"user\",\"content\":\"Hello viewer\"}}\n"
+        )).unwrap();
+        let (handle, app) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| WingsApp::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files);
+            Some(vec![path.clone()])
+        });
+        cx.run_until_parked();
+        let imported = cx.update(|cx| {
+            let app = app.read(cx);
+            assert!(!app.importing);
+            assert!(app.import_error.is_none(), "{:?}", app.import_error);
+            assert_eq!(app.sessions.len(), 2);
+            assert_eq!(app.sessions[1].name(), "Hello viewer");
+            assert_eq!(app.sessions[1].history_path().unwrap().len(), 1);
+            app.active.unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-tab", cx))
+            .unwrap();
+        cx.update(|cx| assert_ne!(app.read(cx).active, Some(imported)));
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-tab", cx))
+            .unwrap();
+        cx.update(|cx| assert_eq!(app.read(cx).active, Some(imported)));
+        cx.update_window(handle, |_, window, cx| window.click("import-session", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        cx.update(|cx| assert!(!app.read(cx).importing));
+        let bad = dir.path().join("broken.json");
+        std::fs::write(&bad, "{").unwrap();
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| Some(vec![bad]));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = app.read(cx);
+            assert!(app.import_error.is_some());
+            assert_eq!(app.active, Some(imported));
+            assert_eq!(app.sessions.len(), 2);
         });
     }
 }

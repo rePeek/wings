@@ -1,3 +1,4 @@
+mod view;
 mod wings_app;
 
 use gpui_kit::*;
