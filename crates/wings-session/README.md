@@ -4,51 +4,69 @@ Pure Rust session data and append-only history. No GPUI, Pi RPC, process executi
 or dependency on wings-llm. The application owns when to save and load.
 
 ```rust
-use wings_session::{Session, SessionConfig, EntryKind, Message};
+use wings_session::{Session, SessionConfig};
 use serde_json::json;
-
 let mut session = Session::new("Example", SessionConfig::new("/project"));
-let data = json!({"content": [{"type": "text", "text": "Hello"}]}).as_object().unwrap().clone();
-let first = session.append(EntryKind::Message(Message::new("user", data)?))?;
-session.append(EntryKind::ThinkingLevelChange("high".into()))?;
+let data = json!({"message":{"role":"user","content":[{"type":"text","text":"Hello"}]}})
+    .as_object().unwrap().clone();
+let first = session.append("message", data)?;
+session.append("thinking_level_change", json!({"thinkingLevel":"high"}).as_object().unwrap().clone())?;
 session.set_head(Some(first))?;
 assert_eq!(session.history_path()?.len(), 1);
-assert_eq!(session.entries().len(), 2); // Moving head never deletes history.
+assert_eq!(session.entries().len(), 2);
 # Ok::<(), wings_session::Error>(())
 ```
 
-## Identity and ownership
+## Session and history
 
-Session IDs are persisted UUIDs. Entry IDs are string identities: newly generated
-IDs use UUIDs, while short imported IDs can be represented without conversion.
-Names are mutable display data, not identities. The Session owns immutable Entry
-records and an explicit optional head. Only metadata/config/head can be replaced.
-There is no Runtime, Entity, execution state or persisted Turn abstraction.
+Session owns its Wings UUID, mutable display name, creation time, configuration,
+immutable entries, explicit head and optional original import header (`source`).
+Imported session IDs remain in that header; imports allocate a new Wings UUID.
+Source is data only and never participates in history operations.
 
-Appending automatically parents a new record to the head. append_entry accepts
-an explicit identity/parent for later import work, but the parent must already
-exist. Duplicate IDs, missing parents, forward references and invalid heads are
-rejected before mutation. Multiple roots are allowed (append after clearing head).
-This is a topologically ordered append-only tree, not a multi-parent DAG.
-Deserialization validates the same graph invariants before returning a Session.
+Append parents a new entry to the current head. `append_entry` accepts explicit
+identity and parent, which must already exist. Duplicate IDs, missing parents,
+forward references, cycles and invalid heads are rejected before mutation.
+Multiple roots are allowed. Moving head never deletes history.
+`path_to(None)` is empty, not the last entry. Queries currently use linear lookup.
+Deserialization validates the same graph invariants.
 
-`path_to(None)` is empty; it never means the last record. `history_path()` uses the
-current head. These are raw history queries, **not executable Context projection**.
-Queries currently use linear lookup; no cache/registry/manager is introduced.
+## Pi-compatible Entry schema
 
-Message keeps role plus an opaque JSON map. Nested signatures, tool calls,
-results, usage, arbitrary content blocks and unknown roles are retained as JSON
-values, not flattened into text. This is semantic JSON preservation, not byte
-preservation or a guarantee of original number spellings/key order.
+```json
+{
+  "type": "model_change",
+  "id": "a",
+  "parentId": null,
+  "timestamp": "2026-12-05T11:00:00Z",
+  "provider": "deepseek",
+  "modelId": "deepseek-v4-pro"
+}
+```
 
-EntryKind currently has Message, ModelChange, ThinkingLevelChange and Opaque.
-Opaque is a data-preserving container for records not yet interpreted; it does not
-mean those records can be safely ignored during execution. Pi import, Compaction,
-Branch Summary, Context Edit, Merge and Squash semantics are not implemented yet.
-Do not use the Wings JSON encoding as a Pi wire representation.
+Entry uses exactly `type`, `id`, `parentId`, `timestamp`, plus flattened business
+fields. There is no `kind/data` wrapper, field translation or duplicate Entry source.
+All four envelope fields are required; id/type must be nonempty. `parentId` is
+explicitly null or a nonempty string. Constructors reject reserved envelope keys
+in business data. Fields are private with readers; entries cannot be mutated.
+Imported IDs remain unchanged; newly generated entries use UUID strings.
 
-Timestamps retain either native Unix milliseconds or imported ISO strings. They
-are metadata, not ordering keys, and this stage does not validate ISO syntax.
+`kind()` reads the type string; `data()` reads the unmodified business fields.
+Unknown types and fields are retained, including future Wings-specific types.
+No speculative Wings extension semantics are implemented. `message()` provides
+an optional typed Message view, validates its role and does not rewrite the payload.
+Other business payloads are not interpreted or validated by graph operations.
+Message retains role plus all nested JSON fields, signatures, tool calls, usage,
+images and unknown roles. Preservation means JSON value equivalence, not byte
+identity, key order, whitespace or original number spelling.
+
+Timestamp accepts Unix milliseconds or imported strings; ISO syntax is not
+validated and timestamps never determine history order. Pi imports require string
+timestamps. Native Wings records currently use milliseconds.
+
+Raw history is **not executable Context**. Pi compaction, branch summary and
+Context Edit projection, as well as future Wings extensions, need separate semantics.
+Merely retaining a record does not mean it is safe to ignore during execution.
 
 ## Configuration
 
@@ -57,39 +75,50 @@ Model identity separates provider from model. Tools, skills and extensions use
 Option<Vec<_>>: None means native defaults/discovery; Some([]) explicitly disables
 that family. Translating configuration to execution parameters belongs elsewhere.
 
-## Storage
+## Import and storage
 
 ```rust,no_run
-# use wings_session::{Session, SessionConfig, storage};
-# fn example() -> Result<(), wings_session::Error> {
-let session = Session::new("Saved", SessionConfig::new("/project"));
-storage::save("session.json", &session)?;
-let restored = storage::load("session.json")?;
+use wings_session::{import, storage, SessionFormat};
+let session = import("conversation.jsonl", SessionFormat::Pi)?;
+storage::save("conversation.json", &session)?;
+let restored = import("conversation.json", SessionFormat::Wings)?;
 assert_eq!(restored, session);
-# Ok(())
-# }
+# Ok::<(), wings_session::Error>(())
 ```
 
-Wings snapshots use schema_version=1, independent of Pi's format version. They
-include session identity, name, creation time, configuration, all records, and
-head (including an explicit empty head). Save writes a unique sibling file,
-syncs it, atomically replaces the target, then syncs the parent directory. On Unix
-the new snapshot is owner-readable/writable only (0600). Failed temporary writes
-are cleaned up. A directory-sync failure after rename means durability is
-uncertain even though the new snapshot may already be visible.
+`format` exposes import only, dispatched through SessionFormat without plugins or
+traits. Wings JSON encoding/decoding lives internally in `format/wings.rs`, Pi JSONL
+parsing in `format/pi.rs`; both use the same Entry schema. Saving goes exclusively
+through `storage::save()` in Wings format. `storage::load()` is the native convenience
+reader. No public export API is provided.
 
-The parent directory must exist. This synchronous API is intended for local
-storage and must not run on a UI render path. No autosave, file locking, concurrent
-writer conflict resolution, database, WAL or multi-file transaction is provided.
-An atomic snapshot preserves append-only logical history; it is not a physical
-append-only file. Loading rejects unknown schema versions and malformed graphs.
+Pi imports strictly require v3, skip blank lines and report malformed records with
+1-based physical line numbers. The first record must be a header; later records
+are Entries, not further headers. Unknown entry types/payloads remain uninterpreted.
+Empty history is valid; otherwise initial head is the final entry. Only cwd and
+creation time initialize native metadata; the original ID supplies a display name.
+Runtime config/Context is not reconstructed from entry history.
 
-## Verification and next boundary
+Wings snapshots contain `schema_version: 1` and a `session` object including identity,
+name, created_at, config, entries, explicit head and optional source header.
+This development schema now uses Pi-compatible entries; earlier experimental
+`kind/data/source` Entry snapshots are not migrated. Unknown Wings schema versions
+are rejected. Session/Entry JSON layouts are not yet a frozen compatibility contract.
 
-`cargo test -p wings-session` covers graph operations, stable identity, lossless
-structured payloads, configuration/head persistence, corruption and atomic-write
-cleanup. Existing GPUI tests must continue to pass after using these types.
+Save validates, writes a unique sibling temporary file, syncs it, atomically
+replaces the target and syncs the parent directory. Unix files are 0600. Failed
+temporary writes are cleaned up. A directory-sync failure after rename means
+crash durability is uncertain even if the new snapshot is visible. The parent
+must exist. These synchronous APIs must not run on a UI render path.
+No autosave, locking, concurrent writer conflict resolution, database, WAL or
+multi-file transaction is provided. Logical history is append-only; storage is
+an atomically replaced snapshot, not a physically append-only file.
 
-Pi Header provenance, native JSONL import/export, old-version migration and
-Context equivalence against the pinned official oracle are subsequent work.
-No real Pi session files have been imported or read by these tests.
+## Verification
+
+Automated synthetic tests cover history, identity, atomic replacement, configuration,
+explicit heads, reserved fields, malformed envelopes/graphs and exact Entry JSON
+value equality across Pi → Session → Wings JSON → Session.
+A local real v3 session has also been checked manually; private session files are
+not committed as fixtures. Old-version migration and executable Context equivalence
+against the pinned official oracle remain subsequent work.

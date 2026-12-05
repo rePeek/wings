@@ -1,129 +1,53 @@
-use serde_json::{Map, json};
-use wings_session::{
-    Entry, EntryId, EntryKind, Message, Session, SessionConfig, Timestamp, storage,
-};
-
-fn message(text: &str) -> EntryKind {
-    EntryKind::Message(
-        Message::new(
-            "user",
-            json!({"content": [{"type": "text", "text": text}]})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap(),
-    )
-}
+use serde_json::{Map, Value, json};
+use wings_session::{Entry, EntryId, Message, Session, SessionConfig, Timestamp, storage};
 fn session() -> Session {
     Session::new("Session", SessionConfig::new("/synthetic"))
 }
-
-#[test]
-fn identity_is_persistent_and_names_are_not_identity() {
-    let mut a = session();
-    let b = session();
-    assert_ne!(a.id(), b.id());
-    let id = a.id();
-    a.set_name("Renamed");
-    let restored: Session = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
-    assert_eq!(restored.id(), id);
-    assert_eq!(restored.name(), "Renamed");
+fn payload(text: &str) -> Map<String, Value> {
+    json!({"message":{"role":"user","content":[{"type":"text","text":text}]}})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+fn append(session: &mut Session, text: &str) -> EntryId {
+    session.append("message", payload(text)).unwrap()
 }
 
 #[test]
-fn append_preserves_branches_and_explicit_empty_head() {
-    let mut session = session();
-    let root = session.append(message("root")).unwrap();
-    let left = session.append(message("left")).unwrap();
-    session.set_head(Some(root.clone())).unwrap();
-    let right = session.append(message("right")).unwrap();
-    assert_eq!(session.entries().len(), 3);
+fn identity_and_branches_and_empty_head_survive_storage() {
+    let mut s = session();
+    assert_ne!(s.id(), session().id());
+    let id = s.id();
+    s.set_name("Renamed");
+    let root = append(&mut s, "root");
+    let left = append(&mut s, "left");
+    s.set_head(Some(root.clone())).unwrap();
+    let right = append(&mut s, "right");
     assert_eq!(
-        session
-            .history_path()
+        s.history_path()
             .unwrap()
             .iter()
             .map(|e| e.id())
             .collect::<Vec<_>>(),
         [&root, &right]
     );
-    assert_eq!(session.path_to(Some(&left)).unwrap().len(), 2);
-    assert!(session.entry(&left).is_some());
-    session.set_head(None).unwrap();
-    assert!(session.history_path().unwrap().is_empty());
-    let other_root = session.append(message("new root")).unwrap();
-    assert_eq!(session.entry(&other_root).unwrap().parent(), None);
-}
-
-#[test]
-fn rejected_appends_and_unknown_head_leave_state_unchanged() {
-    let mut session = session();
-    let id = session.append(message("root")).unwrap();
-    let before = session.clone();
-    let duplicate = Entry::new(id.clone(), None, Timestamp::now(), message("duplicate"));
-    assert!(session.append_entry(duplicate).is_err());
-    let missing = EntryId::new("missing").unwrap();
-    let orphan = Entry::new(
-        EntryId::new("short-id").unwrap(),
-        Some(missing.clone()),
-        Timestamp::now(),
-        message("orphan"),
-    );
-    assert!(session.append_entry(orphan).is_err());
-    assert!(session.set_head(Some(missing.clone())).is_err());
-    assert!(session.path_to(Some(&missing)).is_err());
-    assert_eq!(session, before);
-    assert!(EntryId::new("").is_err());
-}
-
-#[test]
-fn structured_messages_and_opaque_entries_roundtrip_without_text_reduction() {
-    let payload = json!({"role":"assistant","content":[
-        {"type":"thinking","thinking":"synthetic","thinkingSignature":"opaque"},
-        {"type":"toolCall","id":"call-1","name":"read","arguments":{"path":"file"}},
-        {"type":"image","data":"synthetic","mimeType":"image/png"}],
-        "model":"synthetic-model","provider":"synthetic","usage":{"input":2},
-        "future":{"nested":[null,true,123]}});
-    let message: Message = serde_json::from_value(payload.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&message).unwrap(), payload);
-    let mut session = session();
-    session.append(EntryKind::Message(message)).unwrap();
-    session
-        .append(EntryKind::Opaque {
-            type_name: "future_record".into(),
-            fields: json!({"opaque":payload}).as_object().unwrap().clone(),
-        })
-        .unwrap();
-    let value = serde_json::to_value(&session).unwrap();
-    assert_eq!(
-        serde_json::to_value(serde_json::from_value::<Session>(value.clone()).unwrap()).unwrap(),
-        value
-    );
-    let mut invalid = Map::new();
-    invalid.insert("role".into(), json!("override"));
-    assert!(Message::new("user", invalid).is_err());
-}
-
-#[test]
-fn storage_preserves_config_and_non_latest_head_and_overwrites_atomically() {
+    assert_eq!(s.path_to(Some(&left)).unwrap().len(), 2);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("session.json");
-    let mut session = session();
-    let root = session.append(message("root")).unwrap();
-    session.append(message("tail")).unwrap();
-    session.set_head(Some(root)).unwrap();
     let mut config = SessionConfig::new("/synthetic/project");
-    config.tools = Some(Vec::new());
-    config.skills = None;
-    config.extensions = Some(Vec::new());
-    session.set_config(config);
-    storage::save(&file, &session).unwrap();
-    assert_eq!(storage::load(&file).unwrap(), session);
-    session.set_name("Updated");
-    session.set_head(None).unwrap();
-    storage::save(&file, &session).unwrap();
-    assert_eq!(storage::load(&file).unwrap(), session);
+    config.tools = Some(vec![]);
+    config.extensions = Some(vec![]);
+    s.set_config(config);
+    for head in [Some(left), None] {
+        s.set_head(head).unwrap();
+        storage::save(&file, &s).unwrap();
+        let restored = storage::load(&file).unwrap();
+        assert_eq!(restored, s);
+        assert_eq!(restored.id(), id);
+    }
+    assert!(s.history_path().unwrap().is_empty());
+    let other = append(&mut s, "other root");
+    assert!(s.entry(&other).unwrap().parent_id().is_none());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     #[cfg(unix)]
     {
@@ -133,39 +57,113 @@ fn storage_preserves_config_and_non_latest_head_and_overwrites_atomically() {
             0o600
         );
     }
-    let target_directory = dir.path().join("directory");
-    std::fs::create_dir(&target_directory).unwrap();
-    assert!(storage::save(&target_directory, &session).is_err());
-    assert_eq!(storage::load(&file).unwrap(), session);
+    let directory = dir.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    assert!(storage::save(&directory, &s).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
-fn malformed_graphs_cannot_enter_through_deserialization() {
-    let mut session = session();
-    session.append(message("root")).unwrap();
-    session.append(message("tail")).unwrap();
-    let original = serde_json::to_value(&session).unwrap();
-    for corruption in ["duplicate", "cycle", "orphan", "head", "role", "empty-id"] {
-        let mut value = original.clone();
-        match corruption {
-            "duplicate" => value["entries"][1]["id"] = value["entries"][0]["id"].clone(),
-            "cycle" => value["entries"][0]["parent"] = value["entries"][1]["id"].clone(),
-            "orphan" => value["entries"][1]["parent"] = json!("absent"),
-            "head" => value["head"] = json!("absent"),
-            "role" => value["entries"][0]["kind"]["data"]["role"] = json!(""),
-            "empty-id" => value["entries"][0]["id"] = json!(""),
-            _ => unreachable!(),
-        }
-        assert!(
-            serde_json::from_value::<Session>(value).is_err(),
-            "{corruption}"
-        );
-    }
+fn invalid_graph_changes_are_atomic() {
+    let mut s = session();
+    let root = append(&mut s, "root");
+    let before = s.clone();
+    let duplicate = Entry::new(
+        root,
+        None,
+        Timestamp::now(),
+        "message",
+        payload("duplicate"),
+    )
+    .unwrap();
+    assert!(s.append_entry(duplicate).is_err());
+    let missing = EntryId::new("missing").unwrap();
+    let orphan = Entry::new(
+        EntryId::new("short").unwrap(),
+        Some(missing.clone()),
+        Timestamp::now(),
+        "custom",
+        Map::new(),
+    )
+    .unwrap();
+    assert!(s.append_entry(orphan).is_err());
+    assert!(s.set_head(Some(missing.clone())).is_err());
+    assert!(s.path_to(Some(&missing)).is_err());
+    assert_eq!(s, before);
 }
 
 #[test]
-fn storage_rejects_corruption_and_future_schema() {
+fn entry_schema_is_pi_compatible_and_payload_is_not_interpreted() {
+    for kind in ["message", "model_change", "future_type", "wings_merge"] {
+        let raw = json!({"type":kind,"id":"short","parentId":null,"timestamp":"original-time",
+            "message":{"role":"future_role","content":[{"type":"toolCall","arguments":{"x":1}}],"signature":"opaque"},
+            "modelId":"model","future":{"nested":[null,true]}});
+        let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&entry).unwrap(), raw);
+        assert_eq!(entry.kind(), kind);
+        assert!(!entry.data().contains_key("type"));
+        if kind == "message" {
+            assert_eq!(entry.message().unwrap().unwrap().role(), "future_role");
+        }
+    }
+    let mut fields = Map::new();
+    fields.insert("role".into(), json!("override"));
+    assert!(Message::new("user", fields).is_err());
+    for key in ["id", "parentId", "timestamp", "type"] {
+        let mut data = Map::new();
+        data.insert(key.into(), Value::Null);
+        assert!(
+            Entry::new(
+                EntryId::new("a").unwrap(),
+                None,
+                Timestamp::now(),
+                "custom",
+                data
+            )
+            .is_err()
+        );
+    }
+    // Payload interpretation is opt-in, not part of graph validation.
+    let malformed: Entry = serde_json::from_value(
+        json!({"type":"message","id":"a","parentId":null,"timestamp":1,"message":null}),
+    )
+    .unwrap();
+    assert!(malformed.message().is_err());
+}
+
+#[test]
+fn malformed_graphs_and_envelopes_are_rejected() {
+    let mut s = session();
+    append(&mut s, "root");
+    append(&mut s, "tail");
+    let original = serde_json::to_value(&s).unwrap();
+    for corruption in [
+        "duplicate",
+        "cycle",
+        "orphan",
+        "head",
+        "empty-id",
+        "empty-type",
+        "missing-parent",
+    ] {
+        let mut v = original.clone();
+        match corruption {
+            "duplicate" => v["entries"][1]["id"] = v["entries"][0]["id"].clone(),
+            "cycle" => v["entries"][0]["parentId"] = v["entries"][1]["id"].clone(),
+            "orphan" => v["entries"][1]["parentId"] = json!("absent"),
+            "head" => v["head"] = json!("absent"),
+            "empty-id" => v["entries"][0]["id"] = json!(""),
+            "empty-type" => v["entries"][0]["type"] = json!(""),
+            "missing-parent" => {
+                v["entries"][0].as_object_mut().unwrap().remove("parentId");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            serde_json::from_value::<Session>(v).is_err(),
+            "{corruption}"
+        );
+    }
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("session.json");
     assert!(storage::load(&file).is_err());

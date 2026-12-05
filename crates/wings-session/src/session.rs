@@ -1,4 +1,4 @@
-use crate::{Entry, EntryId, EntryKind, Error, SessionConfig, Timestamp};
+use crate::{Entry, EntryId, Error, SessionConfig, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -22,6 +22,8 @@ pub struct Session {
     config: SessionConfig,
     entries: Vec<Entry>,
     head: Option<EntryId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<serde_json::Value>,
 }
 
 // All deserialization goes through validation, including direct serde_json use.
@@ -35,6 +37,8 @@ struct StoredSession {
     entries: Vec<Entry>,
     #[serde(deserialize_with = "Option::<EntryId>::deserialize")]
     head: Option<EntryId>,
+    #[serde(default)]
+    source: Option<serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for Session {
@@ -47,6 +51,7 @@ impl<'de> Deserialize<'de> for Session {
             config: stored.config,
             entries: stored.entries,
             head: stored.head,
+            source: stored.source,
         };
         session.validate().map_err(serde::de::Error::custom)?;
         Ok(session)
@@ -62,7 +67,16 @@ impl Session {
             config,
             entries: Vec::new(),
             head: None,
+            source: None,
         }
+    }
+    /// Original import header, retained as JSON data only; never used by history operations.
+    pub fn source(&self) -> Option<&serde_json::Value> {
+        self.source.as_ref()
+    }
+    pub(crate) fn set_import_source(&mut self, source: serde_json::Value, created_at: Timestamp) {
+        self.source = Some(source);
+        self.created_at = created_at;
     }
     pub fn id(&self) -> SessionId {
         self.id
@@ -102,13 +116,18 @@ impl Session {
         self.entry(id)
             .ok_or_else(|| Error::UnknownEntry(id.as_str().to_owned()))
     }
-    pub fn append(&mut self, kind: EntryKind) -> Result<EntryId, Error> {
+    pub fn append(
+        &mut self,
+        kind: impl Into<String>,
+        data: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<EntryId, Error> {
         let entry = Entry::new(
             EntryId::generate(),
             self.head.clone(),
             Timestamp::now(),
             kind,
-        );
+            data,
+        )?;
         let id = entry.id().clone();
         self.append_entry(entry)?;
         Ok(id)
@@ -116,19 +135,12 @@ impl Session {
     /// Parent must already exist. This topological append rule prevents cycles.
     /// Explicit parent supports preserving branches; successful append moves head.
     pub fn append_entry(&mut self, entry: Entry) -> Result<(), Error> {
-        if entry.id().as_str().is_empty() {
-            return Err(Error::Invalid("empty entry ID"));
-        }
+        entry.validate()?;
         if self.entry(entry.id()).is_some() {
             return Err(Error::DuplicateEntry(entry.id().as_str().to_owned()));
         }
-        if let Some(parent) = entry.parent() {
+        if let Some(parent) = entry.parent_id() {
             self.require(parent)?;
-        }
-        if let EntryKind::Message(message) = entry.kind()
-            && message.role().is_empty()
-        {
-            return Err(Error::Invalid("empty message role"));
         }
         self.head = Some(entry.id().clone());
         self.entries.push(entry);
@@ -141,7 +153,7 @@ impl Session {
         while let Some(id) = current {
             let entry = self.require(id)?;
             path.push(entry);
-            current = entry.parent();
+            current = entry.parent_id();
         }
         path.reverse();
         Ok(path)
@@ -152,21 +164,14 @@ impl Session {
     pub fn validate(&self) -> Result<(), Error> {
         let mut seen = HashSet::new();
         for entry in &self.entries {
-            if entry.id().as_str().is_empty() {
-                return Err(Error::Invalid("empty entry ID"));
-            }
-            if let Some(parent) = entry.parent()
+            entry.validate()?;
+            if let Some(parent) = entry.parent_id()
                 && !seen.contains(parent)
             {
                 return Err(Error::Invalid("parent must precede child"));
             }
             if !seen.insert(entry.id()) {
                 return Err(Error::DuplicateEntry(entry.id().as_str().to_owned()));
-            }
-            if let EntryKind::Message(message) = entry.kind()
-                && message.role().is_empty()
-            {
-                return Err(Error::Invalid("empty message role"));
             }
         }
         if let Some(head) = &self.head {

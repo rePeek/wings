@@ -8,6 +8,10 @@ pub enum Error {
     DuplicateEntry(String),
     #[error("unsupported Wings session schema: {0}")]
     UnsupportedSchema(u64),
+    #[error("unsupported Pi session version: {0}")]
+    UnsupportedPiVersion(u64),
+    #[error("invalid Pi JSONL at line {line}: {message}")]
+    PiLine { line: usize, message: String },
     #[error("session I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid session JSON: {0}")]

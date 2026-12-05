@@ -1,20 +1,13 @@
-//! Versioned Wings snapshots, not Pi JSONL. No implicit autosave or directory discovery.
-use crate::{Error, Session};
-use serde::{Deserialize, Serialize};
+//! Disk operations and native-format convenience wrappers. No implicit autosave.
+use crate::{Error, Session, SessionFormat};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
 
-pub const SCHEMA_VERSION: u64 = 1;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Document {
-    schema_version: u64,
-    session: Session,
-}
+/// Compatibility constant; schema interpretation belongs to the Wings adapter.
+pub const SCHEMA_VERSION: u64 = crate::format::wings::SCHEMA_VERSION;
 
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -23,17 +16,21 @@ impl Drop for Temporary {
     }
 }
 
-/// Write beside the target, sync, atomically rename, then sync its directory.
-/// The parent must exist. Do not save concurrently to the same path: last writer wins.
-/// A directory-sync error after rename means the new snapshot is visible but its
-/// crash durability is uncertain. Symlink targets are replaced, not followed.
+/// Save using the Wings format. The parent directory must exist.
 pub fn save(path: impl AsRef<Path>, session: &Session) -> Result<(), Error> {
-    session.validate()?;
-    let bytes = serde_json::to_vec_pretty(&Document {
-        schema_version: SCHEMA_VERSION,
-        session: session.clone(),
-    })?;
-    let path = path.as_ref();
+    let bytes = crate::format::wings::encode(session)?;
+    write_atomic(path.as_ref(), &bytes)
+}
+
+pub fn load(path: impl AsRef<Path>) -> Result<Session, Error> {
+    crate::import(path, SessionFormat::Wings)
+}
+
+/// Write beside the target, sync, atomically rename, then sync its directory.
+/// Do not save concurrently: last writer wins. Symlink targets are replaced.
+/// A directory-sync error after rename means crash durability is uncertain,
+/// even though the new snapshot may already be visible.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -47,23 +44,10 @@ pub fn save(path: impl AsRef<Path>, session: &Session) -> Result<(), Error> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary.0)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     fs::rename(&temporary.0, path)?;
     fs::File::open(parent)?.sync_all()?;
     Ok(())
-}
-
-pub fn load(path: impl AsRef<Path>) -> Result<Session, Error> {
-    let value: serde_json::Value = serde_json::from_reader(fs::File::open(path)?)?;
-    let version = value
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or(Error::Invalid("missing or invalid schema version"))?;
-    if version != SCHEMA_VERSION {
-        return Err(Error::UnsupportedSchema(version));
-    }
-    let document: Document = serde_json::from_value(value)?;
-    Ok(document.session)
 }

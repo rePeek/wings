@@ -1,14 +1,13 @@
-use crate::{Error, Message, ModelId};
+use crate::{Error, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// String identity accepts imported short IDs; new Wings entries use UUID strings.
+/// Imported identities are preserved; newly generated entries use UUID strings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EntryId(String);
-
 impl EntryId {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
@@ -25,15 +24,13 @@ impl EntryId {
     }
 }
 
-/// Native timestamps use Unix milliseconds. Imported ISO timestamps can be retained
-/// without lossy parsing. Neither form should be used to determine history order.
+/// Metadata only, never used to order history. ISO syntax is not validated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Timestamp {
     UnixMillis(u64),
     Iso8601(String),
 }
-
 impl Timestamp {
     pub fn now() -> Self {
         Self::UnixMillis(
@@ -46,56 +43,117 @@ impl Timestamp {
     }
 }
 
-/// Wings storage representation, not Pi's wire enum. Opaque records retain their
-/// complete payload but have no executable projection until explicitly supported.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum EntryKind {
-    Message(Message),
-    ModelChange(ModelId),
-    ThinkingLevelChange(String),
-    Opaque {
-        type_name: String,
-        fields: Map<String, Value>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Pi-compatible envelope with lossless, uninterpreted business fields.
+/// Unknown types are data, not a promise of executable Context support.
+/// Fields are immutable after construction; Session validates the history graph.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Entry {
     id: EntryId,
-    parent: Option<EntryId>,
+    parent_id: Option<EntryId>,
     timestamp: Timestamp,
-    kind: EntryKind,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    data: Map<String, Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredEntry {
+    id: EntryId,
+    #[serde(deserialize_with = "Option::<EntryId>::deserialize")]
+    parent_id: Option<EntryId>,
+    timestamp: Timestamp,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    data: Map<String, Value>,
+}
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredEntry::deserialize(deserializer)?;
+        Self::new(
+            stored.id,
+            stored.parent_id,
+            stored.timestamp,
+            stored.kind,
+            stored.data,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
 impl Entry {
-    /// Explicit identity for imports and offline construction. Session::append_entry
-    /// validates identity and parent references before accepting the record.
     pub fn new(
         id: EntryId,
-        parent: Option<EntryId>,
+        parent_id: Option<EntryId>,
         timestamp: Timestamp,
-        kind: EntryKind,
-    ) -> Self {
-        Self {
+        kind: impl Into<String>,
+        data: Map<String, Value>,
+    ) -> Result<Self, Error> {
+        let entry = Self {
             id,
-            parent,
+            parent_id,
             timestamp,
-            kind,
-        }
+            kind: kind.into(),
+            data,
+        };
+        entry.validate()?;
+        Ok(entry)
     }
     pub fn id(&self) -> &EntryId {
         &self.id
     }
-    pub fn parent(&self) -> Option<&EntryId> {
-        self.parent.as_ref()
+    pub fn parent_id(&self) -> Option<&EntryId> {
+        self.parent_id.as_ref()
     }
     pub fn timestamp(&self) -> &Timestamp {
         &self.timestamp
     }
-    pub fn kind(&self) -> &EntryKind {
+    pub fn kind(&self) -> &str {
         &self.kind
+    }
+    pub fn data(&self) -> &Map<String, Value> {
+        &self.data
+    }
+
+    /// Optional typed view; never rewrites or normalizes the stored payload.
+    pub fn message(&self) -> Result<Option<Message>, Error> {
+        if self.kind != "message" {
+            return Ok(None);
+        }
+        let value = self
+            .data
+            .get("message")
+            .ok_or(Error::Invalid("missing message payload"))?;
+        let message: Message = serde_json::from_value(value.clone())?;
+        if message.role().is_empty() {
+            return Err(Error::Invalid("empty message role"));
+        }
+        Ok(Some(message))
+    }
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.id.as_str().is_empty() {
+            return Err(Error::Invalid("empty entry ID"));
+        }
+        if self
+            .parent_id
+            .as_ref()
+            .is_some_and(|id| id.as_str().is_empty())
+        {
+            return Err(Error::Invalid("empty parent ID"));
+        }
+        if self.kind.is_empty() {
+            return Err(Error::Invalid("empty entry type"));
+        }
+        if ["id", "parentId", "timestamp", "type"]
+            .iter()
+            .any(|key| self.data.contains_key(*key))
+        {
+            return Err(Error::Invalid(
+                "entry data contains reserved envelope field",
+            ));
+        }
+        Ok(())
     }
 }
