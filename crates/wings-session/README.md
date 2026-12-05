@@ -16,8 +16,8 @@ assert_eq!(session.head(), Some(&first));
 ## Model
 
 Session owns a persistent UUID, mutable name, creation time, configuration,
-immutable message entries, explicit head and optional opaque source metadata.
-Source never affects history operations. Entries contain `id`, `parent_id`,
+immutable message entries and explicit head. No source header or external archive
+is stored. Entries contain `id`, `parent_id`,
 `timestamp`, and `message`; there are no execution-record types or duplicated raw
 entry archives. Message retains its role and all arbitrary nested JSON fields.
 Entry IDs are nonempty strings; new entries use UUIDs. Timestamp is either Unix

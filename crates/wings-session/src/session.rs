@@ -22,8 +22,6 @@ pub struct Session {
     config: SessionConfig,
     entries: Vec<Entry>,
     head: Option<EntryId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<serde_json::Value>,
 }
 
 // All deserialization goes through validation, including direct serde_json use.
@@ -37,8 +35,6 @@ struct StoredSession {
     entries: Vec<Entry>,
     #[serde(deserialize_with = "Option::<EntryId>::deserialize")]
     head: Option<EntryId>,
-    #[serde(default)]
-    source: Option<serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for Session {
@@ -51,7 +47,6 @@ impl<'de> Deserialize<'de> for Session {
             config: stored.config,
             entries: stored.entries,
             head: stored.head,
-            source: stored.source,
         };
         session.validate().map_err(serde::de::Error::custom)?;
         Ok(session)
@@ -67,16 +62,7 @@ impl Session {
             config,
             entries: Vec::new(),
             head: None,
-            source: None,
         }
-    }
-    /// Original import header, retained as JSON data only; never used by history operations.
-    pub fn source(&self) -> Option<&serde_json::Value> {
-        self.source.as_ref()
-    }
-    /// Attach opaque provenance without interpreting it.
-    pub fn set_source(&mut self, source: Option<serde_json::Value>) {
-        self.source = source;
     }
     pub fn set_created_at(&mut self, created_at: Timestamp) {
         self.created_at = created_at;

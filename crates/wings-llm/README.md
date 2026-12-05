@@ -89,6 +89,13 @@ nearest message ancestor on each branch. Head follows the final native record's
 ancestry, not simply the final message in file order. Metadata-only history produces
 an empty tree. A malformed message is an explicit conversion error.
 
+Names use the latest nonempty `session_info.name` across append order, otherwise
+the first user message containing text (string or text blocks). Summary whitespace
+is collapsed and capped at 80 Unicode scalar values including an ellipsis.
+If no text exists, the name is `Imported session`. Original messages are unchanged.
+Wings does not retain the Pi Header; it remains available only in PiSession.
+The adapter copies cwd and creation time but does not infer runtime configuration.
+
 This conversion is intentionally not lossless for execution records: model changes,
 custom_message, compaction, summaries and Context Edit are not projected. Keep the
 PiSession separately to retain native history. No executable Context restoration or

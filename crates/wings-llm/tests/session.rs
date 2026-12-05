@@ -16,6 +16,63 @@ fn decode(records: &[Value]) -> Result<PiSession, Error> {
     ))
 }
 #[test]
+fn names_prefer_latest_nonempty_metadata_then_first_user_text() {
+    let user = |id: &str, content: Value| {
+        let mut record = entry(id, Value::Null, "message");
+        record["message"] = json!({"role":"user", "content":content});
+        record
+    };
+    let info = |id: &str, name: Value| {
+        let mut record = entry(id, Value::Null, "session_info");
+        record["name"] = name;
+        record
+    };
+    let records = vec![
+        header(),
+        user("u", json!("  First\n question  ")),
+        info("old", json!("Old name")),
+        info("new", json!(" New name ")),
+        info("blank", json!("  ")),
+        info("invalid", json!(42)),
+    ];
+    let native = decode(&records).unwrap();
+    assert_eq!(native.to_session().unwrap().name(), "New name");
+    assert_eq!(native.session_name(), "New name");
+    let records = vec![
+        header(),
+        user("empty", json!([{"type":"image", "text":"not text"}])),
+        user(
+            "blocks",
+            json!([{"type":"text","text":"  什么是\n"}, {"type":"image","data":"opaque"}, {"type":"text","text":"RTTI？"}]),
+        ),
+        user("later", json!("Not the first")),
+    ];
+    let native = decode(&records).unwrap();
+    assert_eq!(native.to_session().unwrap().name(), "什么是 RTTI？");
+    let native = decode(&[header(), user("long", json!("界".repeat(100)))]).unwrap();
+    let name = native.session_name();
+    assert_eq!(name.chars().count(), 80);
+    assert!(name.ends_with('…'));
+    assert_eq!(
+        decode(&[header(), user("empty", json!(" \n "))])
+            .unwrap()
+            .session_name(),
+        "Imported session"
+    );
+    assert_eq!(
+        decode(&[header()]).unwrap().session_name(),
+        "Imported session"
+    );
+    let wings = native.to_session().unwrap();
+    let value = serde_json::to_value(&wings).unwrap();
+    assert!(value.get("source").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wings.json");
+    wings_session::storage::save(&path, &wings).unwrap();
+    assert_eq!(wings_session::storage::load(path).unwrap(), wings);
+}
+
+#[test]
 fn native_history_is_lossless_and_conversion_reconnects_branches() {
     let mut records = vec![header(), entry("meta", Value::Null, "model_change")];
     let mut root = entry("root", json!("meta"), "message");

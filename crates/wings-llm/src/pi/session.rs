@@ -116,6 +116,50 @@ impl PiSession {
         &self.entries
     }
 
+    /// Latest nonempty session_info name, otherwise a short first-user-text summary.
+    /// Naming scans append order across all branches; it does not project Context.
+    pub fn session_name(&self) -> String {
+        if let Some(name) = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.kind == "session_info")
+            .filter_map(|entry| entry.data.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+        {
+            return name.to_owned();
+        }
+        for entry in self.entries.iter().filter(|entry| entry.kind == "message") {
+            let Some(message) = entry.data.get("message") else {
+                continue;
+            };
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let text = match message.get("content") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => continue,
+            };
+            let summary = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if summary.is_empty() {
+                continue;
+            }
+            return if summary.chars().count() > 80 {
+                format!("{}…", summary.chars().take(79).collect::<String>())
+            } else {
+                summary
+            };
+        }
+        "Imported session".into()
+    }
+
     /// Copies only native `message` entries from all branches, reconnecting each
     /// parent to its closest message ancestor. Other records are NOT projected:
     /// custom_message, compaction, edits, model/config changes are not applied.
@@ -123,13 +167,12 @@ impl PiSession {
     /// This is not a lossless archive or executable Pi state restoration.
     pub fn to_session(&self) -> Result<Session, Error> {
         let mut session = Session::new(
-            string(&self.header, "id")?,
+            self.session_name(),
             SessionConfig::new(string(&self.header, "cwd")?),
         );
         session.set_created_at(Timestamp::Iso8601(
             string(&self.header, "timestamp")?.into(),
         ));
-        session.set_source(Some(self.header.clone()));
         let mut nearest: HashMap<&str, Option<EntryId>> = HashMap::new();
         let mut head = None;
         for entry in &self.entries {
