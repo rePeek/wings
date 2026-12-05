@@ -73,3 +73,23 @@ Validated locally with Pi 1.6.0: startup/readiness, state, available models, idl
 abort, shutdown, absent session_file and no JSONL files in an isolated agent/home
 directory. Prompt/streaming/busy abort currently have fixture coverage, not a
 real-provider validation. Context replacement and Completion remain unimplemented.
+
+## Native session files
+
+`pi::session::PiSession::load(path)` parses v3 JSONL without launching Pi.
+The first record is retained as the full header; entries reuse
+`pi::protocol::SessionEntry`, preserving all native types and unknown fields.
+Duplicate IDs, missing/forward parents, invalid envelopes and unsupported versions
+are rejected; record failures report physical line numbers.
+
+`to_session()` (borrowing) and `into_session()` (consuming) create a Wings raw
+message tree using the one-way dependency on wings-session. Only `message` records
+are copied, retaining complete Message payloads and reconnecting parents to the
+nearest message ancestor on each branch. Head follows the final native record's
+ancestry, not simply the final message in file order. Metadata-only history produces
+an empty tree. A malformed message is an explicit conversion error.
+
+This conversion is intentionally not lossless for execution records: model changes,
+custom_message, compaction, summaries and Context Edit are not projected. Keep the
+PiSession separately to retain native history. No executable Context restoration or
+Pi file export is implemented. Runtime/client lifecycle remains unchanged.

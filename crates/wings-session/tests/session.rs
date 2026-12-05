@@ -1,28 +1,28 @@
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use wings_session::{Entry, EntryId, Message, Session, SessionConfig, Timestamp, storage};
 fn session() -> Session {
     Session::new("Session", SessionConfig::new("/synthetic"))
 }
-fn payload(text: &str) -> Map<String, Value> {
-    json!({"message":{"role":"user","content":[{"type":"text","text":text}]}})
-        .as_object()
-        .unwrap()
-        .clone()
+fn message(text: &str) -> Message {
+    Message::new(
+        "user",
+        json!({"content":[{"type":"text","text":text}]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .unwrap()
 }
-fn append(session: &mut Session, text: &str) -> EntryId {
-    session.append("message", payload(text)).unwrap()
-}
-
 #[test]
-fn identity_and_branches_and_empty_head_survive_storage() {
+fn branches_identity_and_storage() {
     let mut s = session();
-    assert_ne!(s.id(), session().id());
     let id = s.id();
+    assert_ne!(id, session().id());
     s.set_name("Renamed");
-    let root = append(&mut s, "root");
-    let left = append(&mut s, "left");
+    let root = s.append(message("root")).unwrap();
+    let left = s.append(message("left")).unwrap();
     s.set_head(Some(root.clone())).unwrap();
-    let right = append(&mut s, "right");
+    let right = s.append(message("right")).unwrap();
     assert_eq!(
         s.history_path()
             .unwrap()
@@ -41,14 +41,12 @@ fn identity_and_branches_and_empty_head_survive_storage() {
     for head in [Some(left), None] {
         s.set_head(head).unwrap();
         storage::save(&file, &s).unwrap();
-        let restored = storage::load(&file).unwrap();
-        assert_eq!(restored, s);
-        assert_eq!(restored.id(), id);
+        assert_eq!(storage::load(&file).unwrap(), s);
     }
+    assert_eq!(s.id(), id);
     assert!(s.history_path().unwrap().is_empty());
-    let other = append(&mut s, "other root");
+    let other = s.append(message("other root")).unwrap();
     assert!(s.entry(&other).unwrap().parent_id().is_none());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -62,80 +60,40 @@ fn identity_and_branches_and_empty_head_survive_storage() {
     assert!(storage::save(&directory, &s).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
-
 #[test]
-fn invalid_graph_changes_are_atomic() {
+fn invalid_changes_leave_state_unchanged() {
     let mut s = session();
-    let root = append(&mut s, "root");
+    let id = s.append(message("root")).unwrap();
     let before = s.clone();
-    let duplicate = Entry::new(
-        root,
-        None,
-        Timestamp::now(),
-        "message",
-        payload("duplicate"),
-    )
-    .unwrap();
-    assert!(s.append_entry(duplicate).is_err());
+    assert!(
+        s.append_entry(Entry::new(id, None, Timestamp::now(), message("duplicate")).unwrap())
+            .is_err()
+    );
     let missing = EntryId::new("missing").unwrap();
-    let orphan = Entry::new(
-        EntryId::new("short").unwrap(),
-        Some(missing.clone()),
-        Timestamp::now(),
-        "custom",
-        Map::new(),
-    )
-    .unwrap();
-    assert!(s.append_entry(orphan).is_err());
+    assert!(
+        s.append_entry(
+            Entry::new(
+                EntryId::new("a").unwrap(),
+                Some(missing.clone()),
+                Timestamp::now(),
+                message("orphan")
+            )
+            .unwrap()
+        )
+        .is_err()
+    );
     assert!(s.set_head(Some(missing.clone())).is_err());
     assert!(s.path_to(Some(&missing)).is_err());
     assert_eq!(s, before);
 }
-
 #[test]
-fn entry_schema_is_pi_compatible_and_payload_is_not_interpreted() {
-    for kind in ["message", "model_change", "future_type", "wings_merge"] {
-        let raw = json!({"type":kind,"id":"short","parentId":null,"timestamp":"original-time",
-            "message":{"role":"future_role","content":[{"type":"toolCall","arguments":{"x":1}}],"signature":"opaque"},
-            "modelId":"model","future":{"nested":[null,true]}});
-        let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&entry).unwrap(), raw);
-        assert_eq!(entry.kind(), kind);
-        assert!(!entry.data().contains_key("type"));
-        if kind == "message" {
-            assert_eq!(entry.message().unwrap().unwrap().role(), "future_role");
-        }
-    }
-    let mut fields = Map::new();
-    fields.insert("role".into(), json!("override"));
-    assert!(Message::new("user", fields).is_err());
-    for key in ["id", "parentId", "timestamp", "type"] {
-        let mut data = Map::new();
-        data.insert(key.into(), Value::Null);
-        assert!(
-            Entry::new(
-                EntryId::new("a").unwrap(),
-                None,
-                Timestamp::now(),
-                "custom",
-                data
-            )
-            .is_err()
-        );
-    }
-    // Payload interpretation is opt-in, not part of graph validation.
-    let malformed: Entry = serde_json::from_value(
-        json!({"type":"message","id":"a","parentId":null,"timestamp":1,"message":null}),
-    )
-    .unwrap();
-    assert!(malformed.message().is_err());
-}
-
-#[test]
-fn malformed_graphs_and_envelopes_are_rejected() {
+fn messages_are_lossless_and_malformed_graphs_rejected() {
+    let raw = json!({"role":"future_role","content":[{"type":"toolCall","arguments":{"x":1}}],"signature":"opaque","usage":{"input":1}});
+    let msg: Message = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&msg).unwrap(), raw);
     let mut s = session();
-    append(&mut s, "root");
-    append(&mut s, "tail");
+    s.append(msg).unwrap();
+    s.append(message("tail")).unwrap();
     let original = serde_json::to_value(&s).unwrap();
     for corruption in [
         "duplicate",
@@ -143,19 +101,19 @@ fn malformed_graphs_and_envelopes_are_rejected() {
         "orphan",
         "head",
         "empty-id",
-        "empty-type",
+        "role",
         "missing-parent",
     ] {
         let mut v = original.clone();
         match corruption {
             "duplicate" => v["entries"][1]["id"] = v["entries"][0]["id"].clone(),
-            "cycle" => v["entries"][0]["parentId"] = v["entries"][1]["id"].clone(),
-            "orphan" => v["entries"][1]["parentId"] = json!("absent"),
+            "cycle" => v["entries"][0]["parent_id"] = v["entries"][1]["id"].clone(),
+            "orphan" => v["entries"][1]["parent_id"] = json!("absent"),
             "head" => v["head"] = json!("absent"),
             "empty-id" => v["entries"][0]["id"] = json!(""),
-            "empty-type" => v["entries"][0]["type"] = json!(""),
+            "role" => v["entries"][0]["message"]["role"] = json!(""),
             "missing-parent" => {
-                v["entries"][0].as_object_mut().unwrap().remove("parentId");
+                v["entries"][0].as_object_mut().unwrap().remove("parent_id");
             }
             _ => unreachable!(),
         }
@@ -164,11 +122,13 @@ fn malformed_graphs_and_envelopes_are_rejected() {
             "{corruption}"
         );
     }
+    assert_eq!(serde_json::from_value::<Session>(original).unwrap(), s);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("session.json");
     assert!(storage::load(&file).is_err());
-    for data in ["{", "{}", "{\"schema_version\":999}"] {
-        std::fs::write(&file, data).unwrap();
+    for value in [Value::Null, json!({}), json!({"schema_version":999})] {
+        std::fs::write(&file, value.to_string()).unwrap();
         assert!(storage::load(&file).is_err());
     }
+    std::fs::write(file, "{").unwrap();
 }

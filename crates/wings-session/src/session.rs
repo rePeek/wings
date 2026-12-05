@@ -1,4 +1,4 @@
-use crate::{Entry, EntryId, Error, SessionConfig, Timestamp};
+use crate::{Entry, EntryId, Error, Message, SessionConfig, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -74,8 +74,11 @@ impl Session {
     pub fn source(&self) -> Option<&serde_json::Value> {
         self.source.as_ref()
     }
-    pub(crate) fn set_import_source(&mut self, source: serde_json::Value, created_at: Timestamp) {
-        self.source = Some(source);
+    /// Attach opaque provenance without interpreting it.
+    pub fn set_source(&mut self, source: Option<serde_json::Value>) {
+        self.source = source;
+    }
+    pub fn set_created_at(&mut self, created_at: Timestamp) {
         self.created_at = created_at;
     }
     pub fn id(&self) -> SessionId {
@@ -116,17 +119,12 @@ impl Session {
         self.entry(id)
             .ok_or_else(|| Error::UnknownEntry(id.as_str().to_owned()))
     }
-    pub fn append(
-        &mut self,
-        kind: impl Into<String>,
-        data: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<EntryId, Error> {
+    pub fn append(&mut self, message: Message) -> Result<EntryId, Error> {
         let entry = Entry::new(
             EntryId::generate(),
             self.head.clone(),
             Timestamp::now(),
-            kind,
-            data,
+            message,
         )?;
         let id = entry.id().clone();
         self.append_entry(entry)?;

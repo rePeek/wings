@@ -1,13 +1,21 @@
-//! Disk operations and native-format convenience wrappers. No implicit autosave.
-use crate::{Error, Session, SessionFormat};
+//! Native JSON snapshots and atomic disk persistence. No implicit autosave.
+use crate::{Error, Session};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
 
-/// Compatibility constant; schema interpretation belongs to the Wings adapter.
-pub const SCHEMA_VERSION: u64 = crate::format::wings::SCHEMA_VERSION;
+/// Native Wings snapshot schema version.
+pub const SCHEMA_VERSION: u64 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    schema_version: u64,
+    session: Session,
+}
 
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -18,19 +26,33 @@ impl Drop for Temporary {
 
 /// Save using the Wings format. The parent directory must exist.
 pub fn save(path: impl AsRef<Path>, session: &Session) -> Result<(), Error> {
-    let bytes = crate::format::wings::encode(session)?;
+    session.validate()?;
+    let bytes = serde_json::to_vec_pretty(&Document {
+        schema_version: SCHEMA_VERSION,
+        session: session.clone(),
+    })?;
     write_atomic(path.as_ref(), &bytes)
 }
 
 pub fn load(path: impl AsRef<Path>) -> Result<Session, Error> {
-    crate::import(path, SessionFormat::Wings)
+    let value: serde_json::Value =
+        serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?;
+    let version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(Error::Invalid("missing or invalid schema version"))?;
+    if version != SCHEMA_VERSION {
+        return Err(Error::UnsupportedSchema(version));
+    }
+    let document: Document = serde_json::from_value(value)?;
+    Ok(document.session)
 }
 
 /// Write beside the target, sync, atomically rename, then sync its directory.
 /// Do not save concurrently: last writer wins. Symlink targets are replaced.
 /// A directory-sync error after rename means crash durability is uncertain,
 /// even though the new snapshot may already be visible.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
