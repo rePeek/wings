@@ -3,7 +3,6 @@ use gpui_kit::*;
 
 use crate::view::session::SessionView;
 use std::collections::HashMap;
-use wings::session_import::{self, SessionFormat};
 use wings_session::{Session, SessionConfig, SessionId};
 
 actions!(
@@ -90,7 +89,7 @@ impl WingsApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Pi JSONL or Wings JSON".into()),
+            prompt: Some("Open Wings JSON".into()),
         });
         cx.spawn_in(window, async move |owner, cx| {
             let result = match prompt.await {
@@ -98,19 +97,11 @@ impl WingsApp {
                     if let Some(path) = paths.into_iter().next() {
                         Some(
                             cx.background_spawn(async move {
-                                let format = match path.extension().and_then(|s| s.to_str()) {
-                                    Some(extension) if extension.eq_ignore_ascii_case("jsonl") => {
-                                        SessionFormat::Pi
-                                    }
-                                    Some(extension) if extension.eq_ignore_ascii_case("json") => {
-                                        SessionFormat::Wings
-                                    }
-                                    _ => {
-                                        return Err("Choose a .jsonl (Pi) or .json (Wings) file."
-                                            .to_owned());
-                                    }
-                                };
-                                session_import::import(path, format)
+                                match path.extension().and_then(|s| s.to_str()) {
+                                    Some(extension) if extension.eq_ignore_ascii_case("json") => {}
+                                    _ => return Err("Choose a Wings .json file.".to_owned()),
+                                }
+                                wings_session::storage::load(path)
                                     .map_err(|error| error.to_string())
                             })
                             .await,
@@ -401,11 +392,24 @@ mod viewer_tests {
             bind_keys(cx);
         });
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("conversation.jsonl");
-        std::fs::write(&path, concat!(
-            "{\"type\":\"session\",\"version\":3,\"id\":\"test\",\"timestamp\":\"time\",\"cwd\":\"/synthetic\"}\n",
-            "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"timestamp\":\"time\",\"message\":{\"role\":\"user\",\"content\":\"Hello viewer\"}}\n"
-        )).unwrap();
+        let path = dir.path().join("conversation.json");
+        let mut session = wings_session::Session::new(
+            "Hello viewer",
+            wings_session::SessionConfig::new("/synthetic"),
+        );
+        session
+            .append(
+                wings_session::Message::new(
+                    "user",
+                    serde_json::json!({"content": "Hello viewer"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        wings_session::storage::save(&path, &session).unwrap();
         let (handle, app) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| WingsApp::new(window, cx))

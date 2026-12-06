@@ -121,11 +121,10 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    #[ignore = "requires WINGS_VIEWER_SESSION pointing to a private local Pi JSONL file"]
+    #[ignore = "requires WINGS_VIEWER_SESSION pointing to a local Wings JSON snapshot"]
     fn real_session_viewer_smoke(cx: &mut TestAppContext) {
         let path = std::env::var_os("WINGS_VIEWER_SESSION").expect("WINGS_VIEWER_SESSION");
-        let session =
-            wings::session_import::import(path, wings::session_import::SessionFormat::Pi).unwrap();
+        let session = wings_session::storage::load(path).unwrap();
         let count = session.history_path().unwrap().len();
         assert!(count > 0);
         cx.update(gpui_kit::init);

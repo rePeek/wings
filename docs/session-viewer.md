@@ -1,14 +1,13 @@
 # Session Viewer
 
-The application can open Pi `.jsonl` and Wings `.json` files through **Open session…**
-or `Ctrl+O`. Import runs on the background executor; cancellation leaves the current
+The application opens Wings `.json` snapshots through **Open session…** or
+`Ctrl+O`. Loading runs on the background executor; cancellation leaves the current
 session unchanged, and errors appear inline without replacing the current content.
-The filename extension selects the adapter. Reopening a Wings snapshot with the same
-session identity activates the existing open session rather than replacing it.
+Reopening a snapshot with the same session identity activates the existing open
+session rather than replacing it.
 
 The viewer shows only `Session::history_path()` for the saved head, not the entire
-tree. Pi import uses the existing raw-message conversion, not executable Context
-projection: compression summaries and Context Edit are not applied.
+tree. It displays stored messages without executable Context projection.
 
 ## Reading
 
@@ -24,7 +23,7 @@ projection: compression summaries and Context Edit are not applied.
 - Existing new/next/previous/close commands and shortcuts remain available.
 
 There is no composer, Agent execution, automatic saving, startup recovery or history
-tree navigation in this phase. Neither wings-session nor wings-llm is modified.
+tree navigation in this phase. The Session Tree and native storage schema are unchanged.
 
 ## Verification
 
@@ -37,11 +36,11 @@ An opt-in private-file smoke test renders a real imported conversation at its he
 middle and tail without copying private content into the repository:
 
 ```sh
-WINGS_VIEWER_SESSION=/path/to/session.jsonl \
+WINGS_VIEWER_SESSION=/path/to/session.json \
   cargo test -p wings real_session_viewer_smoke -- --ignored --nocapture
 ```
 
-This was run against one local ~830 KB Pi conversation. Manual native-window review
+Manual native-window review
 of light/dark appearance, wrapping at narrow widths, zoom, clipboard selection,
 image decoding and scroll ergonomics remains necessary. Run `nix develop -c cargo run`,
 press `Ctrl+O`, and select a session file to perform that review.

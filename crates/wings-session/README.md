@@ -38,9 +38,8 @@ is performed by this library.
 
 `storage::save(path, &session)` and `storage::load(path)` write/read a native JSON
 snapshot containing `schema_version: 1` and a `session` object. Native JSON encoding,
-decoding and atomic disk writes live in `storage.rs`. Public format dispatch belongs
-to the application.
-External session conversion belongs to the corresponding agent adapter.
+decoding and atomic disk writes live in `storage.rs`. The application loads native
+snapshots directly; no external session importer is provided.
 
 Save validates, writes a unique sibling temporary file, syncs, atomically replaces
 the target, then syncs the parent directory. Unix files are 0600. Temporary files
