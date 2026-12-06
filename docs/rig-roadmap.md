@@ -17,3 +17,9 @@ Wings 拥有 Session、Conversation Tree、Entry / Message、Storage、Context�
 当前只有 Rig 一个内置 Agent，不引入 AgentBackend、多后端兼容层、rig-harness 或 Bevy ECS，不修改 Rig 原生 Agent Loop，不重写 Provider SDK，不修改 Session Tree 核心结构。
 
 具体工具由应用创建、配置和注册，wings-llm 不实现工具。工具规模增长后再考虑 wings-tools。外部 Coding Agent 未来可通过 ACP / RPC 委派工具接入，不进入 wings-llm 内部执行层。Deep Research 延后。
+
+## 当前进度
+
+RIG-0 已完成。RIG-1 已在 `wings-llm` 接入 `rig-core 0.47.2`：显式模型选择、认证与 API root 配置、Completion、原生 Streaming。支持 OpenAI Chat / Responses 与 Anthropic；本地 HTTP/SSE mock 覆盖协议和错误传播。真实 Provider 连通性需使用自愿运行的示例验证，自动测试未调用真实模型。
+
+RIG-2 及之后尚未实现；App 当前仍为 Session Viewer，不依赖模型执行层。

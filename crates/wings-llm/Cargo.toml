@@ -3,6 +3,14 @@ name = "wings-llm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Wings research agent execution (Rig integration planned)"
+description = "Wings research agent execution built on Rig"
 
 [dependencies]
+rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+thiserror = "2"
+
+[dev-dependencies]
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
