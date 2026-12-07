@@ -1,4 +1,5 @@
 //! Thread boundary: Rig owns all execution and persisted state; GPUI receives projections.
+use bevy_ecs::system::SystemParam;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::message::{
@@ -107,6 +108,10 @@ pub(crate) struct Question {
 pub(crate) struct Presentation {
     pub(crate) rows: Vec<Row>,
     pub(crate) busy: bool,
+    /// The model named by its catalog reference, when the agent has one.
+    pub(crate) model: Option<String>,
+    /// What the agent does now, as the terminal view's status line says it.
+    pub(crate) activity: String,
     pub(crate) ready: bool,
     pub(crate) session: String,
     pub(crate) notices: Vec<String>,
@@ -161,6 +166,7 @@ impl Runtime {
                             rig_basics::coding_tools::WriteTool,
                             rig_basics::coding_tools::ShellTool,
                             rig_basics::approval::ApprovalPlugin,
+                            rig_basics::activity::ActivityPlugin,
                         ));
                         app.world_mut().spawn(Answerer::default());
                         app.insert_resource(Bridge {
@@ -257,13 +263,30 @@ fn receive(mut bridge: ResMut<Bridge>, agents: MainAgentQuery, mut commands: Com
     }
 }
 type Unsettled = (Without<Outcome>, Without<Settled>);
+type AgentState<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Conversation,
+        Option<&'static ActiveTurn>,
+        Option<&'static rig_harness::rig_ecs::model::ModelChoice>,
+        Option<&'static rig_basics::activity::Activity>,
+    ),
+>;
+/// What the projection reads besides the bridge: the shown agent, its
+/// conversation and state, the reply streaming in, and what waits for the
+/// user.
+#[derive(SystemParam)]
+struct Projection<'w, 's> {
+    conversations: AgentState<'w, 's>,
+    partials: Query<'w, 's, (Entity, &'static Partial, &'static CallOf), Unsettled>,
+    pickers: Query<'w, 's, (Entity, &'static Picker)>,
+    asks: Query<'w, 's, (Entity, &'static Ask), Unsettled>,
+}
 fn publish(
     mut bridge: ResMut<Bridge>,
     agents: MainAgentQuery,
-    conversations: Query<(&Conversation, Option<&ActiveTurn>)>,
-    partials: Query<(Entity, &Partial, &CallOf), Unsettled>,
-    pickers: Query<(Entity, &Picker)>,
-    asks: Query<(Entity, &Ask), Unsettled>,
+    shown: Projection,
     mut feedback: (
         MessageReader<Notice>,
         MessageReader<rig_harness::rig_ecs::inbox::Recalled>,
@@ -289,12 +312,14 @@ fn publish(
         ..Default::default()
     };
     if let Some(agent) = main_agent(&agents)
-        && let Ok((conversation, active)) = conversations.get(agent)
+        && let Ok((conversation, active, model, activity)) = shown.conversations.get(agent)
     {
         snapshot.ready = true;
         snapshot.busy = active.is_some();
+        snapshot.model = model.map(|model| model.0.clone());
+        snapshot.activity = activity.map(status_text).unwrap_or_default();
         snapshot.rows = blocks(&bridge.session, conversation);
-        for (entity, partial, owner) in &partials {
+        for (entity, partial, owner) in &shown.partials {
             if !active.is_some_and(|turn| owner.0 == turn.turn()) {
                 continue;
             }
@@ -329,7 +354,8 @@ fn publish(
             }
         }
     }
-    snapshot.question = pickers
+    snapshot.question = shown
+        .pickers
         .iter()
         .min_by_key(|(id, _)| id.to_bits())
         .map(|(entity, picker)| Question {
@@ -342,7 +368,9 @@ fn publish(
             secret: picker.secret,
         })
         .or_else(|| {
-            asks.iter()
+            shown
+                .asks
+                .iter()
                 .min_by_key(|(id, _)| id.to_bits())
                 .map(|(entity, ask)| Question {
                     entity,
@@ -361,6 +389,21 @@ fn publish(
     if bridge.last.as_ref() != Some(&snapshot) && bridge.updates.try_send(snapshot.clone()).is_ok()
     {
         bridge.last = Some(snapshot);
+    }
+}
+/// What the agent does, as the terminal view's status line words it.
+fn status_text(activity: &rig_basics::activity::Activity) -> String {
+    use rig_basics::activity::ActivityStatus;
+    match &activity.status {
+        ActivityStatus::RunningTools if !activity.tools.is_empty() => {
+            let names: Vec<_> = activity
+                .tools
+                .iter()
+                .map(|tool| format!("`{}`", tool.name))
+                .collect();
+            format!("running {}", names.join(", "))
+        }
+        status => status.to_string(),
     }
 }
 fn guard_mutations(

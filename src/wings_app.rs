@@ -17,6 +17,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", StopReply, Some("WingsApp")),
         KeyBinding::new("ctrl-n", NewSession, Some("WingsApp")),
+        KeyBinding::new("ctrl-o", OpenSession, Some("WingsApp")),
     ]);
 }
 pub(crate) struct WingsApp {
@@ -268,6 +269,23 @@ impl Render for WingsApp {
             )
             .child(
                 div()
+                    .px_4()
+                    .pb_1()
+                    .h_5()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(
+                        (self.connected
+                            && self.presentation.ready
+                            && self.presentation.question.is_none()
+                            && self.input.read(cx).value().is_empty())
+                        .then_some(
+                            "Enter send · Esc stop · Ctrl+N new session · Ctrl+O open session",
+                        ),
+                    ),
+            )
+            .child(
+                div()
                     .p_3()
                     .flex()
                     .gap_2()
@@ -295,22 +313,36 @@ impl Render for WingsApp {
             )
             .child(
                 div()
-                    .px_3()
+                    .px_4()
                     .pb_2()
+                    .flex()
+                    .gap_2()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{} · {}",
-                        self.presentation.session,
-                        if !self.connected {
-                            "Disconnected"
-                        } else if !self.presentation.ready {
-                            "Starting…"
-                        } else if self.presentation.busy {
-                            "Working · Esc to stop"
+                    .child(
+                        self.presentation
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| "No model".into()),
+                    )
+                    .child("·")
+                    .child(if !self.connected {
+                        "Disconnected".to_owned()
+                    } else if !self.presentation.ready {
+                        "Starting…".to_owned()
+                    } else if self.presentation.activity.is_empty() {
+                        if self.presentation.busy {
+                            "working".to_owned()
                         } else {
-                            "Ready · Enter to send"
+                            "idle".to_owned()
                         }
+                    } else {
+                        self.presentation.activity.clone()
+                    })
+                    .child("·")
+                    .child(format!(
+                        "Session {}",
+                        &self.presentation.session[..self.presentation.session.len().min(8)]
                     )),
             )
     }
