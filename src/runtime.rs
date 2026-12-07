@@ -67,7 +67,32 @@ impl RowKind {
             Self::Data => "Content".into(),
         }
     }
+    /// Whether the row is folded until the user opens it.
+    pub(crate) fn is_foldable(&self) -> bool {
+        matches!(self, Self::Reasoning | Self::Tool(_))
+    }
+    /// Whether the row starts open: a short, answered tool call explains
+    /// itself better than its header does.
+    pub(crate) fn starts_open(&self) -> bool {
+        match self {
+            Self::Tool(tool) => tool.result.is_some() && !tool.is_long(),
+            _ => false,
+        }
+    }
 }
+impl ToolCall {
+    /// Whether the arguments and result together pass [`LONG_LINES`].
+    pub(crate) fn is_long(&self) -> bool {
+        let lines = self.arguments.lines().count()
+            + self
+                .result
+                .as_deref()
+                .map_or(0, |text| text.lines().count());
+        lines > LONG_LINES
+    }
+}
+/// Lines of a tool call's arguments and result shown before it folds.
+pub(crate) const LONG_LINES: usize = 8;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Question {
     pub(crate) entity: Entity,
@@ -531,6 +556,19 @@ mod tests {
         // Identity is per part, so streaming and folding keep their row.
         assert_ne!(rows[1].id, rows[2].id);
         assert!(rows[2].id.starts_with("s:"));
+    }
+    #[test]
+    fn folds_a_short_answered_tool_call_and_keeps_reasoning_folded() {
+        let rows = blocks("s", &conversation());
+        let RowKind::Tool(tool) = &rows[2].kind else {
+            unreachable!()
+        };
+        assert!(!tool.is_long());
+        assert!(rows[2].kind.starts_open());
+        assert!(rows[2].kind.is_foldable());
+        assert!(rows[1].kind.is_foldable());
+        assert!(!rows[1].kind.starts_open());
+        assert!(!rows[0].kind.is_foldable());
     }
     #[test]
     fn skips_a_system_prompt_the_user_does_not_read() {

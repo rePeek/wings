@@ -37,7 +37,8 @@ impl SessionView {
                     }
                     view.clone()
                 } else {
-                    cx.new(|_| MessageView { row: row.clone() })
+                    let scroll = self.scroll.downgrade();
+                    cx.new(|_| MessageView::new(row.clone(), scroll, ix))
                 }
             })
             .collect();
