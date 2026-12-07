@@ -1,6 +1,9 @@
 //! Thread boundary: Rig owns all execution and persisted state; GPUI receives projections.
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::message::{
+    AssistantContent, Message, ToolCall as RigCall, ToolResult, ToolResultContent, UserContent,
+};
 use rig_harness::rig_ecs::{
     agent::{ActiveTurn, CallOf, Conversation, Notice, Partial, StopTurn},
     inbox::{Deliver, DeliveryMode},
@@ -15,11 +18,55 @@ pub(crate) enum Request {
     Switch(SessionId),
     Quit,
 }
+/// One part of the shown conversation, as the terminal view's transcript
+/// has them: a typed block rather than a whole message, so a front can fold
+/// reasoning and tool calls on their own.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row {
     pub(crate) id: String,
-    pub(crate) role: String,
-    pub(crate) body: String,
+    pub(crate) kind: RowKind,
+    /// The block's text. Tools keep their content in [`RowKind::Tool`].
+    pub(crate) text: String,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RowKind {
+    /// What the user typed.
+    User,
+    /// What an agent or a plugin sent, without the header the model reads.
+    From(String),
+    /// The model's answer.
+    Answer,
+    /// The model's reasoning, folded until opened.
+    Reasoning,
+    /// A tool call and, once the tool answered, its result.
+    Tool(ToolCall),
+    /// A structured part without a dedicated rendering yet.
+    Data,
+}
+/// A tool call and its result, as the transcript shows them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolCall {
+    pub(crate) name: String,
+    /// The arguments, as pretty JSON.
+    pub(crate) arguments: String,
+    /// The result's text, once the tool answered.
+    pub(crate) result: Option<String>,
+    /// Whether the tool answered with an error.
+    pub(crate) failed: bool,
+}
+impl RowKind {
+    /// What the row's header says.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::User => "You".into(),
+            Self::From(from) => from.clone(),
+            Self::Answer => "Assistant".into(),
+            Self::Reasoning => "Thinking".into(),
+            Self::Tool(tool) if tool.failed => format!("Tool · {} · failed", tool.name),
+            Self::Tool(tool) => format!("Tool · {}", tool.name),
+            Self::Data => "Content".into(),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Question {
@@ -221,24 +268,38 @@ fn publish(
     {
         snapshot.ready = true;
         snapshot.busy = active.is_some();
-        snapshot.rows = conversation
-            .entries()
-            .map(|entry| project(format!("{}:{:?}", bridge.session, entry.id), entry.message))
-            .collect();
+        snapshot.rows = blocks(&bridge.session, conversation);
         for (entity, partial, owner) in &partials {
-            if active.is_some_and(|turn| owner.0 == turn.turn()) {
-                let mut body = partial.reasoning.clone();
-                if !body.is_empty() {
-                    body = format!("### Reasoning\n{body}\n\n");
-                }
-                body.push_str(&partial.text);
-                for call in &partial.calls {
-                    body.push_str(&format!("\n\nTool: {}", call.call.function.name));
-                }
+            if !active.is_some_and(|turn| owner.0 == turn.turn()) {
+                continue;
+            }
+            // The reply streaming in, as the terminal view shows it: the
+            // reasoning and answer as they arrive, and each call as it opens.
+            if !partial.reasoning.is_empty() {
                 snapshot.rows.push(Row {
-                    id: format!("stream:{entity:?}"),
-                    role: "Assistant".into(),
-                    body,
+                    id: format!("stream:{entity:?}:reasoning"),
+                    kind: RowKind::Reasoning,
+                    text: partial.reasoning.clone(),
+                });
+            }
+            if !partial.text.is_empty() {
+                snapshot.rows.push(Row {
+                    id: format!("stream:{entity:?}:text"),
+                    kind: RowKind::Answer,
+                    text: partial.text.clone(),
+                });
+            }
+            for (ix, call) in partial.calls.iter().enumerate() {
+                snapshot.rows.push(Row {
+                    id: format!("stream:{entity:?}:call:{ix}"),
+                    kind: RowKind::Tool(ToolCall {
+                        name: call.call.function.name.as_str().to_owned(),
+                        arguments: serde_json::to_string_pretty(&call.call.function.arguments)
+                            .unwrap_or_default(),
+                        result: None,
+                        failed: false,
+                    }),
+                    text: String::new(),
                 });
             }
         }
@@ -302,40 +363,112 @@ fn guard_mutations(
         }
     }
 }
-fn project(id: String, message: &rig_harness::rig_core::completion::Message) -> Row {
-    use rig_harness::rig_core::completion::Message;
-    let (role, body) = match message {
-        Message::System { content } => ("System", content.clone()),
-        Message::User { content } => (
-            "User / Tool",
-            content
-                .iter()
-                .map(|part| {
-                    part.as_text()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| json_block(part))
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        ),
-        Message::Assistant(turn) => (
-            "Assistant",
-            turn.content
-                .iter()
-                .map(|part| {
-                    part.as_text()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| json_block(part))
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        ),
-    };
-    Row {
-        id,
-        role: role.into(),
-        body,
+/// The conversation as the terminal view's transcript has it: one block per
+/// part, a tool call carrying the result its next message holds, and a
+/// system message or stop marker left out because neither is part of what
+/// the user reads.
+fn blocks(session: &str, conversation: &Conversation) -> Vec<Row> {
+    let messages = conversation.messages();
+    let mut rows = Vec::new();
+    for entry in conversation.entries() {
+        let index = entry.index;
+        let id = |part: &str| format!("{session}:{:?}:{part}", entry.id);
+        match entry.message {
+            Message::System { .. } => {}
+            Message::User { .. } if entry.is_stop_marker() => {}
+            Message::User { content } => {
+                for (item, part) in content.iter().enumerate() {
+                    match part {
+                        UserContent::Text(text) => rows.push(Row {
+                            id: id(&format!("text:{item}")),
+                            kind: match entry.author {
+                                Some(author) => RowKind::From(author.label()),
+                                None => RowKind::User,
+                            },
+                            text: text.text.clone(),
+                        }),
+                        // Results go with their calls.
+                        UserContent::ToolResult(_) => {}
+                        other => rows.push(Row {
+                            id: id(&format!("data:{item}")),
+                            kind: RowKind::Data,
+                            text: json_block(other),
+                        }),
+                    }
+                }
+            }
+            Message::Assistant(reply) => {
+                for (item, part) in reply.content.iter().enumerate() {
+                    let id = id(&format!("item:{item}"));
+                    match part {
+                        AssistantContent::Text(text) => rows.push(Row {
+                            id,
+                            kind: RowKind::Answer,
+                            text: text.text.clone(),
+                        }),
+                        AssistantContent::Reasoning(reasoning) if !reasoning.text.is_empty() => {
+                            rows.push(Row {
+                                id,
+                                kind: RowKind::Reasoning,
+                                text: reasoning.text.clone(),
+                            });
+                        }
+                        AssistantContent::ToolCall(call) => {
+                            let result = messages
+                                .get(index + 1)
+                                .and_then(|next| result_of(next, &call.id));
+                            rows.push(Row {
+                                id,
+                                kind: RowKind::Tool(tool_call(call, result)),
+                                text: String::new(),
+                            });
+                        }
+                        other => rows.push(Row {
+                            id,
+                            kind: RowKind::Data,
+                            text: json_block(other),
+                        }),
+                    }
+                }
+            }
+        }
     }
+    rows
+}
+/// The result of the call `id` in `message`, if it carries one.
+fn result_of<'a>(
+    message: &'a Message,
+    id: &rig_harness::rig_core::message::CallId,
+) -> Option<&'a ToolResult> {
+    let Message::User { content } = message else {
+        return None;
+    };
+    content.iter().find_map(|part| match part {
+        UserContent::ToolResult(result) if &result.call == id => Some(result),
+        _ => None,
+    })
+}
+fn tool_call(call: &RigCall, result: Option<&ToolResult>) -> ToolCall {
+    ToolCall {
+        name: call.function.name.as_str().to_owned(),
+        arguments: serde_json::to_string_pretty(&call.function.arguments).unwrap_or_default(),
+        result: result.map(result_text),
+        failed: result.is_some_and(|result| result.is_error),
+    }
+}
+fn result_text(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .map(|content| match content {
+            ToolResultContent::Text(text) => text.text.clone(),
+            ToolResultContent::Json { value } => {
+                serde_json::to_string_pretty(value).unwrap_or_default()
+            }
+            ToolResultContent::Image(_) => "[image]".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 fn json_block(value: &impl serde::Serialize) -> String {
     format!(
@@ -343,26 +476,71 @@ fn json_block(value: &impl serde::Serialize) -> String {
         serde_json::to_string_pretty(value).unwrap_or_default()
     )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn projects_native_messages_without_losing_tool_blocks() {
-        use rig_harness::rig_core::completion::Message;
-        let row = project("id".into(), &Message::user("hello"));
-        assert_eq!(row.body, "hello");
-        assert_eq!(row.id, "id");
-        assert_eq!(
-            project("x".into(), &Message::assistant("reply")).body,
-            "reply"
+    use rig_harness::rig_core::conversation::Conversation as Thread;
+    use rig_harness::rig_core::message::{
+        AssistantMessage, Reasoning, Text, ToolFunction, ToolName,
+    };
+    fn conversation() -> Conversation {
+        let name = ToolName::new("read").unwrap();
+        let call = RigCall::from_wire(
+            "c1",
+            ToolFunction::new(name.clone(), serde_json::json!({"path": "README.md"})),
         );
-        let structured: Message = serde_json::from_value(serde_json::json!({
-            "role": "assistant", "content": [{"type": "toolcall", "id": {"provider": "test-call"}, "function": {"name": "read", "arguments": {"path": "README.md"}}}]
-        })).unwrap();
-        let projected = project("tool".into(), &structured);
-        assert!(projected.body.contains("README.md"));
-        assert!(projected.body.contains("read"));
+        Conversation::from(Thread::from_messages([
+            Message::user("hello"),
+            Message::Assistant(AssistantMessage::new(vec![
+                AssistantContent::Reasoning(Reasoning {
+                    text: "look first".into(),
+                    ..Default::default()
+                }),
+                AssistantContent::ToolCall(call.clone()),
+                AssistantContent::Text(Text::new("reading it")),
+            ])),
+            Message::User {
+                content: vec![UserContent::ToolResult(ToolResult {
+                    call: call.id.clone(),
+                    name,
+                    content: vec![ToolResultContent::Text(Text::new("file body"))],
+                    is_error: false,
+                })],
+            },
+        ]))
+    }
+    #[test]
+    fn projects_parts_as_typed_blocks() {
+        let rows = blocks("s", &conversation());
+        let kinds: Vec<_> = rows.iter().map(|row| &row.kind).collect();
+        assert!(matches!(kinds[0], RowKind::User));
+        assert_eq!(rows[0].text, "hello");
+        assert!(matches!(kinds[1], RowKind::Reasoning));
+        assert_eq!(rows[1].text, "look first");
+        assert!(matches!(kinds[2], RowKind::Tool(_)));
+        assert!(matches!(kinds[3], RowKind::Answer));
+        assert_eq!(rows[3].text, "reading it");
+        assert_eq!(rows.len(), 4, "the tool result stays with its call");
+        let RowKind::Tool(tool) = &rows[2].kind else {
+            unreachable!()
+        };
+        assert_eq!(tool.name, "read");
+        assert!(tool.arguments.contains("README.md"));
+        assert_eq!(tool.result.as_deref(), Some("file body"));
+        assert!(!tool.failed);
+        // Identity is per part, so streaming and folding keep their row.
+        assert_ne!(rows[1].id, rows[2].id);
+        assert!(rows[2].id.starts_with("s:"));
+    }
+    #[test]
+    fn skips_a_system_prompt_the_user_does_not_read() {
+        let conversation = Conversation::from(Thread::from_messages([
+            Message::system("system prompt"),
+            Message::user("hello"),
+        ]));
+        let rows = blocks("s", &conversation);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "hello");
     }
     #[test]
     fn harness_starts_switches_and_exits_without_credentials() {

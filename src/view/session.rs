@@ -95,19 +95,19 @@ mod tests {
         let mut rows: Vec<_> = (0..100)
             .map(|ix| Row {
                 id: format!("session-a:{ix}"),
-                role: "Assistant".into(),
-                body: format!("Message {ix}"),
+                kind: crate::runtime::RowKind::Answer,
+                text: format!("Message {ix}"),
             })
             .collect();
         cx.update(|cx| view.update(cx, |view, cx| view.sync(&rows, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         let first = cx.update(|cx| view.read(cx).rows[0].clone());
-        rows[0].body.push_str(" streamed update");
+        rows[0].text.push_str(" streamed update");
         cx.update(|cx| view.update(cx, |view, cx| view.sync(&rows, cx)));
         cx.update(|cx| {
             assert_eq!(view.read(cx).rows[0], first);
-            assert!(first.read(cx).row.body.ends_with("streamed update"));
+            assert!(first.read(cx).row.text.ends_with("streamed update"));
             view.read(cx).scroll.clone().update(cx, |scroll, cx| {
                 scroll.scroll_to_item(90, cx);
             });
@@ -120,8 +120,8 @@ mod tests {
                 view.sync(
                     &[Row {
                         id: "session-b:0".into(),
-                        role: "User".into(),
-                        body: "New session".into(),
+                        kind: crate::runtime::RowKind::User,
+                        text: "New session".into(),
                     }],
                     cx,
                 )
