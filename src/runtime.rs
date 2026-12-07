@@ -6,7 +6,7 @@ use rig_harness::rig_core::message::{
     AssistantContent, Message, ToolCall as RigCall, ToolResult, ToolResultContent, UserContent,
 };
 use rig_harness::rig_ecs::{
-    agent::{ActiveTurn, CallOf, Conversation, Notice, Partial, StopTurn},
+    agent::{ActiveTurn, AgentId, CallOf, Conversation, Notice, Partial, SpawnedBy, StopTurn},
     inbox::{Deliver, DeliveryMode},
     tasks::Wake,
 };
@@ -16,8 +16,20 @@ pub(crate) enum Request {
     Send(String),
     Stop,
     Pick(Entity, Option<Chosen>),
+    Show(String),
     Switch(SessionId),
     Quit,
+}
+/// One agent of the session, as the terminal view's agent list has it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AgentRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) busy: bool,
+    /// How deep it is among subagents: 0 for one the user started.
+    pub(crate) depth: usize,
+    pub(crate) model: Option<String>,
 }
 /// One part of the shown conversation, as the terminal view's transcript
 /// has them: a typed block rather than a whole message, so a front can fold
@@ -106,6 +118,8 @@ pub(crate) struct Question {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Presentation {
+    pub(crate) agents: Vec<AgentRow>,
+    pub(crate) shown: Option<String>,
     pub(crate) rows: Vec<Row>,
     pub(crate) busy: bool,
     /// The model named by its catalog reference, when the agent has one.
@@ -232,24 +246,38 @@ struct Bridge {
     next: Arc<Mutex<Option<SessionId>>>,
     session: String,
 }
-fn receive(mut bridge: ResMut<Bridge>, agents: MainAgentQuery, mut commands: Commands) {
+fn receive(
+    mut bridge: ResMut<Bridge>,
+    agents: MainAgentQuery,
+    ids: Query<(Entity, &AgentId)>,
+    mut shown: ResMut<ShownAgent>,
+    mut commands: Commands,
+) {
     let requests: Vec<_> = bridge.receiver.lock().unwrap().try_iter().collect();
+    // The agent the user looks at, or the session's main one; the terminal
+    // view sends to the same agent.
+    let target = shown.0.or_else(|| main_agent(&agents));
     for request in requests {
         match request {
             Request::Send(text) => {
-                if let Some(agent) = main_agent(&agents) {
+                if let Some(agent) = target {
                     commands.trigger(Deliver::new(agent, text, DeliveryMode::Steer));
                 } else {
                     bridge.notices.push("Agent is not ready; try again.".into());
                 }
             }
             Request::Stop => {
-                if let Some(agent) = main_agent(&agents) {
+                if let Some(agent) = target {
                     commands.trigger(StopTurn::new(agent));
                 }
             }
             Request::Pick(entity, chosen) => {
                 commands.trigger(Pick::person(entity, chosen));
+            }
+            Request::Show(id) => {
+                if let Some((entity, _)) = ids.iter().find(|(_, agent)| agent.0 == id) {
+                    shown.set_if_neq(ShownAgent(Some(entity)));
+                }
             }
             Request::Switch(id) => {
                 *bridge.next.lock().unwrap() = Some(id);
@@ -263,6 +291,18 @@ fn receive(mut bridge: ResMut<Bridge>, agents: MainAgentQuery, mut commands: Com
     }
 }
 type Unsettled = (Without<Outcome>, Without<Settled>);
+type AgentList<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static bevy_ecs::name::Name,
+        &'static AgentId,
+        &'static rig_basics::activity::Activity,
+        Option<&'static rig_harness::rig_ecs::model::ModelChoice>,
+        Has<SpawnedBy>,
+    ),
+>;
 type AgentState<'w, 's> = Query<
     'w,
     's,
@@ -278,6 +318,8 @@ type AgentState<'w, 's> = Query<
 /// user.
 #[derive(SystemParam)]
 struct Projection<'w, 's> {
+    agents: AgentList<'w, 's>,
+    parents: Query<'w, 's, &'static SpawnedBy>,
     conversations: AgentState<'w, 's>,
     partials: Query<'w, 's, (Entity, &'static Partial, &'static CallOf), Unsettled>,
     pickers: Query<'w, 's, (Entity, &'static Picker)>,
@@ -286,6 +328,7 @@ struct Projection<'w, 's> {
 fn publish(
     mut bridge: ResMut<Bridge>,
     agents: MainAgentQuery,
+    shown_agent: Res<ShownAgent>,
     shown: Projection,
     mut feedback: (
         MessageReader<Notice>,
@@ -311,7 +354,35 @@ fn publish(
         notices: bridge.notices.clone(),
         ..Default::default()
     };
-    if let Some(agent) = main_agent(&agents)
+    let main = main_agent(&agents);
+    let target = shown_agent.0.or(main);
+    let mut list: Vec<(bool, AgentRow)> = shown
+        .agents
+        .iter()
+        .map(|(entity, name, id, activity, model, spawned)| {
+            (
+                Some(entity) == main,
+                AgentRow {
+                    id: id.0.clone(),
+                    name: name.as_str().to_owned(),
+                    status: status_text(activity),
+                    busy: activity.is_busy(),
+                    depth: if spawned {
+                        shown.parents.iter_ancestors(entity).count()
+                    } else {
+                        0
+                    },
+                    model: model.map(|model| model.0.clone()),
+                },
+            )
+        })
+        .collect();
+    list.sort_by_key(|(is_main, agent)| (!is_main, agent.depth, agent.id.clone()));
+    snapshot.agents = list.into_iter().map(|(_, agent)| agent).collect();
+    snapshot.shown = target
+        .and_then(|entity| shown.agents.get(entity).ok())
+        .map(|(_, _, id, ..)| id.0.clone());
+    if let Some(agent) = target
         && let Ok((conversation, active, model, activity)) = shown.conversations.get(agent)
     {
         snapshot.ready = true;
@@ -643,13 +714,25 @@ mod tests {
             }
         }
         let first = ready(&updates);
+        assert_eq!(first.agents.len(), 1, "the session has one agent");
+        assert_eq!(first.agents[0].name, "agent");
+        assert_eq!(first.shown.as_deref(), Some(first.agents[0].id.as_str()));
+        // Showing the agent the view already shows changes nothing, and an
+        // unknown id is ignored rather than leaving no agent shown.
+        assert!(runtime.request(Request::Show(first.agents[0].id.clone())));
+        assert!(runtime.request(Request::Show("no such agent".into())));
         // A slash command exercises delivery and notices without a provider request.
         assert!(runtime.request(Request::Send(
             "/model wings-test-missing-provider/missing".into()
         )));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            if !ready(&updates).notices.is_empty() {
+            let snapshot = ready(&updates);
+            if !snapshot.notices.is_empty() {
+                assert_eq!(
+                    snapshot.shown, first.shown,
+                    "showing an agent changes which one is shown"
+                );
                 break;
             }
             assert!(std::time::Instant::now() < until);

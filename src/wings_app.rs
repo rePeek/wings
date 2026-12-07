@@ -4,8 +4,8 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable,
-        button::Button,
+        ActiveTheme, Disableable, Selectable,
+        button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
     },
     *,
@@ -152,6 +152,76 @@ impl WingsApp {
             }
         }
     }
+    fn show(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.runtime.request(Request::Show(id.to_owned())) {
+            self.error = None;
+        }
+        cx.notify();
+    }
+    /// The session's agents, as the terminal view lists them: the main
+    /// agent first, each with what it is doing and the model it talks to.
+    fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let selected = self.presentation.shown.clone();
+        div()
+            .flex()
+            .flex_col()
+            .w_64()
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Agents"),
+            )
+            .child(
+                div()
+                    .id("agents-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(self.presentation.agents.iter().map(|agent| {
+                        let id = agent.id.clone();
+                        let is_shown = selected.as_deref() == Some(agent.id.as_str());
+                        let mut row =
+                            Button::new(SharedString::from(format!("agent-{}", agent.id)))
+                                .ghost()
+                                .selected(is_shown)
+                                .w_full()
+                                .justify_start()
+                                .on_click(cx.listener(move |this, _, _, cx| this.show(&id, cx)));
+                        row = match agent.depth {
+                            0 => row,
+                            1 => row.pl_3(),
+                            _ => row.pl_6(),
+                        };
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap_0p5()
+                                .min_w_0()
+                                .child(div().text_sm().child(agent.name.clone()))
+                                .child(div().text_xs().text_color(muted).child(format!(
+                                    "{} · {}",
+                                    agent.status,
+                                    agent.model.as_deref().unwrap_or("No model")
+                                ))),
+                        )
+                    })),
+            )
+    }
 }
 impl Render for WingsApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -159,7 +229,7 @@ impl Render for WingsApp {
         div()
             .key_context("WingsApp")
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -178,7 +248,15 @@ impl Render for WingsApp {
                 this.selected.clear();
                 cx.notify();
             }))
+            .child(self.render_agents(cx))
             .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
                 div()
                     .p_3()
                     .flex()
@@ -344,6 +422,7 @@ impl Render for WingsApp {
                         "Session {}",
                         &self.presentation.session[..self.presentation.session.len().min(8)]
                     )),
-            )
+            ),
+        )
     }
 }
