@@ -55,6 +55,12 @@ pub(crate) enum RowKind {
     Tool(ToolCall),
     /// A structured part without a dedicated rendering yet.
     Data,
+    /// Where a stop cut a turn off, under its last block.
+    Stopped {
+        /// Whether that block is a reply, which the stop cut short;
+        /// otherwise nothing answered the request.
+        replied: bool,
+    },
 }
 /// A tool call and its result, as the transcript shows them.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +84,8 @@ impl RowKind {
             Self::Tool(tool) if tool.failed => format!("Tool · {} · failed", tool.name),
             Self::Tool(tool) => format!("Tool · {}", tool.name),
             Self::Data => "Content".into(),
+            Self::Stopped { replied: true } => "Stopped".into(),
+            Self::Stopped { replied: false } => "Stopped before replying".into(),
         }
     }
     /// Whether the row is folded until the user opens it.
@@ -507,7 +515,15 @@ fn guard_mutations(
 /// system message or stop marker left out because neither is part of what
 /// the user reads.
 fn blocks(session: &str, conversation: &Conversation) -> Vec<Row> {
+    use rig_harness::rig_core::conversation::TurnEnd;
     let messages = conversation.messages();
+    let stops: std::collections::HashSet<_> = conversation
+        .turns()
+        .filter_map(|(_, record)| match record.end {
+            Some(TurnEnd::Stopped { at, .. }) => at,
+            _ => None,
+        })
+        .collect();
     let mut rows = Vec::new();
     for entry in conversation.entries() {
         let index = entry.index;
@@ -570,6 +586,15 @@ fn blocks(session: &str, conversation: &Conversation) -> Vec<Row> {
                     }
                 }
             }
+        }
+        if stops.contains(&entry.id) {
+            rows.push(Row {
+                id: id("stopped"),
+                kind: RowKind::Stopped {
+                    replied: matches!(entry.message, Message::Assistant(_)),
+                },
+                text: String::new(),
+            });
         }
     }
     rows
@@ -693,6 +718,25 @@ mod tests {
         let rows = blocks("s", &conversation);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "hello");
+    }
+    #[test]
+    fn marks_where_a_stop_cut_a_turn_off() {
+        use rig_harness::rig_core::conversation::TurnEnd;
+        let mut thread =
+            Thread::from_messages([Message::user("hello"), Message::assistant("cut short")]);
+        let at = thread.id(1).unwrap();
+        thread.open_turn();
+        assert!(thread.end_turn(TurnEnd::Stopped {
+            by: None,
+            at: Some(at),
+            calls: Vec::new(),
+        }));
+        let rows = blocks("s", &Conversation::from(thread));
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(
+            rows.last().map(|row| &row.kind),
+            Some(RowKind::Stopped { replied: true })
+        ));
     }
     #[test]
     fn harness_starts_switches_and_exits_without_credentials() {

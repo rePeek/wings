@@ -67,7 +67,13 @@ impl Render for MessageView {
         };
         // Reasoning and tool calls fold, as the terminal view keeps them
         // out of the reading line until asked for.
-        let body = if self.row.kind.is_foldable() {
+        let body = if matches!(self.row.kind, RowKind::Stopped { .. }) {
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label)
+                .into_any_element()
+        } else if self.row.kind.is_foldable() {
             let open = self.open;
             Collapsible::new()
                 .open(open)

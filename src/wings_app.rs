@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Selectable,
         button::{Button, ButtonVariants},
-        input::{Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
     },
     *,
 };
@@ -23,7 +23,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub(crate) struct WingsApp {
     runtime: Runtime,
     presentation: Presentation,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     session_id: Entity<InputState>,
     history: Entity<SessionView>,
     connected: bool,
@@ -36,12 +36,17 @@ pub(crate) struct WingsApp {
 impl WingsApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (runtime, updates) = Runtime::start();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message the agent"));
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Message the agent")
+                .submit_on_enter(true)
+                .auto_grow(1, 8)
+        });
         let session_id = cx.new(|cx| InputState::new(window, cx).placeholder("Session ID"));
         let history = cx.new(SessionView::new);
         input.read(cx).focus_handle(cx).focus(window, cx);
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.send(window, cx);
             }
         });
@@ -358,7 +363,7 @@ impl Render for WingsApp {
                             && self.presentation.question.is_none()
                             && self.input.read(cx).value().is_empty())
                         .then_some(
-                            "Enter send · Esc stop · Ctrl+N new session · Ctrl+O open session",
+                            "Enter send · Shift+Enter newline · Esc stop · Ctrl+N new session · Ctrl+O open session",
                         ),
                     ),
             )
@@ -367,7 +372,7 @@ impl Render for WingsApp {
                     .p_3()
                     .flex()
                     .gap_2()
-                    .child(Input::new(&self.input).flex_1())
+                    .child(Textarea::new(&self.input).flex_1())
                     .child(
                         Button::new("send")
                             .label(if self.presentation.question.is_some() {
