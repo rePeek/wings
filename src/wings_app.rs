@@ -1,462 +1,317 @@
-use gpui_kit::component::{ActiveTheme, Disableable, button::Button};
-use gpui_kit::*;
+use crate::{
+    runtime::{Presentation, Request, Runtime},
+    view::session::SessionView,
+};
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable,
+        button::Button,
+        input::{Input, InputEvent, InputState},
+    },
+    *,
+};
+use rig_harness::{harness_protocol::SessionId, prelude::Chosen};
 
-use crate::view::session::SessionView;
-use std::collections::HashMap;
-use wings_session::{Session, SessionConfig, SessionId};
-
-actions!(
-    wings,
-    [
-        NewSession,
-        NextSession,
-        PreviousSession,
-        CloseSession,
-        ImportSession
-    ]
-);
-
+actions!(wings, [SendPrompt, StopReply, NewSession, OpenSession]);
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("escape", StopReply, Some("WingsApp")),
         KeyBinding::new("ctrl-n", NewSession, Some("WingsApp")),
-        KeyBinding::new("ctrl-o", ImportSession, Some("WingsApp")),
-        KeyBinding::new("ctrl-tab", NextSession, Some("WingsApp")),
-        KeyBinding::new("ctrl-shift-tab", PreviousSession, Some("WingsApp")),
-        KeyBinding::new("ctrl-w", CloseSession, Some("WingsApp")),
     ]);
 }
-
 pub(crate) struct WingsApp {
-    sessions: Vec<Session>,
-    // None exactly when sessions is empty; otherwise references a retained session.
-    active: Option<SessionId>,
-    next_sequence: u64,
-    focus_handle: FocusHandle,
-    views: HashMap<SessionId, Entity<SessionView>>,
-    importing: bool,
-    import_error: Option<String>,
+    runtime: Runtime,
+    presentation: Presentation,
+    input: Entity<InputState>,
+    session_id: Entity<InputState>,
+    history: Entity<SessionView>,
+    connected: bool,
+    selected: Vec<usize>,
+    error: Option<String>,
+    _input_subscription: Subscription,
+    _updates: Task<()>,
+    _quit: Subscription,
 }
-
 impl WingsApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let session = Session::new(
-            "Session 1",
-            SessionConfig::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
-        );
-        let active = Some(session.id());
-        let view = cx.new(|cx| SessionView::new(&session, cx));
-        let views = HashMap::from([(session.id(), view)]);
-        Self {
-            sessions: vec![session],
-            active,
-            next_sequence: 2,
-            focus_handle,
-            views,
-            importing: false,
-            import_error: None,
-        }
-    }
-
-    fn active_index(&self) -> Option<usize> {
-        self.sessions
-            .iter()
-            .position(|session| Some(session.id()) == self.active)
-    }
-
-    fn add_session(&mut self, session: Session, cx: &mut Context<Self>) {
-        let id = session.id();
-        if self.sessions.iter().any(|existing| existing.id() == id) {
-            self.active = Some(id);
-        } else {
-            self.views
-                .insert(id, cx.new(|cx| SessionView::new(&session, cx)));
-            self.sessions.push(session);
-            self.active = Some(id);
-        }
-        cx.notify();
-    }
-
-    fn import_session(&mut self, _: &ImportSession, window: &mut Window, cx: &mut Context<Self>) {
-        if self.importing {
-            return;
-        }
-        self.importing = true;
-        self.import_error = None;
-        cx.notify();
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open Wings JSON".into()),
+        let (runtime, updates) = Runtime::start();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message the agent"));
+        let session_id = cx.new(|cx| InputState::new(window, cx).placeholder("Session ID"));
+        let history = cx.new(SessionView::new);
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.send(window, cx);
+            }
         });
-        cx.spawn_in(window, async move |owner, cx| {
-            let result = match prompt.await {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        Some(
-                            cx.background_spawn(async move {
-                                match path.extension().and_then(|s| s.to_str()) {
-                                    Some(extension) if extension.eq_ignore_ascii_case("json") => {}
-                                    _ => return Err("Choose a Wings .json file.".to_owned()),
-                                }
-                                wings_session::storage::load(path)
-                                    .map_err(|error| error.to_string())
-                            })
-                            .await,
-                        )
-                    } else {
-                        None
-                    }
+        let quit = cx.on_app_quit(|this: &mut Self, _| {
+            this.runtime.request(Request::Quit);
+            let done = this.runtime.done.clone();
+            async move {
+                let _ = done.recv().await;
+            }
+        });
+        let task = cx.spawn(async move |owner, cx| {
+            while let Ok(snapshot) = updates.recv().await {
+                if owner
+                    .update(cx, |this: &mut Self, cx| {
+                        if this.presentation.question.as_ref().map(|q| q.entity)
+                            != snapshot.question.as_ref().map(|q| q.entity)
+                        {
+                            this.selected.clear();
+                        }
+                        this.history
+                            .update(cx, |history, cx| history.sync(&snapshot.rows, cx));
+                        this.presentation = snapshot;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
                 }
-                Ok(Ok(None)) => None,
-                Ok(Err(error)) => Some(Err(error.to_string())),
-                Err(error) => Some(Err(error.to_string())),
-            };
-            let _ = owner.update_in(cx, |this, window, cx| {
-                this.importing = false;
-                match result {
-                    Some(Ok(session)) => this.add_session(session, cx),
-                    Some(Err(error)) => {
-                        this.import_error = Some(format!("Couldn’t open session. {error}"))
-                    }
-                    None => {}
-                }
-                this.focus_handle.focus(window, cx);
+            }
+            let _ = owner.update(cx, |this, cx| {
+                this.connected = false;
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    fn new_session(&mut self, _: &NewSession, _: &mut Window, cx: &mut Context<Self>) {
-        let session = Session::new(
-            format!("Session {}", self.next_sequence),
-            SessionConfig::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
-        );
-        self.next_sequence = self
-            .next_sequence
-            .checked_add(1)
-            .expect("Session name sequence exhausted");
-        self.add_session(session, cx);
-    }
-
-    fn next_session(&mut self, _: &NextSession, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.active_index() {
-            self.activate((index + 1) % self.sessions.len(), cx);
+        });
+        Self {
+            runtime,
+            presentation: Presentation::default(),
+            input,
+            session_id,
+            history,
+            connected: true,
+            selected: Vec::new(),
+            error: None,
+            _input_subscription: subscription,
+            _updates: task,
+            _quit: quit,
         }
     }
-
-    fn previous_session(&mut self, _: &PreviousSession, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.active_index() {
-            self.activate((index + self.sessions.len() - 1) % self.sessions.len(), cx);
-        }
-    }
-
-    fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
-        let id = self.sessions[index].id();
-        if self.active != Some(id) {
-            self.active = Some(id);
-            cx.notify();
-        }
-    }
-
-    fn close_session(&mut self, _: &CloseSession, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.active_index() else {
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        if !self.connected || !self.presentation.ready {
             return;
+        }
+        let request = if let Some(question) = &self.presentation.question {
+            if question.secret {
+                self.error = Some(
+                    "Secret entry is not supported yet. Sign in using rig in a terminal.".into(),
+                );
+                cx.notify();
+                return;
+            }
+            if self.selected.is_empty() && (!question.free_text || text.trim().is_empty()) {
+                return;
+            }
+            Request::Pick(
+                question.entity,
+                Some(Chosen {
+                    items: self.selected.clone(),
+                    text: (question.free_text && !text.trim().is_empty()).then_some(text),
+                }),
+            )
+        } else {
+            if text.trim().is_empty() {
+                return;
+            }
+            Request::Send(text)
         };
-        let removed = self.sessions.remove(index);
-        self.views.remove(&removed.id());
-        self.active = self
-            .sessions
-            .get(index.min(self.sessions.len().saturating_sub(1)))
-            .map(Session::id);
-        // Closing a focused button must not leave shortcuts without a focus path.
-        self.focus_handle.focus(window, cx);
+        if self.runtime.request(request) {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.selected.clear();
+        } else {
+            self.connected = false;
+        }
         cx.notify();
     }
+    fn switch(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if self.runtime.request(Request::Switch(id)) {
+            self.presentation.ready = false;
+            self.error = None;
+        }
+        cx.notify();
+    }
+    fn open(&mut self, cx: &mut Context<Self>) {
+        match self.session_id.read(cx).value().trim().parse::<SessionId>() {
+            Ok(id) => {
+                let dir = rig_harness::harness_protocol::Home::from_env().session(&id);
+                if dir.path().is_dir() {
+                    self.switch(id, cx);
+                } else {
+                    self.error = Some("Session not found in RIG_HOME.".into());
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
 }
-
 impl Render for WingsApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self
-            .active_index()
-            .map_or("No active session", |index| self.sessions[index].name());
+        let question = self.presentation.question.clone();
         div()
             .key_context("WingsApp")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::new_session))
-            .on_action(cx.listener(Self::next_session))
-            .on_action(cx.listener(Self::previous_session))
-            .on_action(cx.listener(Self::close_session))
-            .on_action(cx.listener(Self::import_session))
             .flex()
             .flex_col()
             .size_full()
-            .p_4()
-            .gap_4()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(div().text_xl().child(title.to_owned()))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{} sessions open", self.sessions.len())),
+            .on_action(cx.listener(|this, _: &SendPrompt, window, cx| this.send(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &NewSession, _, cx| this.switch(SessionId::generate(), cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenSession, _, cx| this.open(cx)))
+            .on_action(cx.listener(|this, _: &StopReply, _, cx| {
+                let request = this
+                    .presentation
+                    .question
+                    .as_ref()
+                    .map_or(Request::Stop, |q| Request::Pick(q.entity, None));
+                this.runtime.request(request);
+                this.selected.clear();
+                cx.notify();
+            }))
             .child(
                 div()
+                    .p_3()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .gap_2()
-                    .child(Button::new("import-session").label(if self.importing { "Opening session…" } else { "Open session…" })
-                        .disabled(self.importing).on_click(|_, window, cx| window.dispatch_action(Box::new(ImportSession), cx)))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().child("Wings"))
                     .child(
-                        Button::new("new-session").label("New session").on_click(
-                            |_, window, cx| window.dispatch_action(Box::new(NewSession), cx),
-                        ),
-                    )
-                    .child(
-                        Button::new("previous-session")
-                            .label("Previous session")
-                            .disabled(self.sessions.len() < 2)
+                        Button::new("new-session")
+                            .label("New session")
+                            .disabled(!self.connected || !self.presentation.ready)
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(PreviousSession), cx)
+                                window.dispatch_action(Box::new(NewSession), cx)
                             }),
                     )
+                    .child(Input::new(&self.session_id).flex_1())
                     .child(
-                        Button::new("next-session")
-                            .label("Next session")
-                            .disabled(self.sessions.len() < 2)
+                        Button::new("open-session")
+                            .label("Open session")
+                            .disabled(!self.connected || !self.presentation.ready)
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(NextSession), cx)
-                            }),
-                    )
-                    .child(
-                        Button::new("close-session")
-                            .label("Close session")
-                            .disabled(self.active.is_none())
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(CloseSession), cx)
+                                window.dispatch_action(Box::new(OpenSession), cx)
                             }),
                     ),
             )
-            .children(self.import_error.as_ref().map(|error| div().text_sm().text_color(cx.theme().danger).child(error.clone())))
-            .child(div().flex_1().min_h_0().w_full().children(self.active.and_then(|id| self.views.get(&id).cloned())))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Session viewer · Readonly"))
+            .child(div().flex_1().min_h_0().child(self.history.clone()))
+            .children(question.map(|q| {
+                let entity = q.entity;
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(q.title)
+                    .child(q.body)
+                    .children(q.choices.into_iter().enumerate().map(|(ix, label)| {
+                        Button::new(("choice", ix))
+                            .label(if self.selected.contains(&ix) {
+                                format!("✓ {label}")
+                            } else {
+                                label
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .presentation
+                                    .question
+                                    .as_ref()
+                                    .is_none_or(|q| q.entity != entity)
+                                {
+                                    return;
+                                }
+                                if q.multiple {
+                                    if this.selected.contains(&ix) {
+                                        this.selected.retain(|at| *at != ix);
+                                    } else {
+                                        this.selected.push(ix);
+                                        this.selected.sort_unstable();
+                                    }
+                                } else {
+                                    this.selected = vec![ix];
+                                }
+                                cx.notify();
+                            }))
+                    }))
+                    .child(Button::new("cancel-question").label("Cancel").on_click(
+                        move |_, window, cx| window.dispatch_action(Box::new(StopReply), cx),
+                    ))
+            }))
             .child(
                 div()
+                    .px_4()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "Ctrl+O: open · Ctrl+N: new · Ctrl+Tab: next · Ctrl+Shift+Tab: previous · Ctrl+W: close",
+                    .text_color(cx.theme().danger)
+                    .children(self.error.clone())
+                    .children(
+                        self.presentation
+                            .notices
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .rev()
+                            .cloned()
+                            .map(|text| div().child(text)),
                     ),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{WingsApp, bind_keys};
-    use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-
-    #[gpui_kit::test]
-    fn keyboard_session_lifecycle(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            bind_keys(cx);
-        });
-        let (handle, app) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| WingsApp::new(window, cx))
-            })
-            .unwrap()
-        });
-        let original = cx.update(|cx| app.read(cx).active.unwrap());
-        for key in ["ctrl-n", "ctrl-n", "ctrl-tab"] {
-            cx.update_window(handle, |_, window, cx| window.press(key, cx))
-                .unwrap();
-        }
-        cx.update(|cx| {
-            let app = app.read(cx);
-            assert_eq!(app.sessions.len(), 3);
-            assert_eq!(app.active, Some(original));
-            assert_eq!(app.sessions[0].name(), "Session 1");
-        });
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-tab", cx))
-            .unwrap();
-        cx.update(|cx| assert_eq!(app.read(cx).active_index(), Some(2)));
-        for expected in [Some(1), Some(0), None, None] {
-            cx.update_window(handle, |_, window, cx| window.press("ctrl-w", cx))
-                .unwrap();
-            cx.update(|cx| assert_eq!(app.read(cx).active_index(), expected));
-        }
-        for key in ["ctrl-tab", "ctrl-shift-tab", "ctrl-n"] {
-            cx.update_window(handle, |_, window, cx| window.press(key, cx))
-                .unwrap();
-        }
-        cx.update(|cx| {
-            let app = app.read(cx);
-            assert_eq!(app.sessions.len(), 1);
-            assert_eq!(app.sessions[0].name(), "Session 4");
-            assert_ne!(app.active, Some(original));
-        });
-    }
-
-    #[gpui_kit::test]
-    fn buttons_dispatch_actions_and_close_selects_right_neighbor(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            bind_keys(cx);
-        });
-        let (handle, app) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| WingsApp::new(window, cx))
-            })
-            .unwrap()
-        });
-        for button in [
-            "new-session",
-            "new-session",
-            "previous-session",
-            "close-session",
-        ] {
-            cx.update_window(handle, |_, window, cx| window.click(button, cx))
-                .unwrap();
-            cx.run_until_parked();
-        }
-        cx.update(|cx| {
-            let app = app.read(cx);
-            assert_eq!(app.sessions.len(), 2);
-            assert_eq!(app.active_index(), Some(1));
-            assert_eq!(app.sessions[1].name(), "Session 3");
-        });
-    }
-
-    #[gpui_kit::test]
-    fn empty_state_recovers_after_pointer_close(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            bind_keys(cx);
-        });
-        let (handle, app) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| WingsApp::new(window, cx))
-            })
-            .unwrap()
-        });
-        cx.update_window(handle, |_, window, cx| {
-            window.press("ctrl-tab", cx);
-            window.press("ctrl-shift-tab", cx);
-        })
-        .unwrap();
-        cx.update(|cx| assert_eq!(app.read(cx).active_index(), Some(0)));
-        cx.update_window(handle, |_, window, cx| window.click("close-session", cx))
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            for id in ["close-session", "next-session", "previous-session"] {
-                assert_eq!(window.find(id).disabled(), Some(true));
-                window.click(id, cx);
-            }
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.update(|cx| {
-            assert!(app.read(cx).sessions.is_empty());
-            assert_eq!(app.read(cx).active, None);
-        });
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-n", cx))
-            .unwrap();
-        cx.update(|cx| {
-            let app = app.read(cx);
-            assert_eq!(app.active_index(), Some(0));
-            assert_eq!(app.sessions[0].name(), "Session 2");
-        });
-    }
-}
-
-#[cfg(test)]
-mod viewer_tests {
-    use super::{WingsApp, bind_keys};
-    use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-
-    #[gpui_kit::test]
-    fn opens_files_switches_sessions_and_recovers_from_failure(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            bind_keys(cx);
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("conversation.json");
-        let mut session = wings_session::Session::new(
-            "Hello viewer",
-            wings_session::SessionConfig::new("/synthetic"),
-        );
-        session
-            .append(
-                wings_session::Message::new(
-                    "user",
-                    serde_json::json!({"content": "Hello viewer"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                )
-                .unwrap(),
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .gap_2()
+                    .child(Input::new(&self.input).flex_1())
+                    .child(
+                        Button::new("send")
+                            .label(if self.presentation.question.is_some() {
+                                "Confirm"
+                            } else {
+                                "Send"
+                            })
+                            .disabled(!self.connected || !self.presentation.ready)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(SendPrompt), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("stop")
+                            .label("Stop")
+                            .disabled(!self.presentation.busy)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(StopReply), cx)
+                            }),
+                    ),
             )
-            .unwrap();
-        wings_session::storage::save(&path, &session).unwrap();
-        let (handle, app) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| WingsApp::new(window, cx))
-            })
-            .unwrap()
-        });
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
-            .unwrap();
-        cx.run_until_parked();
-        cx.simulate_path_prompt_response(|options| {
-            assert!(options.files);
-            Some(vec![path.clone()])
-        });
-        cx.run_until_parked();
-        let imported = cx.update(|cx| {
-            let app = app.read(cx);
-            assert!(!app.importing);
-            assert!(app.import_error.is_none(), "{:?}", app.import_error);
-            assert_eq!(app.sessions.len(), 2);
-            assert_eq!(app.sessions[1].name(), "Hello viewer");
-            assert_eq!(app.sessions[1].history_path().unwrap().len(), 1);
-            app.active.unwrap()
-        });
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-tab", cx))
-            .unwrap();
-        cx.update(|cx| assert_ne!(app.read(cx).active, Some(imported)));
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-tab", cx))
-            .unwrap();
-        cx.update(|cx| assert_eq!(app.read(cx).active, Some(imported)));
-        cx.update_window(handle, |_, window, cx| window.click("import-session", cx))
-            .unwrap();
-        cx.run_until_parked();
-        cx.simulate_path_prompt_response(|_| None);
-        cx.run_until_parked();
-        cx.update(|cx| assert!(!app.read(cx).importing));
-        let bad = dir.path().join("broken.json");
-        std::fs::write(&bad, "{").unwrap();
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
-            .unwrap();
-        cx.run_until_parked();
-        cx.simulate_path_prompt_response(|_| Some(vec![bad]));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let app = app.read(cx);
-            assert!(app.import_error.is_some());
-            assert_eq!(app.active, Some(imported));
-            assert_eq!(app.sessions.len(), 2);
-        });
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{} · {}",
+                        self.presentation.session,
+                        if !self.connected {
+                            "Disconnected"
+                        } else if !self.presentation.ready {
+                            "Starting…"
+                        } else if self.presentation.busy {
+                            "Working · Esc to stop"
+                        } else {
+                            "Ready · Enter to send"
+                        }
+                    )),
+            )
     }
 }

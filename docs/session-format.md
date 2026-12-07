@@ -1,9 +1,9 @@
-# Wings 会话格式
+# 会话存储
 
-会话由 `wings-session` 拥有，使用原生 JSON 快照：`schema_version: 1` 与 `session` 对象。Session 包含身份、配置、不可变消息条目和显式 head；每个 Entry 保留父条目关系，形成 Conversation Tree。
+Wings 使用 rig-harness / rig-memory 的原生会话存储，不再定义自己的 JSON 快照格式。
 
-`storage::load` 加载并校验整个图；`storage::save` 校验后原子替换快照。消息保留 role 和任意嵌套 JSON 字段。具体约束见 [wings-session](../crates/wings-session/README.md)。
+默认位置为 `RIG_HOME/sessions/<session-id>/`，未设置 `RIG_HOME` 时使用 `~/.rig`。界面底部显示当前 ID；将该 ID 填入顶部输入框后点击 Open session 恢复。Ctrl+N 新建会话，切换前由 harness 停止并保存旧会话。
 
-Viewer 只打开 Wings `.json` 文件，显示保存 head 的历史路径。已转换并保存为 Wings 格式的会话不受运行时删除影响。Pi 历史 JSONL 不再支持直接打开，也不提供兼容层。
+旧实验格式 `schema_version: 1` 的 Wings JSON 文件不再支持导入，也不会自动覆盖或转换为 Rig 会话。迁移只删除代码，不删除用户现有文件。
 
-Context 投影和从任意分支继续对话属于后续 RIG-2，不改变现有 Session Tree 核心结构。
+模型、消息、工具调用及恢复语义由上游 Rig 管理。Wings 的 Row / Presentation 只是跨线程的展示投影，不是持久化格式。

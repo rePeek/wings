@@ -1,59 +1,13 @@
-# Session Viewer
+# 桌面前端
 
-The application opens Wings `.json` snapshots through **Open session…** or
-`Ctrl+O`. Loading runs on the background executor; cancellation leaves the current
-session unchanged, and errors appear inline without replacing the current content.
-Reopening a snapshot with the same session identity activates the existing open
-session rather than replacing it.
+运行：`nix develop --command cargo run`。Provider 凭据和 Rig 配置沿用上游环境与 `RIG_HOME`，不要在提示词里输入密钥。
 
-The viewer shows only `Session::history_path()` for the saved head, not the entire
-tree. It displays stored messages without executable Context projection.
+- 输入消息，Enter 或 Send 发送。工作中发送会引导当前执行；Esc 或 Stop 停止。
+- `/model` 打开模型选择；选择后点击 Confirm。也可输入 `/model vendor/model`。
+- 问题显示在输入区上方；选择一个或多个选项后 Confirm，支持文本的问题可在输入框补充。Cancel / Esc 取消。
+- New session / Ctrl+N 新建；输入已有 Session ID 后 Open session 恢复。
+- 会话记录使用虚拟列表；向上滚动阅读历史，使用列表的跳到底部按钮恢复跟随。
 
-## Reading
+文本渲染为 Markdown，非文本原生块暂以 JSON 代码块展示，避免丢失推理、工具参数和结果。密钥 picker 暂不接受输入，请使用 Rig 终端完成登录。
 
-- User messages use a muted surface; assistant messages show role/model metadata.
-- String and block-array text render through GPUI Kit TextView Markdown, with
-  selection enabled. Standard component text-selection/copy behavior is reused.
-- Thinking, tool arguments, tool results and unknown blocks use disclosures.
-- Tool arguments and unknown content are shown as fenced JSON.
-- Embedded PNG/JPEG/GIF/WebP blocks render through TextView's Markdown image support;
-  unsupported image payloads fall back to JSON. No custom text/image engine is used.
-- The virtualized MessageScroller owns transcript scrolling. Each open session keeps
-  its own view, reading position and disclosure states until closed.
-- Existing new/next/previous/close commands and shortcuts remain available.
-
-There is no composer, Agent execution, automatic saving, startup recovery or history
-tree navigation in this phase. The Session Tree and native storage schema are unchanged.
-
-## Verification
-
-`cargo test -p wings` includes headless UI integration tests for file-picker import,
-cancellation/error recovery, session switching and pointer/keyboard disclosure;
-plus content-adapter and long-history/current-head-path tests. State and native
-interaction assertions are not pixel-level visual evidence.
-
-An opt-in private-file smoke test renders a real imported conversation at its head,
-middle and tail without copying private content into the repository:
-
-```sh
-WINGS_VIEWER_SESSION=/path/to/session.json \
-  cargo test -p wings real_session_viewer_smoke -- --ignored --nocapture
-```
-
-Manual native-window review
-of light/dark appearance, wrapping at narrow widths, zoom, clipboard selection,
-image decoding and scroll ergonomics remains necessary. Run `nix develop -c cargo run`,
-press `Ctrl+O`, and select a session file to perform that review.
-
-## Scroll-state ownership
-
-Each visited content block retains its TextViewState in the owning MessageView,
-rather than relying on virtual-row keyed element state. Scrolling a row out and
-back in therefore reuses parsed Markdown and selection state. Folded details are
-not parsed until first expanded. Parser content changes remeasure only the owning
-row; selection notifications do not invalidate row geometry. Cached text states
-are released when their session view is closed.
-
-Regression tests assert text entity identity across repeated virtual scrolling and
-disclosure toggles. This establishes state reuse, not a native GPU frame-time target;
-first-visit parsing/layout and very large individual messages still need profiling.
+验证：`cargo check --all-targets`、`cargo test`、`cargo clippy --all-targets -- -D warnings`。自动测试不调用付费模型；真实模型、工具审批以及桌面窗口需要单独人工测试。
