@@ -1,4 +1,3 @@
-use crate::runtime::{Row, RowKind, ToolCall};
 use gpui_kit::{
     component::{
         ActiveTheme,
@@ -9,6 +8,7 @@ use gpui_kit::{
     },
     *,
 };
+use wings_runtime::{Row, RowKind, ToolCall};
 pub(crate) struct MessageView {
     pub(crate) row: Row,
     open: bool,

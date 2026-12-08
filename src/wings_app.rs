@@ -1,7 +1,4 @@
-use crate::{
-    runtime::{Presentation, Request, Runtime},
-    view::session::SessionView,
-};
+use crate::view::session::SessionView;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Selectable,
@@ -10,7 +7,7 @@ use gpui_kit::{
     },
     *,
 };
-use rig_harness::{harness_protocol::SessionId, prelude::Chosen};
+use wings_runtime::{Choice, Presentation, Request, Runtime};
 
 actions!(wings, [SendPrompt, StopReply, NewSession, OpenSession]);
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -61,8 +58,8 @@ impl WingsApp {
             while let Ok(snapshot) = updates.recv().await {
                 if owner
                     .update(cx, |this: &mut Self, cx| {
-                        if this.presentation.question.as_ref().map(|q| q.entity)
-                            != snapshot.question.as_ref().map(|q| q.entity)
+                        if this.presentation.question.as_ref().map(|q| q.id)
+                            != snapshot.question.as_ref().map(|q| q.id)
                         {
                             this.selected.clear();
                         }
@@ -112,8 +109,8 @@ impl WingsApp {
                 return;
             }
             Request::Pick(
-                question.entity,
-                Some(Chosen {
+                question.id,
+                Some(Choice {
                     items: self.selected.clone(),
                     text: (question.free_text && !text.trim().is_empty()).then_some(text),
                 }),
@@ -133,29 +130,25 @@ impl WingsApp {
         }
         cx.notify();
     }
-    fn switch(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        if self.runtime.request(Request::Switch(id)) {
+    fn switch(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.runtime.request(Request::Switch(text)) {
             self.presentation.ready = false;
             self.error = None;
         }
         cx.notify();
     }
     fn open(&mut self, cx: &mut Context<Self>) {
-        match self.session_id.read(cx).value().trim().parse::<SessionId>() {
-            Ok(id) => {
-                let dir = rig_harness::harness_protocol::Home::from_env().session(&id);
-                if dir.path().is_dir() {
-                    self.switch(id, cx);
-                } else {
-                    self.error = Some("Session not found in RIG_HOME.".into());
-                    cx.notify();
-                }
-            }
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-            }
+        let id = self.session_id.read(cx).value().trim().to_owned();
+        if !id.is_empty() {
+            self.switch(id, cx);
         }
+    }
+    fn new_session(&mut self, cx: &mut Context<Self>) {
+        if self.runtime.request(Request::New) {
+            self.presentation.ready = false;
+            self.error = None;
+        }
+        cx.notify();
     }
     fn show(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.runtime.request(Request::Show(id.to_owned())) {
@@ -238,7 +231,7 @@ impl Render for WingsApp {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| this.send(window, cx)))
             .on_action(
-                cx.listener(|this, _: &NewSession, _, cx| this.switch(SessionId::generate(), cx)),
+                cx.listener(|this, _: &NewSession, _, cx| this.new_session(cx)),
             )
             .on_action(cx.listener(|this, _: &OpenSession, _, cx| this.open(cx)))
             .on_action(cx.listener(|this, _: &StopReply, _, cx| {
@@ -246,7 +239,7 @@ impl Render for WingsApp {
                     .presentation
                     .question
                     .as_ref()
-                    .map_or(Request::Stop, |q| Request::Pick(q.entity, None));
+                    .map_or(Request::Stop, |q| Request::Pick(q.id, None));
                 this.runtime.request(request);
                 this.selected.clear();
                 cx.notify();
@@ -288,7 +281,7 @@ impl Render for WingsApp {
             )
             .child(div().flex_1().min_h_0().child(self.history.clone()))
             .children(question.map(|q| {
-                let entity = q.entity;
+                let id = q.id;
                 div()
                     .p_3()
                     .flex()
@@ -310,7 +303,7 @@ impl Render for WingsApp {
                                     .presentation
                                     .question
                                     .as_ref()
-                                    .is_none_or(|q| q.entity != entity)
+                                    .is_none_or(|q| q.id != id)
                                 {
                                     return;
                                 }

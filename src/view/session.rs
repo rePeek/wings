@@ -1,10 +1,10 @@
 use super::message::MessageView;
-use crate::runtime::Row;
 use gpui_kit::{
     component::message_scroller::{MessageScroller, MessageScrollerState},
     *,
 };
 use std::{collections::HashMap, rc::Rc};
+use wings_runtime::Row;
 pub(crate) struct SessionView {
     rows: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
@@ -80,9 +80,9 @@ impl Render for SessionView {
 #[cfg(test)]
 mod tests {
     use super::SessionView;
-    use crate::runtime::Row;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+    use wings_runtime::Row;
 
     #[gpui_kit::test]
     fn transcript_updates_keep_identity_and_switch_removes_old_rows(cx: &mut TestAppContext) {
@@ -96,7 +96,7 @@ mod tests {
         let mut rows: Vec<_> = (0..100)
             .map(|ix| Row {
                 id: format!("session-a:{ix}"),
-                kind: crate::runtime::RowKind::Answer,
+                kind: wings_runtime::RowKind::Answer,
                 text: format!("Message {ix}"),
             })
             .collect();
@@ -121,7 +121,7 @@ mod tests {
                 view.sync(
                     &[Row {
                         id: "session-b:0".into(),
-                        kind: crate::runtime::RowKind::User,
+                        kind: wings_runtime::RowKind::User,
                         text: "New session".into(),
                     }],
                     cx,

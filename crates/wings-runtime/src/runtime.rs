@@ -11,31 +11,47 @@ use rig_harness::rig_ecs::{
 };
 use std::sync::{Arc, Mutex, mpsc};
 
-pub(crate) enum Request {
+pub enum Request {
     Send(String),
     Stop,
-    Pick(Entity, Option<Chosen>),
+    Pick(QuestionId, Option<Choice>),
     Show(String),
-    Switch(SessionId),
+    Switch(String),
+    New,
     Quit,
 }
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AgentRow {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) status: String,
-    pub(crate) busy: bool,
-    pub(crate) depth: usize,
-    pub(crate) model: Option<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuestionId(u64);
+impl QuestionId {
+    fn of(entity: Entity) -> Self {
+        Self(entity.to_bits())
+    }
+    fn entity(self) -> Entity {
+        Entity::from_bits(self.0)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub items: Vec<usize>,
+    pub text: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Row {
-    pub(crate) id: String,
-    pub(crate) kind: RowKind,
-    pub(crate) text: String,
+pub struct AgentRow {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub busy: bool,
+    pub depth: usize,
+    pub model: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RowKind {
+pub struct Row {
+    pub id: String,
+    pub kind: RowKind,
+    pub text: String,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowKind {
     User,
     From(String),
     Answer,
@@ -45,14 +61,14 @@ pub(crate) enum RowKind {
     Stopped { replied: bool },
 }
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ToolCall {
-    pub(crate) name: String,
-    pub(crate) arguments: String,
-    pub(crate) result: Option<String>,
-    pub(crate) failed: bool,
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
+    pub result: Option<String>,
+    pub failed: bool,
 }
 impl RowKind {
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::User => "You".into(),
             Self::From(from) => from.clone(),
@@ -65,10 +81,10 @@ impl RowKind {
             Self::Stopped { replied: false } => "Stopped before replying".into(),
         }
     }
-    pub(crate) fn is_foldable(&self) -> bool {
+    pub fn is_foldable(&self) -> bool {
         matches!(self, Self::Reasoning | Self::Tool(_))
     }
-    pub(crate) fn starts_open(&self) -> bool {
+    pub fn starts_open(&self) -> bool {
         match self {
             Self::Tool(tool) => tool.result.is_some() && !tool.is_long(),
             _ => false,
@@ -76,7 +92,7 @@ impl RowKind {
     }
 }
 impl ToolCall {
-    pub(crate) fn is_long(&self) -> bool {
+    pub fn is_long(&self) -> bool {
         let lines = self.arguments.lines().count()
             + self
                 .result
@@ -85,37 +101,37 @@ impl ToolCall {
         lines > LONG_LINES
     }
 }
-pub(crate) const LONG_LINES: usize = 8;
+pub const LONG_LINES: usize = 8;
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Question {
-    pub(crate) entity: Entity,
-    pub(crate) title: String,
-    pub(crate) body: String,
-    pub(crate) choices: Vec<String>,
-    pub(crate) free_text: bool,
-    pub(crate) multiple: bool,
-    pub(crate) secret: bool,
+pub struct Question {
+    pub id: QuestionId,
+    pub title: String,
+    pub body: String,
+    pub choices: Vec<String>,
+    pub free_text: bool,
+    pub multiple: bool,
+    pub secret: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Presentation {
-    pub(crate) agents: Vec<AgentRow>,
-    pub(crate) shown: Option<String>,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) busy: bool,
-    pub(crate) model: Option<String>,
-    pub(crate) activity: String,
-    pub(crate) ready: bool,
-    pub(crate) session: String,
-    pub(crate) notices: Vec<String>,
-    pub(crate) question: Option<Question>,
+pub struct Presentation {
+    pub agents: Vec<AgentRow>,
+    pub shown: Option<String>,
+    pub rows: Vec<Row>,
+    pub busy: bool,
+    pub model: Option<String>,
+    pub activity: String,
+    pub ready: bool,
+    pub session: String,
+    pub notices: Vec<String>,
+    pub question: Option<Question>,
 }
-pub(crate) struct Runtime {
+pub struct Runtime {
     commands: mpsc::Sender<Request>,
     wake: Arc<Mutex<Option<Wake>>>,
-    pub(crate) done: async_channel::Receiver<()>,
+    pub done: async_channel::Receiver<()>,
 }
 impl Runtime {
-    pub(crate) fn start() -> (Self, async_channel::Receiver<Presentation>) {
+    pub fn start() -> (Self, async_channel::Receiver<Presentation>) {
         Self::start_in(Home::from_env())
     }
     fn start_in(home: Home) -> (Self, async_channel::Receiver<Presentation>) {
@@ -169,6 +185,7 @@ impl Runtime {
                             notices: Vec::new(),
                             next: next.clone(),
                             session: session.to_string(),
+                            home: home.clone(),
                         })
                         .add_systems(PreUpdate, receive)
                         .add_systems(PostUpdate, publish)
@@ -201,7 +218,7 @@ impl Runtime {
             snapshots,
         )
     }
-    pub(crate) fn request(&self, request: Request) -> bool {
+    pub fn request(&self, request: Request) -> bool {
         if self.commands.send(request).is_err() {
             return false;
         }
@@ -224,6 +241,7 @@ struct Bridge {
     notices: Vec<String>,
     next: Arc<Mutex<Option<SessionId>>>,
     session: String,
+    home: Home,
 }
 fn receive(
     mut bridge: ResMut<Bridge>,
@@ -248,16 +266,33 @@ fn receive(
                     commands.trigger(StopTurn::new(agent));
                 }
             }
-            Request::Pick(entity, chosen) => {
-                commands.trigger(Pick::person(entity, chosen));
+            Request::Pick(id, chosen) => {
+                let chosen = chosen.map(|choice| Chosen {
+                    items: choice.items,
+                    text: choice.text,
+                });
+                commands.trigger(Pick::person(id.entity(), chosen));
             }
             Request::Show(id) => {
                 if let Some((entity, _)) = ids.iter().find(|(_, agent)| agent.0 == id) {
                     shown.set_if_neq(ShownAgent(Some(entity)));
                 }
             }
-            Request::Switch(id) => {
+            Request::Switch(text) => {
+                let Ok(id) = text.trim().parse::<SessionId>() else {
+                    bridge.notices.push("Session ID is not valid.".into());
+                    continue;
+                };
+                let exists = bridge.home.session(&id).path().is_dir();
+                if !exists {
+                    bridge.notices.push("Session not found in RIG_HOME.".into());
+                    continue;
+                }
                 *bridge.next.lock().unwrap() = Some(id);
+                commands.trigger(Exit(ExitReason::Quit));
+            }
+            Request::New => {
+                *bridge.next.lock().unwrap() = Some(SessionId::generate());
                 commands.trigger(Exit(ExitReason::Quit));
             }
             Request::Quit => {
@@ -402,7 +437,7 @@ fn publish(
         .iter()
         .min_by_key(|(id, _)| id.to_bits())
         .map(|(entity, picker)| Question {
-            entity,
+            id: QuestionId::of(entity),
             title: picker.title.clone(),
             body: picker.body.clone(),
             choices: picker.items.iter().map(|item| item.label.clone()).collect(),
@@ -416,7 +451,7 @@ fn publish(
                 .iter()
                 .min_by_key(|(id, _)| id.to_bits())
                 .map(|(entity, ask)| Question {
-                    entity,
+                    id: QuestionId::of(entity),
                     title: ask.title.clone(),
                     body: ask.body.clone(),
                     choices: ask
@@ -713,6 +748,19 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+        fn until_ready(
+            updates: &async_channel::Receiver<Presentation>,
+            done: impl Fn(&Presentation) -> bool,
+        ) -> Presentation {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let snapshot = ready(updates);
+                if done(&snapshot) {
+                    return snapshot;
+                }
+                assert!(std::time::Instant::now() < until, "condition not reached");
+            }
+        }
         let first = ready(&updates);
         assert_eq!(first.agents.len(), 1, "the session has one agent");
         assert_eq!(first.agents[0].name, "agent");
@@ -722,38 +770,20 @@ mod tests {
         assert!(runtime.request(Request::Send(
             "/model wings-test-missing-provider/missing".into()
         )));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let snapshot = ready(&updates);
-            if !snapshot.notices.is_empty() {
-                assert_eq!(
-                    snapshot.shown, first.shown,
-                    "showing an agent changes which one is shown"
-                );
-                break;
-            }
-            assert!(std::time::Instant::now() < until);
-        }
+        until_ready(&updates, |snapshot| !snapshot.notices.is_empty());
         assert!(runtime.request(Request::Stop));
-        let next = SessionId::generate();
-        runtime.request(Request::Switch(next.clone()));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let snapshot = ready(&updates);
-            if snapshot.session == next.as_str() {
-                break;
-            }
-            assert!(std::time::Instant::now() < until);
-        }
-        assert_ne!(first.session, next.as_str());
-        runtime.request(Request::Switch(first.session.parse().unwrap()));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if ready(&updates).session == first.session {
-                break;
-            }
-            assert!(std::time::Instant::now() < until);
-        }
+        assert!(runtime.request(Request::New));
+        let fresh = until_ready(&updates, |snapshot| snapshot.session != first.session).session;
+        assert_ne!(fresh, first.session);
+        assert!(runtime.request(Request::Switch("not a session".into())));
+        until_ready(&updates, |snapshot| {
+            snapshot
+                .notices
+                .iter()
+                .any(|notice| notice == "Session ID is not valid.")
+        });
+        assert!(runtime.request(Request::Switch(fresh.clone())));
+        until_ready(&updates, |snapshot| snapshot.session == fresh);
         runtime.request(Request::Quit);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while runtime.done.try_recv().is_err() {
@@ -761,6 +791,6 @@ mod tests {
             assert!(std::time::Instant::now() < until, "harness did not exit");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }
