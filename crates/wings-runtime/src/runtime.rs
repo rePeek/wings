@@ -11,6 +11,7 @@ use rig_harness::rig_ecs::{
 };
 use std::sync::{Arc, Mutex, mpsc};
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Send(String),
     Stop,
@@ -21,7 +22,7 @@ pub enum Request {
     Quit,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct QuestionId(u64);
+pub struct QuestionId(pub u64);
 impl QuestionId {
     fn of(entity: Entity) -> Self {
         Self(entity.to_bits())
@@ -219,13 +220,54 @@ impl Runtime {
         )
     }
     pub fn request(&self, request: Request) -> bool {
-        if self.commands.send(request).is_err() {
-            return false;
+        send(&self.commands, &self.wake, request)
+    }
+    pub fn endpoint(&self, updates: async_channel::Receiver<Presentation>) -> Endpoint {
+        let commands = self.commands.clone();
+        let wake = self.wake.clone();
+        Endpoint::new(updates, self.done.clone(), move |request| {
+            send(&commands, &wake, request)
+        })
+    }
+}
+fn send(
+    commands: &mpsc::Sender<Request>,
+    wake: &Arc<Mutex<Option<Wake>>>,
+    request: Request,
+) -> bool {
+    if commands.send(request).is_err() {
+        return false;
+    }
+    if let Some(wake) = wake.lock().unwrap().as_ref() {
+        wake.wake();
+    }
+    true
+}
+pub struct Endpoint {
+    updates: async_channel::Receiver<Presentation>,
+    closed: async_channel::Receiver<()>,
+    send: Arc<dyn Fn(Request) -> bool + Send + Sync>,
+}
+impl Endpoint {
+    pub fn new(
+        updates: async_channel::Receiver<Presentation>,
+        closed: async_channel::Receiver<()>,
+        send: impl Fn(Request) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            updates,
+            closed,
+            send: Arc::new(send),
         }
-        if let Some(wake) = self.wake.lock().unwrap().as_ref() {
-            wake.wake();
-        }
-        true
+    }
+    pub fn request(&self, request: Request) -> bool {
+        (self.send)(request)
+    }
+    pub fn updates(&self) -> &async_channel::Receiver<Presentation> {
+        &self.updates
+    }
+    pub fn closed(&self) -> &async_channel::Receiver<()> {
+        &self.closed
     }
 }
 impl Drop for Runtime {

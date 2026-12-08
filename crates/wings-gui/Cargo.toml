@@ -9,4 +9,5 @@ gpui-kit = "0.12.0"
 wings-runtime = { path = "../wings-runtime" }
 
 [dev-dependencies]
+async-channel = "2"
 gpui-kit = { version = "0.12.0", features = ["test-support"] }

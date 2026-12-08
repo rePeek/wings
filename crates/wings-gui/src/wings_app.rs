@@ -7,7 +7,7 @@ use gpui_kit::{
     },
     *,
 };
-use wings_runtime::{Choice, Presentation, Request, Runtime};
+use wings_runtime::{Choice, Endpoint, Presentation, Request, Runtime};
 
 actions!(wings, [SendPrompt, StopReply, NewSession, OpenSession]);
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -18,7 +18,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 pub struct WingsApp {
-    runtime: Runtime,
+    _runtime: Option<Runtime>,
+    endpoint: Endpoint,
     presentation: Presentation,
     input: Entity<TextareaState>,
     session_id: Entity<InputState>,
@@ -33,6 +34,19 @@ pub struct WingsApp {
 impl WingsApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (runtime, updates) = Runtime::start();
+        let endpoint = runtime.endpoint(updates);
+        Self::build(Some(runtime), endpoint, window, cx)
+    }
+    pub fn with_endpoint(endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(None, endpoint, window, cx)
+    }
+    fn build(
+        runtime: Option<Runtime>,
+        endpoint: Endpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let updates = endpoint.updates().clone();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Message the agent")
@@ -48,8 +62,8 @@ impl WingsApp {
             }
         });
         let quit = cx.on_app_quit(|this: &mut Self, _| {
-            this.runtime.request(Request::Quit);
-            let done = this.runtime.done.clone();
+            this.endpoint.request(Request::Quit);
+            let done = this.endpoint.closed().clone();
             async move {
                 let _ = done.recv().await;
             }
@@ -79,7 +93,8 @@ impl WingsApp {
             });
         });
         Self {
-            runtime,
+            _runtime: runtime,
+            endpoint,
             presentation: Presentation::default(),
             input,
             session_id,
@@ -121,7 +136,7 @@ impl WingsApp {
             }
             Request::Send(text)
         };
-        if self.runtime.request(request) {
+        if self.endpoint.request(request) {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.selected.clear();
@@ -131,7 +146,7 @@ impl WingsApp {
         cx.notify();
     }
     fn switch(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.runtime.request(Request::Switch(text)) {
+        if self.endpoint.request(Request::Switch(text)) {
             self.presentation.ready = false;
             self.error = None;
         }
@@ -144,14 +159,14 @@ impl WingsApp {
         }
     }
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        if self.runtime.request(Request::New) {
+        if self.endpoint.request(Request::New) {
             self.presentation.ready = false;
             self.error = None;
         }
         cx.notify();
     }
     fn show(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.runtime.request(Request::Show(id.to_owned())) {
+        if self.endpoint.request(Request::Show(id.to_owned())) {
             self.error = None;
         }
         cx.notify();
@@ -240,7 +255,7 @@ impl Render for WingsApp {
                     .question
                     .as_ref()
                     .map_or(Request::Stop, |q| Request::Pick(q.id, None));
-                this.runtime.request(request);
+                this.endpoint.request(request);
                 this.selected.clear();
                 cx.notify();
             }))
@@ -420,5 +435,101 @@ impl Render for WingsApp {
                     )),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WingsApp;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+    use wings_runtime::{Choice, Endpoint, Presentation, Question, QuestionId, Request};
+
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::AnyWindowHandle,
+        Receiver<Request>,
+        async_channel::Sender<Presentation>,
+    ) {
+        cx.update(gpui_kit::init);
+        let (commands, requests) = channel();
+        let (updates, from_harness) = async_channel::bounded(1);
+        let (_closed, closed) = async_channel::bounded(1);
+        let endpoint = Endpoint::new(from_harness, closed, move |request| {
+            commands.send(request).is_ok()
+        });
+        let (handle, _app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                    cx.new(|cx| WingsApp::with_endpoint(endpoint, window, cx))
+                })
+            })
+            .unwrap();
+        (handle, requests, updates)
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
+        let (handle, requests, updates) = open(cx);
+        updates
+            .try_send(Presentation {
+                ready: true,
+                session: "session".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("hello", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Request::Send("hello".into())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn choosing_an_answer_sends_the_choice(cx: &mut TestAppContext) {
+        let (handle, requests, updates) = open(cx);
+        updates
+            .try_send(Presentation {
+                ready: true,
+                session: "session".into(),
+                question: Some(Question {
+                    id: QuestionId(7),
+                    title: "Pick a model".into(),
+                    body: String::new(),
+                    choices: vec!["one".into(), "two".into()],
+                    free_text: false,
+                    multiple: false,
+                    secret: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("choice", 0usize), cx);
+            window.render_frame(cx);
+            window.click("send", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Request::Pick(
+                QuestionId(7),
+                Some(Choice {
+                    items: vec![0],
+                    text: None,
+                })
+            )
+        );
     }
 }
