@@ -9,6 +9,7 @@ Wings 是 rig-harness 的 GPUI 桌面前端，与 rig-tui 并列，不依赖终�
 - `crates/wings-runtime` 在后台线程运行 harness，拥有 `Request` / `Presentation` 边界、provider 注册和审批门；不依赖 GPUI。
 - `crates/wings-gui` 依赖 `wings-runtime` 与 gpui-kit，拥有窗口、屏幕和 `view/` 消息行实体；不依赖 rig-harness。
 - 根包 `wings` 只剩 `main`，调用 `wings_gui::run()`。
+- `WingsApp` 可用 `Endpoint` 注入快照与命令出口：生产用 `Runtime`，测试用假 `Presentation`，不启动 harness。
 - 不再维护 wings-llm、wings-session 或 Wings JSON 格式，不实现第二套 Agent Loop。
 
 ## 当前功能
