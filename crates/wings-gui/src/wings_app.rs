@@ -1,3 +1,4 @@
+use crate::bridge::{Choice, Endpoint, Presentation, Request};
 use crate::view::session::SessionView;
 use gpui_kit::{
     component::{
@@ -7,7 +8,6 @@ use gpui_kit::{
     },
     *,
 };
-use wings_runtime::{Choice, Endpoint, Presentation, Request, Runtime};
 
 actions!(wings, [SendPrompt, StopReply, NewSession, OpenSession]);
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -18,7 +18,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 pub struct WingsApp {
-    _runtime: Option<Runtime>,
     endpoint: Endpoint,
     presentation: Presentation,
     input: Entity<TextareaState>,
@@ -32,20 +31,7 @@ pub struct WingsApp {
     _quit: Subscription,
 }
 impl WingsApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (runtime, updates) = Runtime::start();
-        let endpoint = runtime.endpoint(updates);
-        Self::build(Some(runtime), endpoint, window, cx)
-    }
     pub fn with_endpoint(endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(None, endpoint, window, cx)
-    }
-    fn build(
-        runtime: Option<Runtime>,
-        endpoint: Endpoint,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
         let updates = endpoint.updates().clone();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -93,7 +79,6 @@ impl WingsApp {
             });
         });
         Self {
-            _runtime: runtime,
             endpoint,
             presentation: Presentation::default(),
             input,
@@ -441,11 +426,11 @@ impl Render for WingsApp {
 #[cfg(test)]
 mod tests {
     use super::WingsApp;
+    use crate::bridge::{Choice, Endpoint, Presentation, Question, QuestionId, Request};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
-    use wings_runtime::{Choice, Endpoint, Presentation, Question, QuestionId, Request};
 
     fn open(
         cx: &mut TestAppContext,

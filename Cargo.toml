@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-channel = "2"
+bevy_ecs = "0.20.1"
+rig-basics = { version = "0.47.2", default-features = false }
+rig-harness = "0.47.2"
 wings-gui = { path = "crates/wings-gui" }
 
 [workspace]
-members = ["crates/wings-gui", "crates/wings-runtime"]
+members = ["crates/wings-gui"]
 resolver = "2"

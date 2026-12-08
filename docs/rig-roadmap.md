@@ -6,11 +6,12 @@ Wings 是 rig-harness 的 GPUI 桌面前端，与 rig-tui 并列，不依赖终�
 
 - crates.io：`rig-harness 0.47.2`、`rig-basics 0.47.2`（禁用 `tui`）。`../rig/` 只供阅读源码，不参与构建。
 - Harness / rig-ecs / rig-memory 拥有 Agent、上下文、执行、模型连接和会话存储。
-- `crates/wings-runtime` 在后台线程运行 harness，拥有 `Request` / `Presentation` 边界、provider 注册和审批门；不依赖 GPUI。
-- `crates/wings-gui` 依赖 `wings-runtime` 与 gpui-kit，拥有窗口、屏幕和 `view/` 消息行实体；不依赖 rig-harness。
-- 根包 `wings` 只剩 `main`，调用 `wings_gui::run()`。
-- `WingsApp` 可用 `Endpoint` 注入快照与命令出口：生产用 `Runtime`，测试用假 `Presentation`，不启动 harness。
-- 不再维护 wings-llm、wings-session 或 Wings JSON 格式，不实现第二套 Agent Loop。
+- 根包 `wings` 的 `src/host.rs` 装配 Rig 插件并在后台线程运行官方 Runner：`HeadlessPlugins` + `RigHarnessPlugins` + 选定插件 + `GuiBridgePlugin`，同时注册 provider 与审批门。
+- `crates/wings-gui/src/bridge/` 提供 `GuiBridgePlugin`（`PreUpdate` 收请求、`PostUpdate` 发快照）、`Endpoint`、协议类型和投影；`wings_app.rs` 与 `view/` 只做 GPUI 呈现。
+- 根包 `wings` 的 `main.rs` 只调用 `Host::start()` 与 `wings_gui::run(endpoint)`。
+- `WingsApp` 通过 `Endpoint` 注入快照与命令出口：生产接 `Host`，测试用假 `Presentation`，不启动 harness。
+- `Request` 走 FIFO channel，请求在下一次 `PreUpdate` 统一处理；不抢占 `AgentPass`，不引入优先级队列或自定义 Runner。
+- `Presentation` 是全量快照，渲染由 GPUI 主线程完成。
 
 ## 当前功能
 

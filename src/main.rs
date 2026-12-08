@@ -1,3 +1,7 @@
+mod host;
+
 fn main() {
-    wings_gui::run();
+    let (host, endpoint) = host::Host::start();
+    wings_gui::run(endpoint);
+    drop(host);
 }
