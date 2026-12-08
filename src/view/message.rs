@@ -12,7 +12,6 @@ use gpui_kit::{
 pub(crate) struct MessageView {
     pub(crate) row: Row,
     open: bool,
-    // The virtual row this view renders, so folding it can be remeasured.
     remeasure: Option<(WeakEntity<MessageScrollerState>, usize)>,
 }
 impl MessageView {
@@ -35,8 +34,6 @@ impl MessageView {
         }
         cx.notify();
     }
-    /// The row as Markdown. A tool call shows its arguments, then what the
-    /// tool answered.
     fn markdown(&self) -> String {
         match &self.row.kind {
             RowKind::Tool(tool) => tool_markdown(tool),
@@ -65,8 +62,6 @@ impl Render for MessageView {
                 .w_full()
                 .min_w_0()
         };
-        // Reasoning and tool calls fold, as the terminal view keeps them
-        // out of the reading line until asked for.
         let body = if matches!(self.row.kind, RowKind::Stopped { .. }) {
             div()
                 .text_sm()

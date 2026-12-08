@@ -163,8 +163,6 @@ impl WingsApp {
         }
         cx.notify();
     }
-    /// The session's agents, as the terminal view lists them: the main
-    /// agent first, each with what it is doing and the model it talks to.
     fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let selected = self.presentation.shown.clone();

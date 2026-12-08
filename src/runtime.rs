@@ -1,4 +1,3 @@
-//! Thread boundary: Rig owns all execution and persisted state; GPUI receives projections.
 use bevy_ecs::system::SystemParam;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
@@ -20,61 +19,39 @@ pub(crate) enum Request {
     Switch(SessionId),
     Quit,
 }
-/// One agent of the session, as the terminal view's agent list has it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AgentRow {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) status: String,
     pub(crate) busy: bool,
-    /// How deep it is among subagents: 0 for one the user started.
     pub(crate) depth: usize,
     pub(crate) model: Option<String>,
 }
-/// One part of the shown conversation, as the terminal view's transcript
-/// has them: a typed block rather than a whole message, so a front can fold
-/// reasoning and tool calls on their own.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row {
     pub(crate) id: String,
     pub(crate) kind: RowKind,
-    /// The block's text. Tools keep their content in [`RowKind::Tool`].
     pub(crate) text: String,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowKind {
-    /// What the user typed.
     User,
-    /// What an agent or a plugin sent, without the header the model reads.
     From(String),
-    /// The model's answer.
     Answer,
-    /// The model's reasoning, folded until opened.
     Reasoning,
-    /// A tool call and, once the tool answered, its result.
     Tool(ToolCall),
-    /// A structured part without a dedicated rendering yet.
     Data,
-    /// Where a stop cut a turn off, under its last block.
-    Stopped {
-        /// Whether that block is a reply, which the stop cut short;
-        /// otherwise nothing answered the request.
-        replied: bool,
-    },
+    Stopped { replied: bool },
 }
-/// A tool call and its result, as the transcript shows them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ToolCall {
     pub(crate) name: String,
-    /// The arguments, as pretty JSON.
     pub(crate) arguments: String,
-    /// The result's text, once the tool answered.
     pub(crate) result: Option<String>,
-    /// Whether the tool answered with an error.
     pub(crate) failed: bool,
 }
 impl RowKind {
-    /// What the row's header says.
     pub(crate) fn label(&self) -> String {
         match self {
             Self::User => "You".into(),
@@ -88,12 +65,9 @@ impl RowKind {
             Self::Stopped { replied: false } => "Stopped before replying".into(),
         }
     }
-    /// Whether the row is folded until the user opens it.
     pub(crate) fn is_foldable(&self) -> bool {
         matches!(self, Self::Reasoning | Self::Tool(_))
     }
-    /// Whether the row starts open: a short, answered tool call explains
-    /// itself better than its header does.
     pub(crate) fn starts_open(&self) -> bool {
         match self {
             Self::Tool(tool) => tool.result.is_some() && !tool.is_long(),
@@ -102,7 +76,6 @@ impl RowKind {
     }
 }
 impl ToolCall {
-    /// Whether the arguments and result together pass [`LONG_LINES`].
     pub(crate) fn is_long(&self) -> bool {
         let lines = self.arguments.lines().count()
             + self
@@ -112,7 +85,6 @@ impl ToolCall {
         lines > LONG_LINES
     }
 }
-/// Lines of a tool call's arguments and result shown before it folds.
 pub(crate) const LONG_LINES: usize = 8;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Question {
@@ -130,9 +102,7 @@ pub(crate) struct Presentation {
     pub(crate) shown: Option<String>,
     pub(crate) rows: Vec<Row>,
     pub(crate) busy: bool,
-    /// The model named by its catalog reference, when the agent has one.
     pub(crate) model: Option<String>,
-    /// What the agent does now, as the terminal view's status line says it.
     pub(crate) activity: String,
     pub(crate) ready: bool,
     pub(crate) session: String,
@@ -263,8 +233,6 @@ fn receive(
     mut commands: Commands,
 ) {
     let requests: Vec<_> = bridge.receiver.lock().unwrap().try_iter().collect();
-    // The agent the user looks at, or the session's main one; the terminal
-    // view sends to the same agent.
     let target = shown.0.or_else(|| main_agent(&agents));
     for request in requests {
         match request {
@@ -322,9 +290,6 @@ type AgentState<'w, 's> = Query<
         Option<&'static rig_basics::activity::Activity>,
     ),
 >;
-/// What the projection reads besides the bridge: the shown agent, its
-/// conversation and state, the reply streaming in, and what waits for the
-/// user.
 #[derive(SystemParam)]
 struct Projection<'w, 's> {
     agents: AgentList<'w, 's>,
@@ -403,8 +368,6 @@ fn publish(
             if !active.is_some_and(|turn| owner.0 == turn.turn()) {
                 continue;
             }
-            // The reply streaming in, as the terminal view shows it: the
-            // reasoning and answer as they arrive, and each call as it opens.
             if !partial.reasoning.is_empty() {
                 snapshot.rows.push(Row {
                     id: format!("stream:{entity:?}:reasoning"),
@@ -471,7 +434,6 @@ fn publish(
         bridge.last = Some(snapshot);
     }
 }
-/// What the agent does, as the terminal view's status line words it.
 fn status_text(activity: &rig_basics::activity::Activity) -> String {
     use rig_basics::activity::ActivityStatus;
     match &activity.status {
@@ -511,10 +473,6 @@ fn guard_mutations(
         }
     }
 }
-/// The conversation as the terminal view's transcript has it: one block per
-/// part, a tool call carrying the result its next message holds, and a
-/// system message or stop marker left out because neither is part of what
-/// the user reads.
 fn blocks(session: &str, conversation: &Conversation) -> Vec<Row> {
     use rig_harness::rig_core::conversation::TurnEnd;
     let messages = conversation.messages();
@@ -543,7 +501,6 @@ fn blocks(session: &str, conversation: &Conversation) -> Vec<Row> {
                             },
                             text: text.text.clone(),
                         }),
-                        // Results go with their calls.
                         UserContent::ToolResult(_) => {}
                         other => rows.push(Row {
                             id: id(&format!("data:{item}")),
@@ -600,7 +557,6 @@ fn blocks(session: &str, conversation: &Conversation) -> Vec<Row> {
     }
     rows
 }
-/// The result of the call `id` in `message`, if it carries one.
 fn result_of<'a>(
     message: &'a Message,
     id: &rig_harness::rig_core::message::CallId,
@@ -693,7 +649,6 @@ mod tests {
         assert!(tool.arguments.contains("README.md"));
         assert_eq!(tool.result.as_deref(), Some("file body"));
         assert!(!tool.failed);
-        // Identity is per part, so streaming and folding keep their row.
         assert_ne!(rows[1].id, rows[2].id);
         assert!(rows[2].id.starts_with("s:"));
     }
@@ -762,11 +717,8 @@ mod tests {
         assert_eq!(first.agents.len(), 1, "the session has one agent");
         assert_eq!(first.agents[0].name, "agent");
         assert_eq!(first.shown.as_deref(), Some(first.agents[0].id.as_str()));
-        // Showing the agent the view already shows changes nothing, and an
-        // unknown id is ignored rather than leaving no agent shown.
         assert!(runtime.request(Request::Show(first.agents[0].id.clone())));
         assert!(runtime.request(Request::Show("no such agent".into())));
-        // A slash command exercises delivery and notices without a provider request.
         assert!(runtime.request(Request::Send(
             "/model wings-test-missing-provider/missing".into()
         )));
