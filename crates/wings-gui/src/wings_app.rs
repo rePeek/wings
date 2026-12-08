@@ -17,7 +17,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenSession, Some("WingsApp")),
     ]);
 }
-pub(crate) struct WingsApp {
+pub struct WingsApp {
     runtime: Runtime,
     presentation: Presentation,
     input: Entity<TextareaState>,
@@ -31,7 +31,7 @@ pub(crate) struct WingsApp {
     _quit: Subscription,
 }
 impl WingsApp {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (runtime, updates) = Runtime::start();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
