@@ -14,9 +14,11 @@ Wings 是 rig-harness 的 GPUI 桌面前端，与 rig-tui 并列，不依赖终�
 
 - 发送与流式展示，Esc 停止；运行中发送沿用 Rig 的 Steer 语义。
 - `/model` 模型列表与 `/model vendor/model`，普通问题的选择、文本回答、取消。
+- 环境变量（如 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`）中的 provider key 会在启动时注册，`/model` 因此能列出可用模型；`RIG_HOME/auth/keys` 的已保存 key 仍优先。
 - Read / Edit / Write / Shell 工具；修改文件和 shell 调用执行前询问用户，拒绝不执行。
 - 新建会话、按 Rig Session ID 打开；切换前退出并保存旧运行，再启动目标会话。
-- 消息虚拟化、原生结构化内容保留（文本之外的块暂以 JSON 代码块显示）。
+- 消息虚拟化；回答按 Markdown 渲染，reasoning 与工具调用可折叠，停止位置单独标记。
+- 左侧列出会话中的 agent（含子 agent），显示状态与模型；状态行显示模型、活动与会话。
 - 退出请求交给 harness，GPUI 的退出钩子等待后台结束。
 
 ## 尚未覆盖

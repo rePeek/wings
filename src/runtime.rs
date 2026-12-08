@@ -188,6 +188,7 @@ impl Runtime {
                             rig_basics::coding_tools::WriteTool,
                             rig_basics::coding_tools::ShellTool,
                             rig_basics::approval::ApprovalPlugin,
+                            crate::models::EnvKeysPlugin,
                             rig_basics::activity::ActivityPlugin,
                         ));
                         app.world_mut().spawn(Answerer::default());
