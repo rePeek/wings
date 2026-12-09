@@ -1,3 +1,6 @@
+> Historical Rig viewer design. The retained views now receive ACP-backed
+> presentation state. See [architecture.md](architecture.md) for the current design.
+
 # 桌面前端
 
 运行：`nix develop --command cargo run`。Provider 凭据和 Rig 配置沿用上游环境与 `RIG_HOME`，不要在提示词里输入密钥。

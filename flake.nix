@@ -50,6 +50,7 @@
           cmake
           ninja
           just
+          goose-cli
         ];
 
         buildInputs = libraries;

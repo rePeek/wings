@@ -1,3 +1,6 @@
+> Historical Rig format documentation. Wings now uses Goose-owned sessions via ACP;
+> it does not parse or migrate this format. See [architecture.md](architecture.md).
+
 # 会话存储
 
 Wings 使用 rig-harness / rig-memory 的原生会话存储，不再定义自己的 JSON 快照格式。

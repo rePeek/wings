@@ -1,3 +1,6 @@
+> Archived: the embedded Rig architecture has been removed. Current implementation
+> and remaining ACP work are documented in [agent.md](agent.md).
+
 # Wings 与 Rig
 
 Wings 是 rig-harness 的 GPUI 桌面前端，与 rig-tui 并列，不依赖终端 UI。

@@ -99,9 +99,8 @@ impl WingsApp {
         }
         let request = if let Some(question) = &self.presentation.question {
             if question.secret {
-                self.error = Some(
-                    "Secret entry is not supported yet. Sign in using rig in a terminal.".into(),
-                );
+                self.error =
+                    Some("Secret entry is not supported. Configure Goose in a terminal.".into());
                 cx.notify();
                 return;
             }
@@ -116,7 +115,7 @@ impl WingsApp {
                 }),
             )
         } else {
-            if text.trim().is_empty() {
+            if self.presentation.busy || text.trim().is_empty() {
                 return;
             }
             Request::Send(text)

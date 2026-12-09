@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::protocol::{Presentation, Request};
+use super::presentation::{Presentation, Request};
 
 pub struct Endpoint {
     updates: async_channel::Receiver<Presentation>,

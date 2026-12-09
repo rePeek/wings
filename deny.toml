@@ -44,7 +44,12 @@ unused-allowed-license = "deny"
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
-deny = [{ crate = "curve25519-dalek:>=5.0.0,<5.1.0", reason = "RUSTSEC-2026-0620 is fixed in 5.1.0." }]
+deny = [
+  { crate = "curve25519-dalek:>=5.0.0,<5.1.0", reason = "RUSTSEC-2026-0620 is fixed in 5.1.0." },
+  { crate = "rig-basics", reason = "Agent execution belongs to external Goose." },
+  { crate = "rig-harness", reason = "Agent execution belongs to external Goose." },
+  { crate = "bevy_ecs", reason = "Wings uses event-driven ACP state, not ECS." },
+]
 
 [sources]
 unknown-registry = "deny"
