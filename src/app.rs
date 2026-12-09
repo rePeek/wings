@@ -1,6 +1,5 @@
-use crate::client::{AgentClient, Command, Event};
+use crate::client::{AgentClient, Command, Event, PendingPermission};
 use crate::view::session::{RowKind, SessionState, SessionView};
-use agent_client_protocol::schema::v1::*;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Selectable,
@@ -9,7 +8,6 @@ use gpui_kit::{
     },
     *,
 };
-use tokio::sync::oneshot;
 
 actions!(wings, [SendPrompt, StopReply, NewSession, OpenSession]);
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -19,15 +17,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenSession, Some("WingsApp")),
     ]);
 }
-struct PendingPermission {
-    request: RequestPermissionRequest,
-    reply: oneshot::Sender<RequestPermissionResponse>,
-}
 pub struct WingsApp {
     commands: async_channel::Sender<Command>,
     session: Option<SessionState>,
     permission: Option<PendingPermission>,
-    selected: Option<PermissionOptionId>,
+    selected: Option<String>,
     ready: bool,
     connected: bool,
     status: String,
@@ -113,38 +107,28 @@ impl WingsApp {
                 self.status = "Idle".into();
             }
             Event::Update(notification) => {
-                if let Some(s) = self
-                    .session
-                    .as_mut()
-                    .filter(|s| s.id == notification.session_id)
-                {
-                    s.update(notification.update);
+                if let Some(s) = self.session.as_mut() {
+                    s.update_notification(notification);
                 }
             }
-            Event::Permission(request, reply) => {
+            Event::Permission(permission) => {
                 if self
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.id == request.session_id)
+                    .is_some_and(|s| s.id == permission.session())
                 {
-                    self.permission = Some(PendingPermission { request, reply });
+                    self.permission = Some(permission);
                     self.selected = None;
                 }
             }
             Event::Finished(id, result) => {
                 if let Some(s) = self.session.as_mut().filter(|s| s.id == id) {
-                    s.busy = false;
+                    if let Some(error) = s.finish(result) {
+                        self.error = Some(error);
+                    }
                     self.permission = None;
                     self.selected = None;
                     self.status = "Idle".into();
-                    match result {
-                        Err(error) => self.error = Some(error.to_string()),
-                        Ok(response) if response.stop_reason == StopReason::Cancelled => {
-                            let replied = s.rows.last().is_some_and(|r| r.kind != RowKind::User);
-                            s.push(RowKind::Stopped { replied }, String::new());
-                        }
-                        _ => {}
-                    }
                 }
             }
             Event::Error(error) => {
@@ -189,9 +173,7 @@ impl WingsApp {
                 return;
             };
             if let Some(permission) = self.permission.take() {
-                let _ = permission.reply.send(RequestPermissionResponse::new(
-                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)),
-                ));
+                permission.select(&option);
             }
         } else {
             let text = self.input.read(cx).value().to_string();
@@ -201,8 +183,11 @@ impl WingsApp {
             let Some(session) = &self.session else {
                 return;
             };
-            let request = PromptRequest::new(session.id.clone(), vec![text.clone().into()]);
-            if self.command(Command::Prompt(request)) {
+            let command = Command::Prompt {
+                session: session.id.clone(),
+                text: text.clone(),
+            };
+            if self.command(command) {
                 let session = self.session.as_mut().unwrap();
                 session.busy = true;
                 session.push(RowKind::User, text);
@@ -220,7 +205,7 @@ impl WingsApp {
             && self.connected
             && let Some(session) = &self.session
         {
-            self.command(Command::Cancel(CancelNotification::new(session.id.clone())));
+            self.command(Command::Cancel(session.id.clone()));
         }
         self.selected = None;
         cx.notify();
@@ -239,7 +224,7 @@ impl WingsApp {
             && self.connected
             && self.ready
             && !self.busy()
-            && self.command(Command::Load(SessionId::new(id)))
+            && self.command(Command::Load(id))
         {
             self.ready = false;
             self.error = None;
@@ -254,7 +239,7 @@ impl Render for WingsApp {
         let choices = self
             .permission
             .as_ref()
-            .map(|p| p.request.options.clone())
+            .map(|p| p.choices())
             .unwrap_or_default();
         div()
             .key_context("WingsApp")
@@ -304,11 +289,10 @@ impl Render for WingsApp {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child("Agent permission")
-                    .child(p.request.tool_call.fields.title.clone().unwrap_or_default())
-                    .children(choices.into_iter().map(|option| {
-                        let id = option.option_id;
+                    .child(p.title().to_owned())
+                    .children(choices.into_iter().map(|(id, name)| {
                         Button::new(SharedString::from(format!("permission-{id}")))
-                            .label(option.name)
+                            .label(name)
                             .selected(self.selected.as_ref() == Some(&id))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected = Some(id.clone());
@@ -376,11 +360,10 @@ impl Render for WingsApp {
 #[cfg(test)]
 mod tests {
     use super::WingsApp;
+    use crate::client::fixtures;
     use crate::client::{AgentClient, Command, Event};
-    use agent_client_protocol::schema::v1::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, WindowOptions};
-    use tokio::sync::oneshot;
     fn open(
         cx: &mut TestAppContext,
     ) -> (
@@ -405,7 +388,7 @@ mod tests {
             })
             .unwrap();
         updates
-            .send_blocking(Event::Loaded(SessionId::new("session")))
+            .send_blocking(Event::Loaded("session".into()))
             .unwrap();
         cx.run_until_parked();
         (handle, requests, updates)
@@ -419,11 +402,13 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        let Command::Prompt(request) = requests.try_recv().unwrap() else {
-            panic!("expected prompt")
-        };
-        assert_eq!(request.session_id, SessionId::new("session"));
-        assert_eq!(request.prompt, vec![ContentBlock::from("hello")]);
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            Command::Prompt {
+                session: "session".into(),
+                text: "hello".into()
+            }
+        );
     }
     #[gpui_kit::test]
     fn running_turn_preserves_unsent_input(cx: &mut TestAppContext) {
@@ -434,7 +419,10 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        assert!(matches!(requests.try_recv().unwrap(), Command::Prompt(_)));
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::Prompt { .. }
+        ));
         cx.update_window(handle, |_, window, cx| {
             window.input("second", cx);
             window.press("enter", cx);
@@ -443,37 +431,24 @@ mod tests {
         .unwrap();
         assert!(requests.try_recv().is_err());
         updates
-            .send_blocking(Event::Finished(
-                SessionId::new("session"),
-                Ok(PromptResponse::new(StopReason::EndTurn)),
-            ))
+            .send_blocking(fixtures::finished("session"))
             .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| window.press("enter", cx))
             .unwrap();
-        let Command::Prompt(request) = requests.try_recv().unwrap() else {
-            panic!("expected prompt")
-        };
-        assert_eq!(request.prompt, vec![ContentBlock::from("second")]);
-    }
-    fn permission() -> RequestPermissionRequest {
-        RequestPermissionRequest::new(
-            SessionId::new("session"),
-            ToolCallUpdate::new("tool", ToolCallUpdateFields::new()),
-            vec![PermissionOption::new(
-                "allow",
-                "Allow once",
-                PermissionOptionKind::AllowOnce,
-            )],
-        )
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            Command::Prompt {
+                session: "session".into(),
+                text: "second".into()
+            }
+        );
     }
     #[gpui_kit::test]
     fn choosing_permission_returns_sdk_response(cx: &mut TestAppContext) {
         let (handle, _requests, updates) = open(cx);
-        let (reply, mut response) = oneshot::channel();
-        updates
-            .send_blocking(Event::Permission(permission(), reply))
-            .unwrap();
+        let (event, mut response) = fixtures::permission("session");
+        updates.send_blocking(event).unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -481,28 +456,20 @@ mod tests {
             window.click("send", cx);
         })
         .unwrap();
-        assert_eq!(
-            response.try_recv().unwrap().outcome,
-            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow"))
-        );
+        response.assert_selected("allow");
     }
     #[gpui_kit::test]
     fn cancelling_permission_drops_reply(cx: &mut TestAppContext) {
         let (handle, requests, updates) = open(cx);
-        let (reply, mut response) = oneshot::channel();
-        updates
-            .send_blocking(Event::Permission(permission(), reply))
-            .unwrap();
+        let (event, mut response) = fixtures::permission("session");
+        updates.send_blocking(event).unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("cancel-permission", cx);
         })
         .unwrap();
-        assert_eq!(
-            response.try_recv(),
-            Err(oneshot::error::TryRecvError::Closed)
-        );
+        response.assert_cancelled();
         assert!(requests.try_recv().is_err());
     }
 }
