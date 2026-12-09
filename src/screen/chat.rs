@@ -1,0 +1,258 @@
+use super::message::MessageView;
+use crate::client::Row;
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable,
+        button::Button,
+        input::{InputEvent, Textarea, TextareaState},
+        message_scroller::{MessageScroller, MessageScrollerState},
+    },
+    *,
+};
+use std::{collections::HashMap, rc::Rc};
+
+/// Raised by the conversation UI; the app turns it into agent commands.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ChatEvent {
+    Send(String),
+    Cancel,
+}
+
+/// Conversation screen: transcript list plus composer. It never talks to the agent.
+pub(crate) struct ChatScreen {
+    input: Entity<TextareaState>,
+    rows: Rc<Vec<Entity<MessageView>>>,
+    scroll: Entity<MessageScrollerState>,
+    busy: bool,
+    enabled: bool,
+    _input: Subscription,
+}
+
+impl EventEmitter<ChatEvent> for ChatScreen {}
+
+impl ChatScreen {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask the agent…")
+                .submit_on_enter(true)
+                .auto_grow(1, 8)
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.submit(window, cx);
+            }
+        });
+        Self {
+            input,
+            rows: Rc::new(Vec::new()),
+            scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            busy: false,
+            enabled: false,
+            _input: subscription,
+        }
+    }
+
+    /// Mirrors application state into the screen; the app owns the only busy source.
+    pub(crate) fn set_state(&mut self, busy: bool, enabled: bool, cx: &mut Context<Self>) {
+        if self.busy != busy || self.enabled != enabled {
+            self.busy = busy;
+            self.enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enabled || self.busy {
+            return;
+        }
+        let text = self.input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.clear_input(window, cx);
+        cx.emit(ChatEvent::Send(text));
+    }
+
+    /// Reuses row entities by display ID and keeps only changed rows measured again.
+    pub(crate) fn sync(&mut self, rows: &[Row], cx: &mut Context<Self>) {
+        let old: HashMap<_, _> = self
+            .rows
+            .iter()
+            .map(|view| (view.read(cx).row.id.clone(), view.clone()))
+            .collect();
+        let mut changed = Vec::new();
+        let next: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                if let Some(view) = old.get(&row.id) {
+                    if view.read(cx).row != *row {
+                        view.update(cx, |view, cx| {
+                            view.row = row.clone();
+                            cx.notify();
+                        });
+                        changed.push(ix);
+                    }
+                    view.clone()
+                } else {
+                    let scroll = self.scroll.downgrade();
+                    cx.new(|_| MessageView::new(row.clone(), scroll, ix))
+                }
+            })
+            .collect();
+        let prefix = next
+            .iter()
+            .zip(self.rows.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_len = self.rows.len();
+        self.rows = Rc::new(next);
+        self.scroll.update(cx, |scroll, cx| {
+            if prefix != old_len || rows.len() != old_len {
+                scroll.splice(prefix..old_len, rows.len() - prefix, cx);
+            }
+            for ix in changed {
+                scroll.remeasure_items(ix..ix + 1, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.rows.is_empty() {
+            return div()
+                .p_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Ask the agent to start.")
+                .into_any_element();
+        }
+        let rows = self.rows.clone();
+        MessageScroller::new("transcript", self.scroll.clone(), move |ix, _, _| {
+            rows[ix].clone()
+        })
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_3()
+            .flex()
+            .gap_2()
+            .items_end()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(Textarea::new(&self.input).flex_1())
+            .child(
+                Button::new("send")
+                    .label("Send")
+                    .disabled(!self.enabled || self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            )
+            .child(
+                Button::new("stop")
+                    .label("Stop")
+                    .disabled(!self.busy)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Cancel))),
+            )
+    }
+}
+
+impl Render for ChatScreen {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(div().flex_1().min_h_0().child(self.render_transcript(cx)))
+            .child(self.render_composer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChatEvent, ChatScreen};
+    use crate::client::{Row, RowKind};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+
+    fn rows(count: usize, prefix: &str) -> Vec<Row> {
+        (0..count)
+            .map(|ix| Row {
+                id: format!("{prefix}:{ix}"),
+                kind: RowKind::Answer,
+                text: format!("Message {ix}"),
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn transcript_updates_keep_row_identity_and_switch_removes_old_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ChatScreen::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&rows(100, "session-a"), cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let first = cx.update(|cx| first_row(&chat, cx));
+        let mut updated = rows(100, "session-a");
+        updated[0].text.push_str(" streamed update");
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&updated, cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(cx.update(|cx| first_row(&chat, cx)), first);
+        assert!(
+            cx.update(|cx| first.read(cx).row.text.clone())
+                .ends_with("streamed update")
+        );
+
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&rows(1, "session-b"), cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_ne!(cx.update(|cx| first_row(&chat, cx)), first);
+    }
+
+    fn first_row(chat: &Entity<ChatScreen>, cx: &gpui_kit::App) -> Entity<super::MessageView> {
+        chat.read(cx).rows[0].clone()
+    }
+
+    #[gpui_kit::test]
+    fn submitting_emits_the_draft_and_clears_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ChatScreen::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| {
+            chat.update(cx, |chat, cx| chat.set_state(false, true, cx));
+            cx.subscribe(&chat, |_, event: &ChatEvent, _| {
+                assert_eq!(event, &ChatEvent::Send("hello".into()));
+            })
+            .detach();
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("hello", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(chat.read(cx).input.read(cx).value().is_empty());
+        });
+    }
+}

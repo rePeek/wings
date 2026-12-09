@@ -31,22 +31,26 @@ configuration is a separate concern and is not implemented yet.
 ## Implemented baseline
 
 Initialize, new session, prompt, cancel, text/reasoning chunks, tool cards,
-permission option selection/rejection, and load by session ID (if advertised).
-Prompt execution does not block receiving Cancel or permission choices.
+permission approval/decline through a dialog, session list through `session/list`
+(if advertised) and load by session ID. Prompt execution does not block
+receiving Cancel or permission choices; a rejected load reports an error without
+dropping the connection.
 
-Session List, config-option/model selection, multiple simultaneous sessions,
-recent-session persistence, endpoint switching and reconnect are not yet
-implemented and are not exposed as placeholder operations. Restart Wings to
-reconnect. Disconnection preserves rendered history and reports unknown turn
-status; it never automatically replays a prompt. Tool content rendering still
-needs broader coverage beyond raw input/output. Non-text blocks currently use
-a diagnostic representation.
+Not implemented: settings screen, config-option/model selection, multiple
+simultaneous sessions, recent-session persistence, endpoint settings and
+reconnect. Restart Wings to reconnect. Disconnection preserves rendered history
+and reports unknown turn status; it never automatically replays a prompt. Tool
+content rendering still needs broader coverage beyond raw input/output, and
+non-text blocks use a diagnostic representation.
 
 ## Validation
 
 `just fmt-check`, `just check`, `just lint`, `just test` do not call models.
-GUI tests cover composer input, SDK permission selection/cancellation, busy-turn
-input preservation and retained-row identity. Streaming state has a pure unit test.
+UI integration tests cover composer submission, busy-turn input preservation,
+Stop cancellation, permission option/cancel answers, declining a permission for
+another session, picker listing and load, dismissing an overlay without
+cancelling the turn, and retained transcript row identity. Protocol-level tests
+cover streaming state, permission ID mapping and transport validation.
 
 For a real, authenticated Goose initialize test (no model call), start the
 server and run:

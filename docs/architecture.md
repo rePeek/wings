@@ -2,42 +2,69 @@
 
 Wings is one Rust 2024 package. GPUI Kit 0.12 owns the UI; an external Goose
 1.60.2 process owns model providers, execution, tools and session persistence.
-No Rig or Bevy ECS remains in the dependency graph. Existing Rig session data
-is not read, migrated or deleted.
+No Rig or Bevy ECS remains in the dependency graph. Existing Rig session data is
+not read, migrated or deleted.
 
-- `src/main.rs`: window bootstrap.
-- `src/app.rs`, `src/view/`: composer, permission selection and retained,
-  virtualized message entities. The GPUI owner holds the active SessionState.
-- `src/client.rs`: all ACP-specific code: official SDK imports, request construction,
-  transport/authentication, notification interpretation, tool updates, permission
-  responses and stop reasons. It owns one Tokio runtime thread and a lossless event
-  channel. SDK payloads remain intact inside the client boundary; no parallel ACP
-  protocol schema is introduced.
-- `src/view/session.rs`: session view and plain GUI-owned display state/rows, with
-  no SDK dependency in its source. ToolCard is a render-only summary.
-- `src/app.rs`: UI actions and lifecycle handling, with no ACP request construction
-  or protocol variant matching.
+## Modules
 
-Application configuration-file loading is separate from the connection lifecycle;
-there is currently no general configuration module or TOML parser.
+- `src/main.rs`: GPUI bootstrap, one window.
+- `src/app.rs` (`WingsApp`): application state, lifecycle and screen
+  coordination. It owns the current session, connection/readiness, the
+  permission queue and the list of opened overlays.
+- `src/client.rs`: every ACP-specific concern: SDK imports, request
+  construction, transport/authentication, notification interpretation, tool
+  updates, permission answers, session list/load, stop reasons, plus the
+  display model (`SessionState`, `Row`, `RowKind`, `ToolCard`). One Tokio
+  runtime thread and a lossless event channel connect it to the app.
+- `src/screen/`: UI organization, no SDK dependency.
+  - `main.rs`: window chrome (title, status, session actions) and layout; a
+    render function rather than a retained entity.
+  - `chat.rs` (`ChatScreen`): virtualized transcript plus composer. Emits
+    `ChatEvent::{Send, Cancel}`; never talks to the agent.
+  - `message.rs` (`MessageView`): one transcript row, fold state and Markdown.
+  - `dialog.rs` (`PermissionDialog`): holds the SDK permission request and
+    answers it once with an offered option ID.
+  - `picker.rs` (`SessionPicker`): search and selection over `session/list`.
 
-There is no Endpoint callback wrapper, Presentation snapshot, generic question
-protocol or Rig agent tree. Incoming SDK notifications update the display state
-on the GPUI thread. The backend no longer clones and sends the whole transcript
-on every chunk. The retained virtual list still synchronizes against display
-rows and reuses row entities.
+There is no router, screen trait, screen manager or second bridge. `screen`
+does not import the ACP SDK; `client` does not import `screen`. The app is the
+only coordinator between them.
 
-Commands only cover actual application operations: prompt text, cancel, new/load
-session and disconnect. `client.rs` constructs the corresponding SDK requests.
-A PendingPermission in the client retains the original SDK request and one-shot
-reply channel. The UI reads its title/options and selects an opaque string ID;
-the client validates that ID and builds the official response. Dropping the panel
-cancels the permission request. ACP fixtures and protocol tests also live in
-`client.rs`; GUI integration tests use its fixtures.
+## State ownership
 
-Prompt requests run independently from the command loop so cancellation remains
-possible. This baseline exposes one active session and forbids switching or
-starting a new session while its prompt runs. No client filesystem or terminal
-capability is advertised.
+Application state (current session, busy turn, connection, permission queue,
+open overlays) lives in `WingsApp`. Screen state (draft text, scroll position,
+fold state, picker search) lives in the screen entity that renders it. `busy`
+and `enabled` inside `ChatScreen` are copies synchronized from the app; the app
+remains the single source of truth.
+
+Incoming ACP notifications update `SessionState` and the retained transcript
+entities are synchronized by stable row identity, so streaming text keeps its
+row and only changed rows are remeasured. The agent never clones the transcript
+to the backend on every chunk.
+
+## Commands and events
+
+`Command` covers application operations only: prompt, cancel, load, new, list,
+disconnect; `client.rs` builds the SDK requests. A failed command (for example a
+load the agent rejects) is reported as `Event::Error` and keeps the connection
+alive. Transport failure ends the runtime and reports `Disconnected`.
+
+A pending permission keeps the original SDK request and a one-shot reply. While
+it is open the dialog shows the agent's options; selecting an option answers
+with that option ID, closing or cancelling answers `Cancelled`. Requests for a
+session that is no longer displayed are declined immediately. Queued requests
+are shown one after another.
+
+## Keyboard and overlays
+
+`Ctrl+N` creates a session, `Ctrl+P` opens the session picker, `Escape`
+dismisses the topmost overlay. A dismissed overlay never cancels a running
+turn; `Escape`/Stop only cancel the turn when no overlay owns the key. Permission
+and picker surfaces use the framework Dialog layer, so they trap focus, dismiss
+with `Escape` and restore focus.
+
+Not implemented yet: settings screen, multiple simultaneous sessions, recent
+session persistence, configurable endpoints, reconnect, appearance settings.
 
 See [agent.md](agent.md) for startup, limitations and validation.
