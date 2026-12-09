@@ -1,15 +1,13 @@
 # Wings architecture
 
-Wings is one Rust 2024 package: a light desktop front end for an external Goose
-1.60.2 agent. The agent owns the loop, providers, tools, context and session
-persistence; Wings owns one window, its interaction state and the presentation
-of the conversation. GPUI Kit 0.12 supplies the UI, the official ACP SDK 2.2.0
-supplies the protocol. No Rig or Bevy ECS remains; existing Rig session data is
-not read, migrated or deleted.
+Wings is one Rust 2024 package and one window: a quiet ACP client for reading
+and continuing agent conversations. The external Goose 1.60.2 process owns the
+agent loop, providers, tools, context and session persistence; Wings owns the
+window, its interaction state and the presentation of the conversation. GPUI Kit
+0.12 supplies the UI, the official ACP SDK 2.2.0 supplies the protocol. No Rig,
+Bevy ECS, web runtime or custom runtime layer is involved.
 
 ## Layers
-
-Three layers, plus `main.rs` as the entry point.
 
 | Layer | Owns | Must not own |
 | --- | --- | --- |
@@ -17,67 +15,81 @@ Three layers, plus `main.rs` as the entry point.
 | `app.rs` | Application state, dispatch | ACP protocol code, layout |
 | `screen/` | Drawing, user input | Connections, session lifecycle |
 
-- `src/client.rs`: the whole ACP surface — SDK imports, transport and
-  authentication, request construction, notification decoding, permission
-  replies, session list/load, stop reasons. It exposes `AgentClient`,
-  `AgentCommand`, `AgentEvent`, `PendingPermission` and nothing about rendering.
-- `src/conversation.rs`: Wings' display model. `Conversation` merges streamed
-  `SessionUpdate` chunks into readable `Row`s. It holds no session ID, no busy
-  flag and no persistence; the agent owns the session, Wings owns the rendering
-  data.
+- `src/client.rs`: all ACP specifics — SDK imports, transport and authentication,
+  request construction, notification decoding, permission replies, session
+  list/load, stop reasons. Exposes `AgentClient`, `AgentCommand`, `AgentEvent`
+  and `PendingPermission`.
+- `src/conversation.rs`: the display model. `Conversation` merges streamed
+  `SessionUpdate` chunks into readable `Row`s, so one answer is one row. It holds
+  no session ID, busy flag or persistence.
 - `src/app.rs` (`WingsApp`): the control centre. One `AppState`, the current
-  `SessionId`, the `Conversation`, the pending permission queue and the screen
-  entities. It converts screen events into `AgentCommand`s and `AgentEvent`s into
-  state.
-- `src/screen/`: `main.rs` (window layout), `chat.rs` (`ChatScreen`: virtualized
-  transcript plus composer), `message.rs` (`MessageView`), `picker.rs`
-  (`SessionPicker`), `dialog.rs` (`PermissionDialog`), `mod.rs` (actions).
+  `SessionId`, the `Conversation`, the permission queue and the screen entities.
+  Screen events become `AgentCommand`s; `AgentEvent`s become state.
+- `src/screen/`: `main.rs` (window container), `chat.rs` (`ChatScreen`:
+  virtualized transcript plus composer), `message.rs` (`MessageView`),
+  `picker.rs` (`SessionPicker`), `dialog.rs` (`PermissionDialog`), `mod.rs`
+  (actions).
 
-Dependency rules: `screen` does not import the ACP SDK beyond the `SessionInfo`
-data the agent returns; `client` does not import `screen` or `conversation`; the
-app is the only coordinator. No router, screen trait, screen manager, second
-bridge or extra runtime.
+`screen` does not speak ACP; `client` does not import `screen` or
+`conversation`; the app is the only coordinator. There is no router, screen
+trait, screen manager, viewer registry or intermediate service layer.
+
+## Interface
+
+The window holds one viewer and nothing else: no menu bar, title chrome, status
+bar, footer or persistent navigation. A user turn gets a light surface; agent
+answers are laid out as a document. Reasoning and tool calls stay folded until
+opened. Prose is centered at a readable measure (820 px, `READING_WIDTH`), while
+the container still fills the window so future viewers can use the whole width.
+
+The composer is one surface with one action slot: it sends when idle and stops
+while generating. Transient state appears next to it — `Generating…` while a
+turn runs, and failures as a short line above the input instead of a global
+banner. Scrolling up pauses tail following, so a long answer is not yanked away
+while it is being read.
+
+Two floating surfaces exist: the session picker and the permission dialog, both
+built on the framework dialog layer, so they trap focus, dismiss with `Escape`
+and restore focus. Permission options are whatever the agent offered.
+
+Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Enter` send,
+`Shift+Enter` newline, `Escape` dismiss the topmost overlay or cancel a running
+turn. Dismissing an overlay never cancels the turn.
 
 ## State
 
 `AppState` is the single connection/turn state: `Connecting`, `Disconnected`,
-`Idle`, `CreatingSession`, `ListingSessions`, `LoadingSession`, `Prompting`. The
-window chrome and the composer's enabled/busy appearance are derived from it;
-they are not independent flags.
+`Idle`, `CreatingSession`, `ListingSessions`, `LoadingSession`, `Prompting`.
+Screens hold only their own UI state (draft, scroll, fold, search) and report
+intent through GPUI events (`ChatEvent`, `PickerEvent`, `PermissionEvent`); only
+the app answers the agent, clears an accepted draft, or closes an overlay.
 
-Screens keep only their own UI state — draft text, scroll position, fold state,
-search text — and report intent through GPUI events (`ChatEvent`,
-`PickerEvent`, `PermissionEvent`). Only the app answers the agent, clears an
-accepted draft, or closes an overlay, so a surface is never closed twice.
-
-Loads buffer their history: notifications arriving for a session that is still
-loading are collected separately and committed when `session/load` succeeds. On
-failure the previous session and transcript stay intact and the error is shown.
+Loads buffer their history: notifications for a session that is still loading
+are collected separately and committed when `session/load` succeeds. On failure
+the previous session and transcript stay intact and an error is shown.
 
 Permissions keep the SDK request and one-shot reply in the app. Requests for a
-session that is no longer displayed are declined immediately; queued requests
-are shown one at a time; closing or cancelling a dialog answers `Cancelled`.
+session that is no longer displayed are declined immediately, queued requests
+are shown one at a time, and closing or cancelling a dialog answers `Cancelled`.
 
 ## Transport and lifecycle
 
 One background thread runs one Tokio runtime and the ACP client; two channels
 (`AgentCommand` inward, `AgentEvent` outward) plus a `closed` signal connect it
-to the GPUI thread, so the UI never awaits the network. A failed command (for
-example a rejected load or an unsupported capability) is reported as
-`AgentEvent::Error` and keeps the connection alive; only transport failure ends
-the runtime and reports `Disconnected`.
+to the GPUI thread, so the UI never awaits the network. A failed command (a
+rejected load, an unsupported capability) is reported as `AgentEvent::Error` and
+keeps the connection alive; only transport failure ends the runtime and reports
+`Disconnected`.
 
 Endpoint defaults and authentication live in `client.rs`
-(`WINGS_AGENT_ENDPOINT`, `GOOSE_SERVER__SECRET_KEY`). There is no configuration
-file or settings screen yet.
+(`WINGS_AGENT_ENDPOINT`, `GOOSE_SERVER__SECRET_KEY`). The theme is GPUI Kit's
+own; there is no custom theme engine and no settings screen yet.
 
-## Keyboard
+## Deliberately absent
 
-`Ctrl+N` new session, `Ctrl+P` session picker, `Escape` dismiss the topmost
-overlay. Dismissing an overlay never cancels a running turn; cancelling is a
-separate Stop action or `Escape` when no overlay is open.
-
-Not implemented: settings screen, config-option/model selection, multiple
-simultaneous sessions, recent-session persistence, endpoint settings, reconnect.
+Workspace, conversation tree, branches, agent pool, multiple concurrent turns,
+PTY/SSH, PDF/Markdown/Perf viewers, plugin system, command palette, JSON layout,
+configurable keybindings and settings UI. Each one waits until the single-viewer
+experience is stable.
 
 See [agent.md](agent.md) for startup, limitations and validation.

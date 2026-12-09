@@ -1,8 +1,8 @@
-use super::message::MessageView;
+use super::message::{self, MessageView};
 use crate::conversation::Row;
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, IconName,
         button::Button,
         input::{InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
@@ -25,6 +25,7 @@ pub(crate) struct ChatScreen {
     scroll: Entity<MessageScrollerState>,
     busy: bool,
     enabled: bool,
+    notice: Option<SharedString>,
     _input: Subscription,
 }
 
@@ -34,7 +35,7 @@ impl ChatScreen {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask the agent…")
+                .placeholder("Ask anything…")
                 .submit_on_enter(true)
                 .auto_grow(1, 8)
         });
@@ -50,17 +51,26 @@ impl ChatScreen {
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             busy: false,
             enabled: false,
+            notice: None,
             _input: subscription,
         }
     }
 
     /// Mirrors application state into the screen; the app owns the only busy source.
-    pub(crate) fn set_state(&mut self, busy: bool, enabled: bool, cx: &mut Context<Self>) {
-        if self.busy != busy || self.enabled != enabled {
-            self.busy = busy;
-            self.enabled = enabled;
-            cx.notify();
+    pub(crate) fn set_state(
+        &mut self,
+        busy: bool,
+        enabled: bool,
+        notice: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy == busy && self.enabled == enabled && self.notice == notice {
+            return;
         }
+        self.busy = busy;
+        self.enabled = enabled;
+        self.notice = notice;
+        cx.notify();
     }
 
     pub(crate) fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,15 +139,9 @@ impl ChatScreen {
         });
         cx.notify();
     }
-
-    fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_transcript(&self, _cx: &mut Context<Self>) -> AnyElement {
         if self.rows.is_empty() {
-            return div()
-                .p_4()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Ask the agent to start.")
-                .into_any_element();
+            return div().size_full().into_any_element();
         }
         let rows = self.rows.clone();
         MessageScroller::new("transcript", self.scroll.clone(), move |ix, _, _| {
@@ -147,27 +151,47 @@ impl ChatScreen {
         .into_any_element()
     }
 
+    /// Composer: one surface, one action slot that sends or stops.
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .p_3()
-            .flex()
-            .gap_2()
-            .items_end()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(Textarea::new(&self.input).flex_1())
-            .child(
-                Button::new("send")
-                    .label("Send")
-                    .disabled(!self.enabled || self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-            )
-            .child(
-                Button::new("stop")
-                    .label("Stop")
-                    .disabled(!self.busy)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Cancel))),
-            )
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let notice = self.notice.clone();
+        let status = (self.busy && notice.is_none()).then_some("Generating…");
+        let action = if self.busy {
+            Button::new("submit")
+                .icon(IconName::Square)
+                .accessibility_label("Stop generating")
+                .tooltip("Stop")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Cancel)))
+        } else {
+            Button::new("submit")
+                .icon(IconName::ArrowUp)
+                .accessibility_label("Send message")
+                .tooltip("Send")
+                .disabled(!self.enabled)
+                .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+        };
+        div().w_full().flex().justify_center().child(
+            div()
+                .w_full()
+                .max_w(px(message::READING_WIDTH))
+                .px_4()
+                .pt_2()
+                .pb_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(notice.map(|notice| div().text_sm().text_color(danger).child(notice)))
+                .children(status.map(|status| div().text_sm().text_color(muted).child(status)))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(Textarea::new(&self.input).flex_1())
+                        .child(action),
+                ),
+        )
     }
 }
 
@@ -177,11 +201,12 @@ impl Render for ChatScreen {
             .flex()
             .flex_col()
             .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .child(div().flex_1().min_h_0().child(self.render_transcript(cx)))
             .child(self.render_composer(cx))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::{ChatEvent, ChatScreen};
@@ -244,7 +269,7 @@ mod tests {
             .unwrap()
         });
         cx.update(|cx| {
-            chat.update(cx, |chat, cx| chat.set_state(false, true, cx));
+            chat.update(cx, |chat, cx| chat.set_state(false, true, None, cx));
             cx.subscribe(&chat, |_, event: &ChatEvent, _| {
                 assert_eq!(event, &ChatEvent::Send("hello".into()));
             })

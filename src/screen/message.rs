@@ -10,7 +10,10 @@ use gpui_kit::{
     *,
 };
 
-/// One transcript row. Retained so streaming text keeps its identity and scroll position.
+/// Reading width for prose. A design token for now; it becomes a setting later.
+pub(crate) const READING_WIDTH: f32 = 820.;
+
+/// One transcript row. Retained so streaming text keeps its identity and place.
 pub(crate) struct MessageView {
     pub(crate) row: Row,
     open: bool,
@@ -19,10 +22,10 @@ pub(crate) struct MessageView {
 
 impl MessageView {
     pub(crate) fn new(row: Row, scroll: WeakEntity<MessageScrollerState>, row_ix: usize) -> Self {
-        let open = starts_open(&row.kind);
+        // Reasoning and tool calls stay folded so answers read like a document.
         Self {
             row,
-            open,
+            open: false,
             remeasure: Some((scroll, row_ix)),
         }
     }
@@ -47,33 +50,20 @@ impl MessageView {
     }
 }
 
-fn label(kind: &RowKind) -> String {
+/// Fold header wording; user and assistant text need no label at all.
+fn label(kind: &RowKind) -> Option<String> {
     match kind {
-        RowKind::User => "You".into(),
-        RowKind::Answer => "Assistant".into(),
-        RowKind::Reasoning => "Thinking".into(),
-        RowKind::Tool(tool) if tool.failed => format!("Tool · {} · failed", tool.name),
-        RowKind::Tool(tool) => format!("Tool · {}", tool.name),
-        RowKind::Stopped { replied: true } => "Stopped".into(),
-        RowKind::Stopped { replied: false } => "Stopped before replying".into(),
+        RowKind::User | RowKind::Answer => None,
+        RowKind::Reasoning => Some("Thinking".into()),
+        RowKind::Tool(tool) if tool.failed => Some(format!("Tool · {} · failed", tool.name)),
+        RowKind::Tool(tool) => Some(format!("Tool · {}", tool.name)),
+        RowKind::Stopped { replied: true } => Some("Stopped".into()),
+        RowKind::Stopped { replied: false } => Some("Stopped before replying".into()),
     }
 }
 
 fn is_foldable(kind: &RowKind) -> bool {
     matches!(kind, RowKind::Reasoning | RowKind::Tool(_))
-}
-
-fn starts_open(kind: &RowKind) -> bool {
-    matches!(kind, RowKind::Tool(tool) if tool.result.is_some() && !is_long(tool))
-}
-
-fn is_long(tool: &ToolCard) -> bool {
-    tool.arguments.lines().count()
-        + tool
-            .result
-            .as_deref()
-            .map_or(0, |text| text.lines().count())
-        > 8
 }
 
 fn tool_markdown(tool: &ToolCard) -> String {
@@ -89,50 +79,67 @@ impl Render for MessageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = SharedString::from(self.row.id.clone());
         let heading = label(&self.row.kind);
+        let failed = matches!(&self.row.kind, RowKind::Tool(tool) if tool.failed);
         let text = |id: &SharedString| {
             TextView::markdown(id.clone(), self.markdown())
                 .selectable(true)
                 .w_full()
                 .min_w_0()
         };
-        let failed = matches!(&self.row.kind, RowKind::Tool(tool) if tool.failed);
         let body = if matches!(self.row.kind, RowKind::Stopped { .. }) {
             div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(heading)
+                .child(heading.unwrap_or_default())
                 .into_any_element()
         } else if is_foldable(&self.row.kind) {
             let open = self.open;
+            let color = if failed {
+                cx.theme().danger
+            } else {
+                cx.theme().muted_foreground
+            };
             Collapsible::new()
                 .open(open)
                 .child(
                     Button::new(SharedString::from(format!("{}-fold", self.row.id)))
                         .ghost()
-                        .label(format!("{} {heading}", if open { "▾" } else { "▸" }))
+                        .text_color(color)
+                        .label(format!(
+                            "{} {}",
+                            if open { "▾" } else { "▸" },
+                            heading.unwrap_or_default()
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
                 )
                 .content(div().child(text(&id)))
                 .into_any_element()
         } else {
-            let mut heading = div().text_sm().child(heading);
-            heading = if failed {
-                heading.text_color(cx.theme().danger)
-            } else {
-                heading.text_color(cx.theme().muted_foreground)
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(heading)
-                .child(text(&id))
-                .into_any_element()
+            text(&id).into_any_element()
         };
-        let mut row = div().id(id).p_4().flex().flex_col().gap_2();
+
+        let mut row = div().flex().flex_col().gap_2();
         if matches!(self.row.kind, RowKind::User) {
-            row = row.bg(cx.theme().muted).rounded(cx.theme().radius);
+            // Only the user turn gets a surface; answers read as documents.
+            row = row
+                .p_3()
+                .bg(cx.theme().muted)
+                .rounded(cx.theme().radius)
+                .w_full();
         }
-        row.child(body)
+        // Keep prose at a readable measure inside the full-width viewport.
+        div()
+            .id(SharedString::from(format!("{}-row", self.row.id)))
+            .w_full()
+            .flex()
+            .justify_center()
+            .py_3()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(READING_WIDTH))
+                    .px_4()
+                    .child(row.child(body)),
+            )
     }
 }

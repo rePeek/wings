@@ -2,14 +2,11 @@ use crate::client::{AgentClient, AgentCommand, AgentEvent, PendingPermission};
 use crate::conversation::{Conversation, RowKind};
 use crate::screen::chat::{ChatEvent, ChatScreen};
 use crate::screen::dialog::{PermissionDialog, PermissionEvent};
-use crate::screen::main::{self, MainScreen};
+use crate::screen::main;
 use crate::screen::picker::{PickerEvent, SessionPicker};
 use crate::screen::{Dismiss, NewSession, OpenSessions};
 use agent_client_protocol::schema::v1::SessionId;
-use gpui_kit::{
-    component::{ActiveTheme, WindowExt},
-    *,
-};
+use gpui_kit::{component::WindowExt, *};
 use std::collections::VecDeque;
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -40,18 +37,6 @@ impl AppState {
     /// Only an idle connection can start a new session operation.
     fn is_ready(self) -> bool {
         matches!(self, Self::Idle)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Connecting => "Connecting…",
-            Self::Disconnected => "Disconnected",
-            Self::Idle => "Idle",
-            Self::CreatingSession => "Creating session…",
-            Self::ListingSessions => "Listing sessions…",
-            Self::LoadingSession => "Loading session…",
-            Self::Prompting => "Working",
-        }
     }
 }
 
@@ -251,9 +236,10 @@ impl WingsApp {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let busy = self.state.is_busy();
         let enabled = self.state.is_ready();
+        let notice = self.error.clone().map(Into::into);
         self.chat.update(cx, |chat, cx| {
             chat.sync(&self.conversation.rows, cx);
-            chat.set_state(busy, enabled, cx);
+            chat.set_state(busy, enabled, notice, cx);
         });
     }
 
@@ -272,6 +258,7 @@ impl WingsApp {
             return;
         }
         self.conversation.push_user(text);
+        self.error = None;
         self.state = AppState::Prompting;
         self.chat
             .update(cx, |chat, cx| chat.clear_input(window, cx));
@@ -438,19 +425,12 @@ impl WingsApp {
 
 impl Render for WingsApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let screen = MainScreen {
-            status: self.state.label().into(),
-            error: self.error.clone().map(Into::into),
-            navigation_enabled: self.state.is_ready(),
-        };
         div()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &NewSession, _window, cx| this.new_session(cx)))
             .on_action(cx.listener(|this, _: &OpenSessions, _window, cx| this.open_sessions(cx)))
-            .child(main::render(screen, self.chat.clone(), cx))
+            .child(main::render(self.chat.clone()))
     }
 }
 
@@ -591,7 +571,7 @@ mod tests {
         assert!(matches!(harness.next(), AgentCommand::Prompt { .. }));
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click("stop", cx);
+            window.click("submit", cx);
         })
         .unwrap();
         assert_eq!(harness.next(), AgentCommand::Cancel("session".into()));
