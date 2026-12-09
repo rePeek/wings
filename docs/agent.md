@@ -20,17 +20,13 @@ silently dropping authentication. HTTP uses the official SDK's HTTP/SSE
 transport and an `X-Secret-Key` header. Remote deployment must use HTTPS or a
 trusted encrypted tunnel; do not expose unprotected HTTP publicly.
 
-Optional `$XDG_CONFIG_HOME/wings/config.toml` (otherwise
-`~/.config/wings/config.toml`):
+Connection setup and transport policy live in `src/client.rs`.
+`WINGS_AGENT_ENDPOINT` overrides the default endpoint; authentication reads
+`GOOSE_SERVER__SECRET_KEY`. Neither value requires a configuration file.
 
-```toml
-[agents.goose-local]
-endpoint = "http://127.0.0.1:3284/acp"
-auth_env = "GOOSE_SERVER__SECRET_KEY"
-```
-
-`WINGS_AGENT_ENDPOINT` overrides the endpoint. Secrets stay in environment
-variables, not TOML. The first baseline selects `goose-local` only.
+The earlier `~/.config/wings/config.toml` connection parser has been removed;
+existing files are left untouched but are no longer read. General application
+configuration is a separate concern and is not implemented yet.
 
 ## Implemented baseline
 

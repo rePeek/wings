@@ -11,11 +11,14 @@ is not read, migrated or deleted.
 - `src/client.rs`: one Tokio runtime thread, official ACP SDK 2.2.0,
   application commands and a lossless event channel. SDK requests,
   notifications, permission requests/responses and prompt results pass through
-  without a parallel protocol schema.
+  without a parallel protocol schema. It also owns endpoint defaults, environment
+  authentication and transport validation.
 - `src/view/session.rs`: session view, GUI-owned display rows and incremental
   SessionUpdate handling. ToolCard is a render-only summary, not an ACP ToolCall
   replacement.
-- `src/config.rs`: endpoint and environment-variable authentication.
+
+Application configuration-file loading is separate from the connection lifecycle;
+there is currently no general configuration module or TOML parser.
 
 There is no Endpoint callback wrapper, Presentation snapshot, generic question
 protocol or Rig agent tree. Incoming SDK notifications update the display state

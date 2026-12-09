@@ -1,4 +1,3 @@
-use super::config::Config;
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{Agent, Client, ConnectionTo, Error};
 use agent_client_protocol_http::HttpClient;
@@ -59,21 +58,39 @@ impl AgentClient {
     }
 }
 
-async fn run(
-    rx: async_channel::Receiver<Command>,
-    tx: async_channel::Sender<Event>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = Config::load()?;
-    let key = std::env::var(&config.auth_env)
-        .map_err(|_| format!("Set {} before starting Wings", config.auth_env))?;
+// Connection policy belongs to the client, not application config-file parsing.
+const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:3284/acp";
+
+fn transport(
+    endpoint: &str,
+    key: &str,
+) -> Result<HttpClient, Box<dyn std::error::Error + Send + Sync>> {
+    let url = reqwest::Url::parse(endpoint)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("SDK 2.2.0 cannot authenticate WebSocket connections; use HTTP(S)".into());
+    }
     let mut headers = reqwest::header::HeaderMap::new();
-    let mut secret = reqwest::header::HeaderValue::from_str(&key)?;
+    let mut secret = reqwest::header::HeaderValue::from_str(key)?;
     secret.set_sensitive(true);
     headers.insert("X-Secret-Key", secret);
     let http = reqwest::Client::builder()
         .default_headers(headers)
         .build()?;
-    let transport = HttpClient::with_endpoint_and_client(&config.endpoint, http)?;
+    Ok(HttpClient::with_endpoint_and_client(endpoint, http)?)
+}
+
+async fn run(
+    rx: async_channel::Receiver<Command>,
+    tx: async_channel::Sender<Event>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let endpoint = match std::env::var("WINGS_AGENT_ENDPOINT") {
+        Ok(endpoint) => endpoint,
+        Err(std::env::VarError::NotPresent) => DEFAULT_ENDPOINT.into(),
+        Err(error) => return Err(error.into()),
+    };
+    let key = std::env::var("GOOSE_SERVER__SECRET_KEY")
+        .map_err(|_| "Set GOOSE_SERVER__SECRET_KEY before starting Wings")?;
+    let transport = transport(&endpoint, &key)?;
     let updates = tx.clone();
     let permissions = tx.clone();
     Client
@@ -171,18 +188,31 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn authenticated_transport_accepts_http_and_https() {
+        assert!(transport(DEFAULT_ENDPOINT, "test-secret").is_ok());
+        assert!(transport("https://example.com/acp", "test-secret").is_ok());
+    }
+
+    #[tokio::test]
+    async fn unsupported_schemes_and_invalid_headers_are_rejected() {
+        for endpoint in [
+            "ws://localhost/acp",
+            "wss://example.com/acp",
+            "file:///acp",
+            "invalid",
+        ] {
+            assert!(transport(endpoint, "test-secret").is_err());
+        }
+        assert!(transport(DEFAULT_ENDPOINT, "invalid\nsecret").is_err());
+    }
+
     #[tokio::test]
     #[ignore = "requires a running Goose server and GOOSE_SERVER__SECRET_KEY"]
     async fn goose_initialize() {
         let key = std::env::var("GOOSE_SERVER__SECRET_KEY").unwrap();
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("X-Secret-Key", key.parse().unwrap());
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .unwrap();
-        let transport =
-            HttpClient::with_endpoint_and_client("http://127.0.0.1:3284/acp", http).unwrap();
+        let transport = transport(DEFAULT_ENDPOINT, &key).unwrap();
         Client
             .builder()
             .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
