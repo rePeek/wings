@@ -7,21 +7,30 @@ is not read, migrated or deleted.
 
 - `src/main.rs`: window bootstrap.
 - `src/app.rs`, `src/view/`: composer, permission selection and retained,
-  virtualized message entities.
+  virtualized message entities. The GPUI owner holds the active SessionState.
 - `src/agent/client.rs`: one Tokio runtime thread, official ACP SDK 2.2.0,
-  commands, notifications, prompt completion and permission responses.
-- `src/agent/session.rs`: incremental ACP updates into display rows.
-- `src/agent/presentation.rs`, `endpoint.rs`: transitional presentation/channel
-  interface retained to preserve GUI tests, not a replacement ACP protocol.
+  application commands and a lossless event channel. SDK requests,
+  notifications, permission requests/responses and prompt results pass through
+  without a parallel protocol schema.
+- `src/agent/session.rs`: GUI-owned display rows and incremental SessionUpdate
+  handling. ToolCard is a render-only summary, not an ACP ToolCall replacement.
 - `src/agent/config.rs`: endpoint and environment-variable authentication.
 
-ACP deltas are applied in order. UI snapshots currently use an unbounded,
-lossless channel; no delta is discarded with `try_send`. Full snapshot cloning
-is a transitional cost, not the final optimized event interface.
+There is no Endpoint callback wrapper, Presentation snapshot, generic question
+protocol or Rig agent tree. Incoming SDK notifications update the display state
+on the GPUI thread. The backend no longer clones and sends the whole transcript
+on every chunk. The retained virtual list still synchronizes against display
+rows and reuses row entities.
 
-Prompt requests run independently from the command loop so cancellation and
-permission responses remain possible. This baseline exposes one active session
-and forbids switching or starting a new session while its prompt runs.
-No client filesystem or terminal capability is advertised.
+Commands only cover actual application operations: prompt, cancel, new/load
+session and disconnect. A permission panel holds the original SDK request and a
+one-shot reply channel carrying the SDK response. Dropping the panel cancels
+the permission request; selection uses the SDK's PermissionOptionId, not an
+index into a copied choice list.
+
+Prompt requests run independently from the command loop so cancellation remains
+possible. This baseline exposes one active session and forbids switching or
+starting a new session while its prompt runs. No client filesystem or terminal
+capability is advertised.
 
 See [agent.md](agent.md) for startup, limitations and validation.

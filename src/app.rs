@@ -1,13 +1,15 @@
-use crate::bridge::{Choice, Endpoint, Presentation, Request};
+use crate::agent::{AgentClient, Command, Event, RowKind, SessionState};
 use crate::view::session::SessionView;
+use agent_client_protocol::schema::v1::*;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Selectable,
-        button::{Button, ButtonVariants},
+        button::Button,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
     },
     *,
 };
+use tokio::sync::oneshot;
 
 actions!(wings, [SendPrompt, StopReply, NewSession, OpenSession]);
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -17,22 +19,28 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenSession, Some("WingsApp")),
     ]);
 }
+struct PendingPermission {
+    request: RequestPermissionRequest,
+    reply: oneshot::Sender<RequestPermissionResponse>,
+}
 pub struct WingsApp {
-    endpoint: Endpoint,
-    presentation: Presentation,
+    commands: async_channel::Sender<Command>,
+    session: Option<SessionState>,
+    permission: Option<PendingPermission>,
+    selected: Option<PermissionOptionId>,
+    ready: bool,
+    connected: bool,
+    status: String,
+    error: Option<String>,
     input: Entity<TextareaState>,
     session_id: Entity<InputState>,
     history: Entity<SessionView>,
-    connected: bool,
-    selected: Vec<usize>,
-    error: Option<String>,
     _input_subscription: Subscription,
     _updates: Task<()>,
     _quit: Subscription,
 }
 impl WingsApp {
-    pub fn with_endpoint(endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let updates = endpoint.updates().clone();
+    pub fn new(client: AgentClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Message the agent")
@@ -47,25 +55,20 @@ impl WingsApp {
                 this.send(window, cx);
             }
         });
-        let quit = cx.on_app_quit(|this: &mut Self, _| {
-            this.endpoint.request(Request::Quit);
-            let done = this.endpoint.closed().clone();
+        let quit = cx.on_app_quit(move |this: &mut Self, _| {
+            this.permission = None;
+            let _ = this.commands.send_blocking(Command::Disconnect);
+            let done = client.closed.clone();
             async move {
                 let _ = done.recv().await;
             }
         });
         let task = cx.spawn(async move |owner, cx| {
-            while let Ok(snapshot) = updates.recv().await {
+            while let Ok(event) = client.events.recv().await {
                 if owner
                     .update(cx, |this: &mut Self, cx| {
-                        if this.presentation.question.as_ref().map(|q| q.id)
-                            != snapshot.question.as_ref().map(|q| q.id)
-                        {
-                            this.selected.clear();
-                        }
-                        this.history
-                            .update(cx, |history, cx| history.sync(&snapshot.rows, cx));
-                        this.presentation = snapshot;
+                        this.receive(event);
+                        this.sync_history(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -74,184 +77,197 @@ impl WingsApp {
                 }
             }
             let _ = owner.update(cx, |this, cx| {
-                this.connected = false;
+                this.receive(Event::Disconnected);
                 cx.notify();
             });
         });
         Self {
-            endpoint,
-            presentation: Presentation::default(),
+            commands: client.commands,
+            session: None,
+            permission: None,
+            selected: None,
+            ready: false,
+            connected: true,
+            status: "Connecting…".into(),
+            error: None,
             input,
             session_id,
             history,
-            connected: true,
-            selected: Vec::new(),
-            error: None,
             _input_subscription: subscription,
             _updates: task,
             _quit: quit,
         }
     }
+    fn receive(&mut self, event: Event) {
+        match event {
+            Event::Loading(id) => {
+                self.session = Some(SessionState::new(id));
+                self.ready = false;
+                self.status = "Loading…".into();
+            }
+            Event::Loaded(id) => {
+                if self.session.as_ref().is_none_or(|s| s.id != id) {
+                    self.session = Some(SessionState::new(id));
+                }
+                self.ready = true;
+                self.status = "Idle".into();
+            }
+            Event::Update(notification) => {
+                if let Some(s) = self
+                    .session
+                    .as_mut()
+                    .filter(|s| s.id == notification.session_id)
+                {
+                    s.update(notification.update);
+                }
+            }
+            Event::Permission(request, reply) => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == request.session_id)
+                {
+                    self.permission = Some(PendingPermission { request, reply });
+                    self.selected = None;
+                }
+            }
+            Event::Finished(id, result) => {
+                if let Some(s) = self.session.as_mut().filter(|s| s.id == id) {
+                    s.busy = false;
+                    self.permission = None;
+                    self.selected = None;
+                    self.status = "Idle".into();
+                    match result {
+                        Err(error) => self.error = Some(error.to_string()),
+                        Ok(response) if response.stop_reason == StopReason::Cancelled => {
+                            let replied = s.rows.last().is_some_and(|r| r.kind != RowKind::User);
+                            s.push(RowKind::Stopped { replied }, String::new());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Error(error) => {
+                self.error = Some(error);
+                self.ready = true;
+            }
+            Event::Disconnected => {
+                self.connected = false;
+                self.ready = false;
+                self.permission = None;
+                self.status = if self.busy() {
+                    "Disconnected · turn status unknown"
+                } else {
+                    "Disconnected"
+                }
+                .into();
+            }
+        }
+    }
+    fn busy(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.busy)
+    }
+    fn command(&mut self, command: Command) -> bool {
+        if self.commands.send_blocking(command).is_ok() {
+            true
+        } else {
+            self.receive(Event::Disconnected);
+            false
+        }
+    }
+    fn sync_history(&self, cx: &mut Context<Self>) {
+        let rows = self.session.as_ref().map_or(&[][..], |s| s.rows.as_slice());
+        self.history
+            .update(cx, |history, cx| history.sync(rows, cx));
+    }
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        if !self.connected || !self.presentation.ready {
+        if !self.connected || !self.ready {
             return;
         }
-        let request = if let Some(question) = &self.presentation.question {
-            if question.secret {
-                self.error =
-                    Some("Secret entry is not supported. Configure Goose in a terminal.".into());
-                cx.notify();
+        if self.permission.is_some() {
+            let Some(option) = self.selected.take() else {
                 return;
+            };
+            if let Some(permission) = self.permission.take() {
+                let _ = permission.reply.send(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)),
+                ));
             }
-            if self.selected.is_empty() && (!question.free_text || text.trim().is_empty()) {
-                return;
-            }
-            Request::Pick(
-                question.id,
-                Some(Choice {
-                    items: self.selected.clone(),
-                    text: (question.free_text && !text.trim().is_empty()).then_some(text),
-                }),
-            )
         } else {
-            if self.presentation.busy || text.trim().is_empty() {
+            let text = self.input.read(cx).value().to_string();
+            if self.busy() || text.trim().is_empty() {
                 return;
             }
-            Request::Send(text)
-        };
-        if self.endpoint.request(request) {
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.selected.clear();
-        } else {
-            self.connected = false;
+            let Some(session) = &self.session else {
+                return;
+            };
+            let request = PromptRequest::new(session.id.clone(), vec![text.clone().into()]);
+            if self.command(Command::Prompt(request)) {
+                let session = self.session.as_mut().unwrap();
+                session.busy = true;
+                session.push(RowKind::User, text);
+                self.status = "Working".into();
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.sync_history(cx);
+            }
         }
         cx.notify();
     }
-    fn switch(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.endpoint.request(Request::Switch(text)) {
-            self.presentation.ready = false;
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.permission.take().is_none()
+            && self.busy()
+            && self.connected
+            && let Some(session) = &self.session
+        {
+            self.command(Command::Cancel(CancelNotification::new(session.id.clone())));
+        }
+        self.selected = None;
+        cx.notify();
+    }
+    fn new_session(&mut self, cx: &mut Context<Self>) {
+        if self.connected && self.ready && !self.busy() && self.command(Command::New) {
+            self.ready = false;
             self.error = None;
+            self.status = "Creating session…".into();
         }
         cx.notify();
     }
     fn open(&mut self, cx: &mut Context<Self>) {
         let id = self.session_id.read(cx).value().trim().to_owned();
-        if !id.is_empty() {
-            self.switch(id, cx);
-        }
-    }
-    fn new_session(&mut self, cx: &mut Context<Self>) {
-        if self.endpoint.request(Request::New) {
-            self.presentation.ready = false;
+        if !id.is_empty()
+            && self.connected
+            && self.ready
+            && !self.busy()
+            && self.command(Command::Load(SessionId::new(id)))
+        {
+            self.ready = false;
             self.error = None;
         }
         cx.notify();
-    }
-    fn show(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.endpoint.request(Request::Show(id.to_owned())) {
-            self.error = None;
-        }
-        cx.notify();
-    }
-    fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let selected = self.presentation.shown.clone();
-        div()
-            .flex()
-            .flex_col()
-            .w_64()
-            .h_full()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Agents"),
-            )
-            .child(
-                div()
-                    .id("agents-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(self.presentation.agents.iter().map(|agent| {
-                        let id = agent.id.clone();
-                        let is_shown = selected.as_deref() == Some(agent.id.as_str());
-                        let mut row =
-                            Button::new(SharedString::from(format!("agent-{}", agent.id)))
-                                .ghost()
-                                .selected(is_shown)
-                                .w_full()
-                                .justify_start()
-                                .on_click(cx.listener(move |this, _, _, cx| this.show(&id, cx)));
-                        row = match agent.depth {
-                            0 => row,
-                            1 => row.pl_3(),
-                            _ => row.pl_6(),
-                        };
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_start()
-                                .gap_0p5()
-                                .min_w_0()
-                                .child(div().text_sm().child(agent.name.clone()))
-                                .child(div().text_xs().text_color(muted).child(format!(
-                                    "{} · {}",
-                                    agent.status,
-                                    agent.model.as_deref().unwrap_or("No model")
-                                ))),
-                        )
-                    })),
-            )
     }
 }
 impl Render for WingsApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let question = self.presentation.question.clone();
+        let unavailable = !self.connected || !self.ready;
+        let navigation_disabled = unavailable || self.busy();
+        let choices = self
+            .permission
+            .as_ref()
+            .map(|p| p.request.options.clone())
+            .unwrap_or_default();
         div()
             .key_context("WingsApp")
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| this.send(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &NewSession, _, cx| this.new_session(cx)),
-            )
+            .on_action(cx.listener(|this, _: &StopReply, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.new_session(cx)))
             .on_action(cx.listener(|this, _: &OpenSession, _, cx| this.open(cx)))
-            .on_action(cx.listener(|this, _: &StopReply, _, cx| {
-                let request = this
-                    .presentation
-                    .question
-                    .as_ref()
-                    .map_or(Request::Stop, |q| Request::Pick(q.id, None));
-                this.endpoint.request(request);
-                this.selected.clear();
-                cx.notify();
-            }))
-            .child(self.render_agents(cx))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(
                 div()
                     .p_3()
                     .flex()
@@ -259,11 +275,11 @@ impl Render for WingsApp {
                     .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(div().child("Wings"))
+                    .child("Wings")
                     .child(
                         Button::new("new-session")
                             .label("New session")
-                            .disabled(!self.connected || !self.presentation.ready)
+                            .disabled(navigation_disabled)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(NewSession), cx)
                             }),
@@ -272,15 +288,14 @@ impl Render for WingsApp {
                     .child(
                         Button::new("open-session")
                             .label("Open session")
-                            .disabled(!self.connected || !self.presentation.ready)
+                            .disabled(navigation_disabled)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(OpenSession), cx)
                             }),
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.history.clone()))
-            .children(question.map(|q| {
-                let id = q.id;
+            .children(self.permission.as_ref().map(|p| {
                 div()
                     .p_3()
                     .flex()
@@ -288,74 +303,30 @@ impl Render for WingsApp {
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(q.title)
-                    .child(q.body)
-                    .children(q.choices.into_iter().enumerate().map(|(ix, label)| {
-                        Button::new(("choice", ix))
-                            .label(if self.selected.contains(&ix) {
-                                format!("✓ {label}")
-                            } else {
-                                label
-                            })
+                    .child("Agent permission")
+                    .child(p.request.tool_call.fields.title.clone().unwrap_or_default())
+                    .children(choices.into_iter().map(|option| {
+                        let id = option.option_id;
+                        Button::new(SharedString::from(format!("permission-{id}")))
+                            .label(option.name)
+                            .selected(self.selected.as_ref() == Some(&id))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this
-                                    .presentation
-                                    .question
-                                    .as_ref()
-                                    .is_none_or(|q| q.id != id)
-                                {
-                                    return;
-                                }
-                                if q.multiple {
-                                    if this.selected.contains(&ix) {
-                                        this.selected.retain(|at| *at != ix);
-                                    } else {
-                                        this.selected.push(ix);
-                                        this.selected.sort_unstable();
-                                    }
-                                } else {
-                                    this.selected = vec![ix];
-                                }
+                                this.selected = Some(id.clone());
                                 cx.notify();
                             }))
                     }))
-                    .child(Button::new("cancel-question").label("Cancel").on_click(
-                        move |_, window, cx| window.dispatch_action(Box::new(StopReply), cx),
-                    ))
+                    .child(
+                        Button::new("cancel-permission").label("Cancel").on_click(
+                            |_, window, cx| window.dispatch_action(Box::new(StopReply), cx),
+                        ),
+                    )
             }))
             .child(
                 div()
                     .px_4()
                     .text_sm()
                     .text_color(cx.theme().danger)
-                    .children(self.error.clone())
-                    .children(
-                        self.presentation
-                            .notices
-                            .iter()
-                            .rev()
-                            .take(3)
-                            .rev()
-                            .cloned()
-                            .map(|text| div().child(text)),
-                    ),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .pb_1()
-                    .h_5()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .children(
-                        (self.connected
-                            && self.presentation.ready
-                            && self.presentation.question.is_none()
-                            && self.input.read(cx).value().is_empty())
-                        .then_some(
-                            "Enter send · Shift+Enter newline · Esc stop · Ctrl+N new session · Ctrl+O open session",
-                        ),
-                    ),
+                    .children(self.error.clone()),
             )
             .child(
                 div()
@@ -365,12 +336,19 @@ impl Render for WingsApp {
                     .child(Textarea::new(&self.input).flex_1())
                     .child(
                         Button::new("send")
-                            .label(if self.presentation.question.is_some() {
+                            .label(if self.permission.is_some() {
                                 "Confirm"
                             } else {
                                 "Send"
                             })
-                            .disabled(!self.connected || !self.presentation.ready)
+                            .disabled(
+                                unavailable
+                                    || if self.permission.is_some() {
+                                        self.selected.is_none()
+                                    } else {
+                                        self.busy()
+                                    },
+                            )
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(SendPrompt), cx)
                             }),
@@ -378,7 +356,7 @@ impl Render for WingsApp {
                     .child(
                         Button::new("stop")
                             .label("Stop")
-                            .disabled(!self.presentation.busy)
+                            .disabled(unavailable || !self.busy())
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(StopReply), cx)
                             }),
@@ -388,132 +366,143 @@ impl Render for WingsApp {
                 div()
                     .px_4()
                     .pb_2()
-                    .flex()
-                    .gap_2()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        self.presentation
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| "No model".into()),
-                    )
-                    .child("·")
-                    .child(if !self.connected {
-                        "Disconnected".to_owned()
-                    } else if !self.presentation.ready {
-                        "Starting…".to_owned()
-                    } else if self.presentation.activity.is_empty() {
-                        if self.presentation.busy {
-                            "working".to_owned()
-                        } else {
-                            "idle".to_owned()
-                        }
-                    } else {
-                        self.presentation.activity.clone()
-                    })
-                    .child("·")
-                    .child(format!(
-                        "Session {}",
-                        &self.presentation.session[..self.presentation.session.len().min(8)]
-                    )),
-            ),
-        )
+                    .child(self.status.clone()),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::WingsApp;
-    use crate::bridge::{Choice, Endpoint, Presentation, Question, QuestionId, Request};
+    use crate::agent::{AgentClient, Command, Event};
+    use agent_client_protocol::schema::v1::*;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-    use std::sync::mpsc::{Receiver, channel};
-    use std::time::Duration;
-
+    use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, WindowOptions};
+    use tokio::sync::oneshot;
     fn open(
         cx: &mut TestAppContext,
     ) -> (
-        gpui_kit::AnyWindowHandle,
-        Receiver<Request>,
-        async_channel::Sender<Presentation>,
+        AnyWindowHandle,
+        async_channel::Receiver<Command>,
+        async_channel::Sender<Event>,
     ) {
         cx.update(gpui_kit::init);
-        let (commands, requests) = channel();
-        let (updates, from_harness) = async_channel::bounded(1);
-        let (_closed, closed) = async_channel::bounded(1);
-        let endpoint = Endpoint::new(from_harness, closed, move |request| {
-            commands.send(request).is_ok()
-        });
-        let (handle, _app) = cx
+        let (commands, requests) = async_channel::unbounded();
+        let (updates, events) = async_channel::unbounded();
+        let (_closed, closed) = async_channel::unbounded();
+        let client = AgentClient {
+            commands,
+            events,
+            closed,
+        };
+        let (handle, _) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                    cx.new(|cx| WingsApp::with_endpoint(endpoint, window, cx))
+                    cx.new(|cx| WingsApp::new(client, window, cx))
                 })
             })
             .unwrap();
-        (handle, requests, updates)
-    }
-
-    #[gpui_kit::test]
-    fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
-        let (handle, requests, updates) = open(cx);
         updates
-            .try_send(Presentation {
-                ready: true,
-                session: "session".into(),
-                ..Default::default()
-            })
+            .send_blocking(Event::Loaded(SessionId::new("session")))
             .unwrap();
         cx.run_until_parked();
+        (handle, requests, updates)
+    }
+    #[gpui_kit::test]
+    fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
+        let (handle, requests, _updates) = open(cx);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.input("hello", cx);
             window.press("enter", cx);
         })
         .unwrap();
-        assert_eq!(
-            requests.recv_timeout(Duration::from_secs(1)).unwrap(),
-            Request::Send("hello".into())
-        );
+        let Command::Prompt(request) = requests.try_recv().unwrap() else {
+            panic!("expected prompt")
+        };
+        assert_eq!(request.session_id, SessionId::new("session"));
+        assert_eq!(request.prompt, vec![ContentBlock::from("hello")]);
     }
-
     #[gpui_kit::test]
-    fn choosing_an_answer_sends_the_choice(cx: &mut TestAppContext) {
+    fn running_turn_preserves_unsent_input(cx: &mut TestAppContext) {
         let (handle, requests, updates) = open(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("first", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert!(matches!(requests.try_recv().unwrap(), Command::Prompt(_)));
+        cx.update_window(handle, |_, window, cx| {
+            window.input("second", cx);
+            window.press("enter", cx);
+            window.dispatch_action(Box::new(super::NewSession), cx);
+        })
+        .unwrap();
+        assert!(requests.try_recv().is_err());
         updates
-            .try_send(Presentation {
-                ready: true,
-                session: "session".into(),
-                question: Some(Question {
-                    id: QuestionId(7),
-                    title: "Pick a model".into(),
-                    body: String::new(),
-                    choices: vec!["one".into(), "two".into()],
-                    free_text: false,
-                    multiple: false,
-                    secret: false,
-                }),
-                ..Default::default()
-            })
+            .send_blocking(Event::Finished(
+                SessionId::new("session"),
+                Ok(PromptResponse::new(StopReason::EndTurn)),
+            ))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        let Command::Prompt(request) = requests.try_recv().unwrap() else {
+            panic!("expected prompt")
+        };
+        assert_eq!(request.prompt, vec![ContentBlock::from("second")]);
+    }
+    fn permission() -> RequestPermissionRequest {
+        RequestPermissionRequest::new(
+            SessionId::new("session"),
+            ToolCallUpdate::new("tool", ToolCallUpdateFields::new()),
+            vec![PermissionOption::new(
+                "allow",
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        )
+    }
+    #[gpui_kit::test]
+    fn choosing_permission_returns_sdk_response(cx: &mut TestAppContext) {
+        let (handle, _requests, updates) = open(cx);
+        let (reply, mut response) = oneshot::channel();
+        updates
+            .send_blocking(Event::Permission(permission(), reply))
             .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click(("choice", 0usize), cx);
-            window.render_frame(cx);
+            window.click("permission-allow", cx);
             window.click("send", cx);
         })
         .unwrap();
         assert_eq!(
-            requests.recv_timeout(Duration::from_secs(1)).unwrap(),
-            Request::Pick(
-                QuestionId(7),
-                Some(Choice {
-                    items: vec![0],
-                    text: None,
-                })
-            )
+            response.try_recv().unwrap().outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow"))
         );
+    }
+    #[gpui_kit::test]
+    fn cancelling_permission_drops_reply(cx: &mut TestAppContext) {
+        let (handle, requests, updates) = open(cx);
+        let (reply, mut response) = oneshot::channel();
+        updates
+            .send_blocking(Event::Permission(permission(), reply))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("cancel-permission", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(requests.try_recv().is_err());
     }
 }

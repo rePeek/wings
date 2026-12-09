@@ -1,4 +1,4 @@
-use crate::bridge::{Row, RowKind, ToolCall};
+use crate::agent::{Row, RowKind, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,
@@ -44,7 +44,7 @@ impl MessageView {
         matches!(&self.row.kind, RowKind::Tool(tool) if tool.failed)
     }
 }
-fn tool_markdown(tool: &ToolCall) -> String {
+fn tool_markdown(tool: &ToolCard) -> String {
     let mut body = format!("```json\n{}\n```", tool.arguments);
     if let Some(result) = &tool.result {
         body.push_str("\n\n");

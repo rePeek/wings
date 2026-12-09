@@ -40,7 +40,7 @@ Prompt execution does not block receiving Cancel or permission choices.
 
 Session List, config-option/model selection, multiple simultaneous sessions,
 recent-session persistence, endpoint switching and reconnect are not yet
-implemented. Unavailable GUI operations report a notice. Restart Wings to
+implemented and are not exposed as placeholder operations. Restart Wings to
 reconnect. Disconnection preserves rendered history and reports unknown turn
 status; it never automatically replays a prompt. Tool content rendering still
 needs broader coverage beyond raw input/output. Non-text blocks currently use
@@ -49,7 +49,8 @@ a diagnostic representation.
 ## Validation
 
 `just fmt-check`, `just check`, `just lint`, `just test` do not call models.
-The existing composer/permission and retained-row GUI tests remain.
+GUI tests cover composer input, SDK permission selection/cancellation, busy-turn
+input preservation and retained-row identity. Streaming state has a pure unit test.
 
 For a real, authenticated Goose initialize test (no model call), start the
 server and run:

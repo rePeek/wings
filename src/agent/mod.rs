@@ -1,8 +1,6 @@
-pub mod client;
+mod client;
 mod config;
-mod endpoint;
-mod presentation;
 mod session;
 
-pub use endpoint::Endpoint;
-pub use presentation::*;
+pub use client::{AgentClient, Command, Event};
+pub use session::{Row, RowKind, SessionState, ToolCard};

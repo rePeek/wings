@@ -1,5 +1,5 @@
 use super::message::MessageView;
-use crate::bridge::Row;
+use crate::agent::Row;
 use gpui_kit::{
     component::message_scroller::{MessageScroller, MessageScrollerState},
     *,
@@ -65,7 +65,7 @@ impl Render for SessionView {
         if self.rows.is_empty() {
             return div()
                 .p_4()
-                .child("Send a message to start. Use /model to choose a model.")
+                .child("Send a message to start.")
                 .into_any_element();
         }
         let rows = self.rows.clone();
@@ -80,7 +80,7 @@ impl Render for SessionView {
 #[cfg(test)]
 mod tests {
     use super::SessionView;
-    use crate::bridge::Row;
+    use crate::agent::Row;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
 
@@ -96,7 +96,7 @@ mod tests {
         let mut rows: Vec<_> = (0..100)
             .map(|ix| Row {
                 id: format!("session-a:{ix}"),
-                kind: crate::bridge::RowKind::Answer,
+                kind: crate::agent::RowKind::Answer,
                 text: format!("Message {ix}"),
             })
             .collect();
@@ -121,7 +121,7 @@ mod tests {
                 view.sync(
                     &[Row {
                         id: "session-b:0".into(),
-                        kind: crate::bridge::RowKind::User,
+                        kind: crate::agent::RowKind::User,
                         text: "New session".into(),
                     }],
                     cx,

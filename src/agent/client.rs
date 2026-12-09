@@ -1,47 +1,67 @@
-use super::{Endpoint, Presentation, Question, QuestionId, Request, config::Config};
+use super::config::Config;
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
-use agent_client_protocol::{Agent, Client, ConnectionTo, Error, Responder};
+use agent_client_protocol::{Agent, Client, ConnectionTo, Error};
 use agent_client_protocol_http::HttpClient;
-use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 
-type State = Arc<Mutex<Presentation>>;
-fn publish(state: &State, tx: &async_channel::Sender<Presentation>) {
-    // Unbounded channel: protocol deltas must never be dropped.
-    let _ = tx.send_blocking(state.lock().unwrap().clone());
+/// Application actions, not a second ACP protocol.
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Prompt(PromptRequest),
+    Cancel(CancelNotification),
+    Load(SessionId),
+    New,
+    Disconnect,
 }
 
-pub fn start() -> Endpoint {
-    let (commands, rx) = async_channel::unbounded();
-    let (tx, updates) = async_channel::unbounded();
-    let (closed_tx, closed) = async_channel::bounded(1);
-    std::thread::Builder::new()
-        .name("wings-acp".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
-            runtime.block_on(async move {
-                let state = Arc::new(Mutex::new(Presentation::default()));
-                if let Err(error) = run(rx, tx.clone(), state.clone()).await {
-                    let mut s = state.lock().unwrap();
-                    s.ready = false;
-                    s.busy = false;
-                    s.activity = "Disconnected · turn status unknown".into();
-                    s.notices.push(error.to_string());
-                    drop(s);
-                    publish(&state, &tx);
-                }
+/// Only lifecycle events are application-specific. ACP payloads stay intact.
+pub enum Event {
+    Loading(SessionId),
+    Loaded(SessionId),
+    Update(SessionNotification),
+    Permission(
+        RequestPermissionRequest,
+        oneshot::Sender<RequestPermissionResponse>,
+    ),
+    Finished(SessionId, Result<PromptResponse, Error>),
+    Error(String),
+    Disconnected,
+}
+
+pub struct AgentClient {
+    pub commands: async_channel::Sender<Command>,
+    pub events: async_channel::Receiver<Event>,
+    pub closed: async_channel::Receiver<()>,
+}
+impl AgentClient {
+    pub fn start() -> Self {
+        let (commands, rx) = async_channel::unbounded();
+        let (tx, events) = async_channel::unbounded();
+        let (closed_tx, closed) = async_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("wings-acp".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
+                runtime.block_on(async move {
+                    if let Err(error) = run(rx, tx.clone()).await {
+                        let _ = tx.send(Event::Error(error.to_string())).await;
+                    }
+                    let _ = tx.send(Event::Disconnected).await;
+                });
                 closed_tx.close();
-            });
-        })
-        .expect("start ACP thread");
-    Endpoint::new(updates, closed, move |request| {
-        commands.send_blocking(request).is_ok()
-    })
+            })
+            .expect("start ACP thread");
+        Self {
+            commands,
+            events,
+            closed,
+        }
+    }
 }
 
 async fn run(
-    rx: async_channel::Receiver<Request>,
-    tx: async_channel::Sender<Presentation>,
-    state: State,
+    rx: async_channel::Receiver<Command>,
+    tx: async_channel::Sender<Event>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = Config::load()?;
     let key = std::env::var(&config.auth_env)
@@ -54,54 +74,30 @@ async fn run(
         .default_headers(headers)
         .build()?;
     let transport = HttpClient::with_endpoint_and_client(&config.endpoint, http)?;
-    let notify_state = state.clone();
-    let notify_tx = tx.clone();
-    let (permission_tx, permission_rx) = async_channel::unbounded::<Option<usize>>();
-    let permission_state = state.clone();
-    let permission_updates = tx.clone();
+    let updates = tx.clone();
+    let permissions = tx.clone();
     Client
         .builder()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
-                let mut s = notify_state.lock().unwrap();
-                if s.session == notification.session_id.to_string() {
-                    super::session::update(&mut s, notification.update);
-                }
-                drop(s);
-                publish(&notify_state, &notify_tx);
-                Ok(())
+                updates
+                    .send(Event::Update(notification))
+                    .await
+                    .map_err(Error::into_internal_error)
             },
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: RequestPermissionRequest,
-                        responder: Responder<RequestPermissionResponse>,
-                        _cx| {
-                {
-                    let mut s = permission_state.lock().unwrap();
-                    s.question = Some(Question {
-                        id: QuestionId(0),
-                        title: "Agent permission".into(),
-                        body: request.tool_call.fields.title.clone().unwrap_or_default(),
-                        choices: request.options.iter().map(|o| o.name.clone()).collect(),
-                        free_text: false,
-                        multiple: false,
-                        secret: false,
-                    });
-                }
-                publish(&permission_state, &permission_updates);
-                let selected = permission_rx.recv().await.ok().flatten();
-                let outcome = selected
-                    .and_then(|ix| request.options.get(ix))
-                    .map(|o| {
-                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                            o.option_id.clone(),
-                        ))
-                    })
-                    .unwrap_or(RequestPermissionOutcome::Cancelled);
-                permission_state.lock().unwrap().question = None;
-                publish(&permission_state, &permission_updates);
-                responder.respond(RequestPermissionResponse::new(outcome))
+            async move |request: RequestPermissionRequest, responder, _cx| {
+                let (reply, response) = oneshot::channel();
+                permissions
+                    .send(Event::Permission(request, reply))
+                    .await
+                    .map_err(Error::into_internal_error)?;
+                // Dropping a panel (cancel, disconnect or window close) denies the request.
+                responder.respond(response.await.unwrap_or_else(|_| {
+                    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+                }))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -117,105 +113,51 @@ async fn run(
                     .send_request(NewSessionRequest::new(cwd.clone()))
                     .block_task()
                     .await?;
-                let mut id = created.session_id;
-                {
-                    let mut s = state.lock().unwrap();
-                    s.session = id.to_string();
-                    s.ready = true;
-                    s.activity = "Connected to Goose".into();
-                }
-                publish(&state, &tx);
+                tx.send(Event::Loaded(created.session_id))
+                    .await
+                    .map_err(Error::into_internal_error)?;
                 while let Ok(command) = rx.recv().await {
                     match command {
-                        Request::Quit => break,
-                        Request::Pick(_, choice) => {
-                            let _ = permission_tx
-                                .send(choice.and_then(|c| c.items.first().copied()))
-                                .await;
+                        Command::Disconnect => break,
+                        Command::Cancel(request) => {
+                            connection.send_notification(request)?;
                         }
-                        Request::Stop => {
-                            if state.lock().unwrap().question.is_some() {
-                                let _ = permission_tx.send(None).await;
-                            }
-                            connection.send_notification(CancelNotification::new(id.clone()))?;
-                        }
-                        Request::Send(text) => {
-                            if state.lock().unwrap().busy {
-                                continue;
-                            }
-                            {
-                                let mut s = state.lock().unwrap();
-                                s.busy = true;
-                                let row_id = format!("user-{}", s.rows.len());
-                                s.rows.push(super::Row {
-                                    id: row_id,
-                                    kind: super::RowKind::User,
-                                    text: text.clone(),
-                                });
-                            }
-                            publish(&state, &tx);
-                            let future = connection
-                                .send_request(PromptRequest::new(id.clone(), vec![text.into()]));
-                            let state = state.clone();
+                        Command::Prompt(request) => {
+                            let id = request.session_id.clone();
+                            let future = connection.send_request(request);
                             let tx = tx.clone();
                             tokio::spawn(async move {
                                 let result = future.block_task().await;
-                                {
-                                    let mut s = state.lock().unwrap();
-                                    s.busy = false;
-                                    s.activity = "Idle".into();
-                                    match result {
-                                        Err(e) => s.notices.push(e.to_string()),
-                                        Ok(response)
-                                            if response.stop_reason == StopReason::Cancelled =>
-                                        {
-                                            let row_id = format!("stopped-{}", s.rows.len());
-                                            s.rows.push(super::Row {
-                                                id: row_id,
-                                                text: String::new(),
-                                                kind: super::RowKind::Stopped { replied: true },
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                publish(&state, &tx);
+                                let _ = tx.send(Event::Finished(id, result)).await;
                             });
                         }
-                        Request::New | Request::Switch(_) if state.lock().unwrap().busy => {}
-                        Request::New => {
+                        Command::New => {
                             let response = connection
                                 .send_request(NewSessionRequest::new(cwd.clone()))
                                 .block_task()
                                 .await?;
-                            id = response.session_id;
-                            *state.lock().unwrap() = Presentation {
-                                session: id.to_string(),
-                                ready: true,
-                                ..Default::default()
-                            };
-                            publish(&state, &tx);
+                            tx.send(Event::Loaded(response.session_id))
+                                .await
+                                .map_err(Error::into_internal_error)?;
                         }
-                        Request::Switch(session) if init.agent_capabilities.load_session => {
-                            id = SessionId::new(session);
-                            *state.lock().unwrap() = Presentation {
-                                session: id.to_string(),
-                                ..Default::default()
-                            };
+                        Command::Load(id) if init.agent_capabilities.load_session => {
+                            tx.send(Event::Loading(id.clone()))
+                                .await
+                                .map_err(Error::into_internal_error)?;
                             connection
                                 .send_request(LoadSessionRequest::new(id.clone(), cwd.clone()))
                                 .block_task()
                                 .await?;
-                            state.lock().unwrap().ready = true;
-                            publish(&state, &tx);
+                            tx.send(Event::Loaded(id))
+                                .await
+                                .map_err(Error::into_internal_error)?;
                         }
-                        _ => {
-                            state
-                                .lock()
-                                .unwrap()
-                                .notices
-                                .push("This operation is not available on this backend yet".into());
-                            publish(&state, &tx);
+                        Command::Load(_) => {
+                            tx.send(Event::Error(
+                                "This backend does not support loading sessions".into(),
+                            ))
+                            .await
+                            .map_err(Error::into_internal_error)?;
                         }
                     }
                 }
@@ -229,8 +171,6 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Run explicitly against `just agent`; never calls a model.
     #[tokio::test]
     #[ignore = "requires a running Goose server and GOOSE_SERVER__SECRET_KEY"]
     async fn goose_initialize() {
