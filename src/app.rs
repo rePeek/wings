@@ -1,9 +1,11 @@
-use crate::client::{AgentClient, Command, Event, PendingPermission, RowKind, SessionState};
+use crate::client::{AgentClient, AgentCommand, AgentEvent, PendingPermission};
+use crate::conversation::{Conversation, RowKind};
 use crate::screen::chat::{ChatEvent, ChatScreen};
 use crate::screen::dialog::{PermissionDialog, PermissionEvent};
 use crate::screen::main::{self, MainScreen};
 use crate::screen::picker::{PickerEvent, SessionPicker};
 use crate::screen::{Dismiss, NewSession, OpenSessions};
+use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::{
     component::{ActiveTheme, WindowExt},
     *,
@@ -18,19 +20,67 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Connection and turn state. One active session, one running turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppState {
+    Connecting,
+    Disconnected,
+    Idle,
+    CreatingSession,
+    ListingSessions,
+    LoadingSession,
+    Prompting,
+}
+
+impl AppState {
+    fn is_busy(self) -> bool {
+        matches!(self, Self::Prompting)
+    }
+
+    /// Only an idle connection can start a new session operation.
+    fn is_ready(self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Disconnected => "Disconnected",
+            Self::Idle => "Idle",
+            Self::CreatingSession => "Creating session…",
+            Self::ListingSessions => "Listing sessions…",
+            Self::LoadingSession => "Loading session…",
+            Self::Prompting => "Working",
+        }
+    }
+}
+
+/// Notifications for a session being loaded arrive before `session/load`
+/// completes, so they are collected here until the load succeeds.
+struct LoadingSession {
+    id: SessionId,
+    conversation: Conversation,
+}
+
 /// Coordinates the window: owns agent state and screen lifecycles, not ACP details.
 pub struct WingsApp {
-    commands: async_channel::Sender<Command>,
-    session: Option<SessionState>,
-    pending_permissions: VecDeque<PendingPermission>,
-    permission: Option<Entity<PermissionDialog>>,
-    picker: Option<Entity<SessionPicker>>,
-    ready: bool,
-    connected: bool,
-    status: String,
+    commands: async_channel::Sender<AgentCommand>,
+
+    state: AppState,
+    session: Option<SessionId>,
+    conversation: Conversation,
+    loading: Option<LoadingSession>,
     error: Option<String>,
+
     chat: Entity<ChatScreen>,
-    _subscriptions: Vec<Subscription>,
+    picker: Option<Entity<SessionPicker>>,
+    picker_subscription: Option<Subscription>,
+    dialog: Option<Entity<PermissionDialog>>,
+    dialog_subscription: Option<Subscription>,
+    pending_permissions: VecDeque<PendingPermission>,
+    active_permission: Option<PendingPermission>,
+
+    _chat_subscription: Subscription,
     _updates: Task<()>,
     _quit: Subscription,
 }
@@ -38,18 +88,18 @@ pub struct WingsApp {
 impl WingsApp {
     pub fn new(client: AgentClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chat = cx.new(|cx| ChatScreen::new(window, cx));
-        let chat_subscription = cx.subscribe_in(&chat, window, |this, _, event, _window, cx| {
+        let chat_subscription = cx.subscribe_in(&chat, window, |this, _, event, window, cx| {
             match event {
-                ChatEvent::Send(text) => this.send_prompt(text.clone(), cx),
+                ChatEvent::Send(text) => this.send_prompt(text.clone(), window, cx),
                 ChatEvent::Cancel => this.cancel(cx),
             }
             this.refresh(cx);
         });
 
         let quit = cx.on_app_quit(move |this: &mut Self, _| {
-            this.permission = None;
+            this.active_permission = None;
             this.pending_permissions.clear();
-            let _ = this.commands.send_blocking(Command::Disconnect);
+            let _ = this.commands.send_blocking(AgentCommand::Disconnect);
             let done = client.closed.clone();
             async move {
                 let _ = done.recv().await;
@@ -68,7 +118,7 @@ impl WingsApp {
                 }
             }
             let _ = owner.update_in(cx, |this, window, cx| {
-                this.receive(Event::Disconnected, window, cx);
+                this.receive(AgentEvent::Disconnected, window, cx);
                 this.refresh(cx);
                 cx.notify();
             });
@@ -76,183 +126,187 @@ impl WingsApp {
 
         Self {
             commands: client.commands,
+            state: AppState::Connecting,
             session: None,
-            pending_permissions: VecDeque::new(),
-            permission: None,
-            picker: None,
-            ready: false,
-            connected: true,
-            status: "Connecting…".into(),
+            conversation: Conversation::new(),
+            loading: None,
             error: None,
             chat,
-            _subscriptions: vec![chat_subscription],
+            picker: None,
+            picker_subscription: None,
+            dialog: None,
+            dialog_subscription: None,
+            pending_permissions: VecDeque::new(),
+            active_permission: None,
+            _chat_subscription: chat_subscription,
             _updates: task,
             _quit: quit,
         }
     }
 
-    fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    fn receive(&mut self, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Loading(id) => {
-                self.session = Some(SessionState::new(id));
-                self.ready = false;
-                self.status = "Loading…".into();
+            AgentEvent::Loading(id) => {
+                self.loading = Some(LoadingSession {
+                    id: SessionId::new(id),
+                    conversation: Conversation::new(),
+                });
+                self.state = AppState::LoadingSession;
             }
-            Event::Loaded(id) => {
-                if self.session.as_ref().is_none_or(|session| session.id != id) {
-                    self.session = Some(SessionState::new(id));
-                }
-                self.ready = true;
+            AgentEvent::Loaded(id) => {
+                let id = SessionId::new(id);
+                // A loaded session keeps the history streamed during the load;
+                // a new session starts from an empty transcript.
+                let conversation = match self.loading.take() {
+                    Some(loading) if loading.id == id => loading.conversation,
+                    _ => Conversation::new(),
+                };
+                self.session = Some(id);
+                self.conversation = conversation;
                 self.error = None;
-                self.status = "Idle".into();
+                self.state = AppState::Idle;
             }
-            Event::Update(notification) => {
-                if let Some(session) = self.session.as_mut() {
-                    session.update_notification(notification);
+            AgentEvent::Update(notification) => {
+                if let Some(loading) = self.loading.as_mut()
+                    && loading.id == notification.session_id
+                {
+                    loading.conversation.apply(notification.update);
+                    return;
+                }
+                if self.session.as_ref() == Some(&notification.session_id) {
+                    self.conversation.apply(notification.update);
                 }
             }
-            Event::Sessions(sessions) => {
-                let picker = match &self.picker {
-                    Some(picker) => Some(picker.clone()),
+            AgentEvent::Sessions(sessions) => {
+                self.state = AppState::Idle;
+                let picker = match self.picker.clone() {
+                    Some(picker) => picker,
                     None => self.open_picker(window, cx),
                 };
-                if let Some(picker) = picker {
-                    picker.update(cx, |picker, cx| picker.set_sessions(sessions, cx));
-                }
-                if self.picker.is_some() {
-                    self.status = "Choose a session".into();
-                }
+                picker.update(cx, |picker, cx| picker.set_sessions(sessions, cx));
             }
-            Event::Permission(permission) => {
+            AgentEvent::Permission(permission) => {
                 self.pending_permissions.push_back(permission);
                 self.show_next_permission(window, cx);
             }
-            Event::Finished(id, result) => {
-                if let Some(session) = self.session.as_mut().filter(|session| session.id == id) {
-                    if let Some(error) = session.finish(result) {
-                        self.error = Some(error);
+            AgentEvent::Finished(id, result) => {
+                if self.session.as_ref() == Some(&SessionId::new(id)) {
+                    self.state = AppState::Idle;
+                    match result {
+                        Err(error) => self.error = Some(error.to_string()),
+                        Ok(response)
+                            if response.stop_reason
+                                == agent_client_protocol::schema::v1::StopReason::Cancelled =>
+                        {
+                            let replied = self
+                                .conversation
+                                .rows
+                                .last()
+                                .is_some_and(|row| row.kind != RowKind::User);
+                            self.conversation
+                                .push(RowKind::Stopped { replied }, String::new());
+                        }
+                        Ok(_) => {}
                     }
-                    self.status = "Idle".into();
                 }
             }
-            Event::Error(error) => {
-                self.error = Some(error);
-                if let Some(picker) = &self.picker {
+            AgentEvent::Error(error) => {
+                // A failed load keeps the previous conversation; a failed turn stays visible.
+                if self.state == AppState::LoadingSession {
+                    self.loading = None;
+                }
+                if self.state == AppState::ListingSessions
+                    && let Some(picker) = &self.picker
+                {
                     picker.update(cx, |picker, cx| picker.set_failed(cx));
                 }
-                if !self.busy() {
-                    self.ready = true;
-                    self.status = "Idle".into();
+                self.error = Some(error);
+                if self.state != AppState::Disconnected {
+                    self.state = AppState::Idle;
                 }
             }
-            Event::Disconnected => {
-                self.connected = false;
-                self.ready = false;
-                self.permission = None;
+            AgentEvent::Disconnected => {
+                self.state = AppState::Disconnected;
+                self.loading = None;
+                self.active_permission = None;
                 self.pending_permissions.clear();
-                self.status = if self.busy() {
-                    "Disconnected · turn status unknown".into()
-                } else {
-                    "Disconnected".into()
-                };
+                self.close_picker(window, cx);
+                if self.dialog.take().is_some() {
+                    self.dialog_subscription = None;
+                    window.close_dialog(cx);
+                }
             }
         }
     }
 
-    fn busy(&self) -> bool {
-        self.session.as_ref().is_some_and(|session| session.busy)
-    }
-
-    fn command(&mut self, command: Command) -> bool {
+    fn command(&mut self, command: AgentCommand) -> bool {
         if self.commands.send_blocking(command).is_ok() {
             return true;
         }
-        self.connected = false;
-        self.ready = false;
-        self.status = "Disconnected".into();
+        self.state = AppState::Disconnected;
         false
     }
 
     /// Mirrors authoritative application state into the conversation screen.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let rows = self
-            .session
-            .as_ref()
-            .map(|session| session.rows.clone())
-            .unwrap_or_default();
-        let busy = self.busy();
-        let enabled = self.connected && self.ready;
+        let busy = self.state.is_busy();
+        let enabled = self.state.is_ready();
         self.chat.update(cx, |chat, cx| {
-            chat.sync(&rows, cx);
+            chat.sync(&self.conversation.rows, cx);
             chat.set_state(busy, enabled, cx);
         });
     }
 
-    fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        if !self.connected || !self.ready || self.busy() {
+    fn send_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.is_ready() {
             return;
         }
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.clone() else {
             return;
         };
-        let id = session.id.clone();
-        if !self.command(Command::Prompt {
-            session: id,
+        let command = AgentCommand::Prompt {
+            session: session.0.to_string(),
             text: text.clone(),
-        }) {
+        };
+        if !self.command(command) {
             return;
         }
-        if let Some(session) = self.session.as_mut() {
-            session.busy = true;
-            session.push(RowKind::User, text);
-        }
-        self.status = "Working".into();
+        self.conversation.push_user(text);
+        self.state = AppState::Prompting;
+        self.chat
+            .update(cx, |chat, cx| chat.clear_input(window, cx));
         cx.notify();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.connected || !self.busy() {
+        if !self.state.is_busy() {
             return;
         }
-        if let Some(session) = self.session.as_ref() {
-            let id = session.id.clone();
-            self.command(Command::Cancel(id));
+        if let Some(session) = self.session.clone() {
+            self.command(AgentCommand::Cancel(session.0.to_string()));
         }
+        self.active_permission = None;
         self.pending_permissions.clear();
-        self.permission = None;
         cx.notify();
     }
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        if !self.connected || !self.ready || self.busy() {
+        if !self.state.is_ready() {
             return;
         }
-        if self.command(Command::New) {
-            self.ready = false;
+        if self.command(AgentCommand::New) {
             self.error = None;
-            self.status = "Creating session…".into();
-        }
-        cx.notify();
-    }
-
-    fn load_session(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.connected || self.busy() || id.is_empty() {
-            return;
-        }
-        if self.command(Command::Load(id)) {
-            self.ready = false;
-            self.error = None;
-            self.status = "Loading…".into();
+            self.state = AppState::CreatingSession;
         }
         cx.notify();
     }
 
     fn open_sessions(&mut self, cx: &mut Context<Self>) {
-        if !self.connected || !self.ready || self.busy() || self.picker.is_some() {
+        if !self.state.is_ready() || self.picker.is_some() {
             return;
         }
-        if self.command(Command::List) {
-            self.status = "Listing sessions…".into();
+        if self.command(AgentCommand::List) {
+            self.state = AppState::ListingSessions;
         }
         cx.notify();
     }
@@ -261,98 +315,121 @@ impl WingsApp {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<SessionPicker>> {
-        if self.picker.is_some() {
-            return self.picker.clone();
-        }
+    ) -> Entity<SessionPicker> {
         let picker = cx.new(|cx| SessionPicker::new(window, cx));
-        let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
-            match event {
-                PickerEvent::Open(id) => this.load_session(id.clone(), cx),
-                PickerEvent::New => this.new_session(cx),
-            }
-            this.picker = None;
-            window.close_dialog(cx);
-            cx.notify();
-        });
-        self._subscriptions.push(subscription);
-
-        let content = picker.clone();
+        self.picker_subscription =
+            Some(
+                cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+                    let (command, next) = match event {
+                        PickerEvent::Open(id) => {
+                            (AgentCommand::Load(id.clone()), AppState::LoadingSession)
+                        }
+                        PickerEvent::New => (AgentCommand::New, AppState::CreatingSession),
+                    };
+                    this.close_picker(window, cx);
+                    if this.state.is_ready() && this.command(command) {
+                        this.state = next;
+                    }
+                    this.refresh(cx);
+                    cx.notify();
+                }),
+            );
+        let body = picker.clone();
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
-            let content = content.clone();
+            let body = body.clone();
             let weak = weak.clone();
             dialog
                 .title("Sessions")
-                .content(move |body, _, _| body.child(content.clone()))
-                .on_cancel(move |_, _, cx| {
+                .content(move |content, _, _| content.child(body.clone()))
+                .on_cancel(move |_, window, cx| {
                     if let Some(app) = weak.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.picker = None;
-                            cx.notify();
-                        });
+                        app.update(cx, |app, cx| app.close_picker(window, cx));
                     }
                     true
                 })
         });
         self.picker = Some(picker.clone());
-        Some(picker)
+        picker
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            self.picker_subscription = None;
+            window.close_dialog(cx);
+        }
     }
 
     fn show_next_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.permission.is_some() {
+        if self.dialog.is_some() {
             return;
         }
         while let Some(permission) = self.pending_permissions.pop_front() {
-            let current = self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == permission.session());
-            if !current {
+            if self.session.as_ref().map(SessionId::to_string).as_deref()
+                != Some(permission.session())
+            {
                 permission.select(None);
                 continue;
             }
-            let dialog = cx.new(|_| PermissionDialog::new(permission));
-            let subscription = cx.subscribe_in(
-                &dialog,
-                window,
-                |this, _, _: &PermissionEvent, window, cx| {
-                    this.permission = None;
-                    window.close_dialog(cx);
-                    this.show_next_permission(window, cx);
-                    cx.notify();
-                },
-            );
-            self._subscriptions.push(subscription);
-
-            let content = dialog.clone();
+            let dialog = cx.new(|_| {
+                PermissionDialog::new(permission.description().into(), permission.options())
+            });
+            self.dialog_subscription =
+                Some(
+                    cx.subscribe_in(&dialog, window, |this, _, event, window, cx| {
+                        let selection = match event {
+                            PermissionEvent::Select(id) => Some(Some(id.clone())),
+                            PermissionEvent::Cancel => Some(None),
+                        };
+                        if let Some(selection) = selection {
+                            this.resolve_permission(selection, window, cx);
+                        }
+                    }),
+                );
+            let body = dialog.clone();
             let weak = cx.entity().downgrade();
             window.open_dialog(cx, move |d, _, _| {
-                let content = content.clone();
+                let body = body.clone();
                 let weak = weak.clone();
                 d.title("Agent permission")
-                    .content(move |body, _, _| body.child(content.clone()))
-                    .on_cancel(move |_, _, cx| {
+                    .content(move |content, _, _| content.child(body.clone()))
+                    .on_cancel(move |_, window, cx| {
                         if let Some(app) = weak.upgrade() {
-                            app.update(cx, |app, cx| app.resolve_permission(None, cx));
+                            app.update(cx, |app, cx| app.resolve_permission(None, window, cx));
                         }
                         true
                     })
             });
-            self.permission = Some(dialog);
+            self.dialog = Some(dialog);
+            self.active_permission = Some(permission);
             return;
         }
     }
 
-    fn resolve_permission(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.permission.as_ref() {
-            dialog.update(cx, |dialog, cx| dialog.resolve(id, cx));
+    fn resolve_permission(
+        &mut self,
+        selection: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(permission) = self.active_permission.take() {
+            permission.select(selection.as_deref());
         }
+        self.dialog = None;
+        self.dialog_subscription = None;
+        window.close_dialog(cx);
+        self.show_next_permission(window, cx);
+        cx.notify();
     }
 
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
-        // An open overlay owns Escape; dismissing it must not cancel the running turn.
-        if self.permission.is_some() || self.picker.is_some() {
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The topmost overlay owns Escape; dismissing it never cancels the turn.
+        if self.dialog.is_some() {
+            self.resolve_permission(None, window, cx);
+            return;
+        }
+        if self.picker.is_some() {
+            self.close_picker(window, cx);
             return;
         }
         self.cancel(cx);
@@ -362,15 +439,15 @@ impl WingsApp {
 impl Render for WingsApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = MainScreen {
-            status: self.status.clone().into(),
+            status: self.state.label().into(),
             error: self.error.clone().map(Into::into),
-            navigation_enabled: self.connected && self.ready && !self.busy(),
+            navigation_enabled: self.state.is_ready(),
         };
         div()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &Dismiss, _window, cx| this.dismiss(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &NewSession, _window, cx| this.new_session(cx)))
             .on_action(cx.listener(|this, _: &OpenSessions, _window, cx| this.open_sessions(cx)))
             .child(main::render(screen, self.chat.clone(), cx))
@@ -379,213 +456,29 @@ impl Render for WingsApp {
 
 #[cfg(test)]
 mod tests {
-    use super::WingsApp;
-    use crate::client::{AgentClient, Command, Event, fixtures};
+    use super::{AppState, WingsApp};
+    use crate::client::{AgentClient, AgentCommand, AgentEvent, fixtures};
+    use agent_client_protocol::schema::v1::{
+        ContentChunk, SessionId, SessionNotification, SessionUpdate,
+    };
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, WindowOptions};
-    use std::time::Duration;
+    use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
 
-    fn open(
-        cx: &mut TestAppContext,
-    ) -> (
-        AnyWindowHandle,
-        async_channel::Receiver<Command>,
-        async_channel::Sender<Event>,
-    ) {
+    struct Harness {
+        handle: AnyWindowHandle,
+        app: Entity<WingsApp>,
+        commands: async_channel::Receiver<AgentCommand>,
+        events: async_channel::Sender<AgentEvent>,
+    }
+
+    fn open(cx: &mut TestAppContext) -> Harness {
         cx.update(gpui_kit::init);
-        let (commands, requests) = async_channel::unbounded();
-        let (updates, events) = async_channel::unbounded();
+        let (commands_tx, commands) = async_channel::unbounded();
+        let (events, events_rx) = async_channel::unbounded();
         let (_closed, closed) = async_channel::unbounded();
         let client = AgentClient {
-            commands,
-            events,
-            closed,
-        };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                    cx.new(|cx| WingsApp::new(client, window, cx))
-                })
-            })
-            .unwrap();
-        updates
-            .send_blocking(Event::Loaded("session".into()))
-            .unwrap();
-        cx.run_until_parked();
-        (handle, requests, updates)
-    }
-
-    fn next(requests: &async_channel::Receiver<Command>) -> Command {
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            if let Ok(command) = requests.try_recv() {
-                return command;
-            }
-            assert!(std::time::Instant::now() < deadline, "no command within 1s");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[gpui_kit::test]
-    fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
-        let (handle, requests, _updates) = open(cx);
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.input("hello", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert_eq!(
-            next(&requests),
-            Command::Prompt {
-                session: "session".into(),
-                text: "hello".into()
-            }
-        );
-    }
-
-    #[gpui_kit::test]
-    fn running_turn_keeps_the_input_until_it_finishes(cx: &mut TestAppContext) {
-        let (handle, requests, updates) = open(cx);
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.input("first", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert!(matches!(next(&requests), Command::Prompt { .. }));
-
-        cx.update_window(handle, |_, window, cx| {
-            window.input("second", cx);
-            window.press("enter", cx);
-            window.dispatch_action(Box::new(crate::screen::NewSession), cx);
-        })
-        .unwrap();
-        assert!(requests.try_recv().is_err());
-
-        updates
-            .send_blocking(fixtures::finished("session"))
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert_eq!(
-            next(&requests),
-            Command::Prompt {
-                session: "session".into(),
-                text: "second".into()
-            }
-        );
-    }
-
-    #[gpui_kit::test]
-    fn stop_cancels_the_running_turn(cx: &mut TestAppContext) {
-        let (handle, requests, _updates) = open(cx);
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.input("hello", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert!(matches!(next(&requests), Command::Prompt { .. }));
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("stop", cx);
-        })
-        .unwrap();
-        assert_eq!(next(&requests), Command::Cancel("session".into()));
-    }
-
-    #[gpui_kit::test]
-    fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
-        let (handle, requests, updates) = open(cx);
-        let (event, mut reply) = fixtures::permission("session");
-        updates.send_blocking(event).unwrap();
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("permission-allow", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        reply.assert_selected("allow");
-        assert!(requests.try_recv().is_err());
-    }
-
-    #[gpui_kit::test]
-    fn cancelling_a_permission_does_not_cancel_the_turn(cx: &mut TestAppContext) {
-        let (handle, requests, updates) = open(cx);
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.input("hello", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert!(matches!(next(&requests), Command::Prompt { .. }));
-
-        let (event, mut reply) = fixtures::permission("session");
-        updates.send_blocking(event).unwrap();
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("permission-cancel", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        reply.assert_cancelled();
-        assert!(requests.try_recv().is_err());
-    }
-
-    #[gpui_kit::test]
-    fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
-        let (_handle, requests, updates) = open(cx);
-        let (event, mut reply) = fixtures::permission("other-session");
-        updates.send_blocking(event).unwrap();
-        cx.run_until_parked();
-        reply.assert_cancelled();
-        assert!(requests.try_recv().is_err());
-    }
-
-    #[gpui_kit::test]
-    fn the_picker_loads_a_listed_session(cx: &mut TestAppContext) {
-        let (handle, requests, updates) = open(cx);
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::screen::OpenSessions), cx);
-        })
-        .unwrap();
-        assert_eq!(next(&requests), Command::List);
-
-        updates.send_blocking(fixtures::sessions()).unwrap();
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("session-session-b", cx);
-        })
-        .unwrap();
-        assert_eq!(next(&requests), Command::Load("session-b".into()));
-    }
-}
-
-#[cfg(test)]
-mod dismissal_tests {
-    use super::WingsApp;
-    use crate::client::{AgentClient, Command, Event, fixtures};
-    use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-
-    #[gpui_kit::test]
-    fn escape_closes_the_session_picker_without_cancelling_the_turn(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (commands, requests) = async_channel::unbounded();
-        let (updates, events) = async_channel::unbounded();
-        let (_closed, closed) = async_channel::unbounded();
-        let client = AgentClient {
-            commands,
-            events,
+            commands: commands_tx,
+            events: events_rx,
             closed,
         };
         let (handle, app) = cx
@@ -595,33 +488,270 @@ mod dismissal_tests {
                 })
             })
             .unwrap();
-        updates
-            .send_blocking(Event::Loaded("session".into()))
-            .unwrap();
-        cx.run_until_parked();
+        let harness = Harness {
+            handle,
+            app,
+            commands,
+            events,
+        };
+        harness.send(AgentEvent::Loaded("session".into()), cx);
+        harness
+    }
 
-        cx.update_window(handle, |_, window, cx| {
+    impl Harness {
+        fn send(&self, event: AgentEvent, cx: &mut TestAppContext) {
+            self.events.send_blocking(event).unwrap();
+            cx.run_until_parked();
+        }
+
+        fn next(&self) -> AgentCommand {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                if let Ok(command) = self.commands.try_recv() {
+                    return command;
+                }
+                assert!(std::time::Instant::now() < deadline, "no command within 1s");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn state(&self, cx: &mut TestAppContext) -> AppState {
+            cx.update(|cx| self.app.read(cx).state)
+        }
+
+        fn rows(&self, cx: &mut TestAppContext) -> Vec<crate::conversation::Row> {
+            cx.update(|cx| self.app.read(cx).conversation.rows.clone())
+        }
+
+        fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
+            cx.update_window(self.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.input(text, cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        }
+    }
+
+    fn history(session: &str, text: &str) -> AgentEvent {
+        AgentEvent::Update(SessionNotification::new(
+            SessionId::new(session.to_owned()),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
+        ))
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert_eq!(
+            harness.next(),
+            AgentCommand::Prompt {
+                session: "session".into(),
+                text: "hello".into()
+            }
+        );
+        assert_eq!(harness.state(cx), AppState::Prompting);
+        assert!(cx.update(|cx| harness.app.read(cx).chat.read(cx).draft(cx).is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn running_turn_keeps_the_input_until_it_finishes(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "first");
+        assert!(matches!(harness.next(), AgentCommand::Prompt { .. }));
+
+        harness.type_and_send(cx, "second");
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::screen::NewSession), cx);
+        })
+        .unwrap();
+        assert!(harness.commands.try_recv().is_err());
+
+        harness.send(fixtures::finished("session"), cx);
+        assert_eq!(harness.state(cx), AppState::Idle);
+        cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.input("hello", cx);
             window.press("enter", cx);
         })
         .unwrap();
-        assert!(matches!(
-            requests.try_recv().unwrap(),
-            Command::Prompt { .. }
-        ));
+        assert_eq!(
+            harness.next(),
+            AgentCommand::Prompt {
+                session: "session".into(),
+                text: "second".into()
+            }
+        );
+    }
 
-        updates.send_blocking(fixtures::sessions()).unwrap();
+    #[gpui_kit::test]
+    fn stop_cancels_the_running_turn(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert!(matches!(harness.next(), AgentCommand::Prompt { .. }));
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("stop", cx);
+        })
+        .unwrap();
+        assert_eq!(harness.next(), AgentCommand::Cancel("session".into()));
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (event, mut reply) = fixtures::permission("session");
+        harness.send(event, cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-allow", cx);
+        })
+        .unwrap();
         cx.run_until_parked();
-        assert!(cx.update(|cx| app.read(cx).picker.is_some()));
+        reply.assert_selected("allow");
+        assert!(harness.commands.try_recv().is_err());
+        assert!(cx.update(|cx| harness.app.read(cx).dialog.is_none()));
+    }
 
-        cx.update_window(handle, |_, window, cx| {
+    #[gpui_kit::test]
+    fn cancelling_a_permission_does_not_cancel_the_turn(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert!(matches!(harness.next(), AgentCommand::Prompt { .. }));
+
+        let (event, mut reply) = fixtures::permission("session");
+        harness.send(event, cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        reply.assert_cancelled();
+        assert!(harness.commands.try_recv().is_err());
+        assert_eq!(harness.state(cx), AppState::Prompting);
+    }
+
+    #[gpui_kit::test]
+    fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (event, mut reply) = fixtures::permission("other-session");
+        harness.send(event, cx);
+        reply.assert_cancelled();
+        assert!(harness.commands.try_recv().is_err());
+        assert!(cx.update(|cx| harness.app.read(cx).dialog.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn pending_permissions_are_answered_one_at_a_time(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (first, mut first_reply) = fixtures::permission("session");
+        let (second, mut second_reply) = fixtures::permission("session");
+        harness.send(first, cx);
+        harness.send(second, cx);
+        second_reply.assert_pending();
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-allow", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        first_reply.assert_selected("allow");
+        assert!(cx.update(|cx| harness.app.read(cx).dialog.is_some()));
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-reject", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        second_reply.assert_selected("reject");
+        assert!(cx.update(|cx| harness.app.read(cx).dialog.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_lists_and_loads_a_session(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::screen::OpenSessions), cx);
+        })
+        .unwrap();
+        assert_eq!(harness.next(), AgentCommand::List);
+        assert_eq!(harness.state(cx), AppState::ListingSessions);
+
+        harness.send(fixtures::sessions(), cx);
+        assert_eq!(harness.state(cx), AppState::Idle);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("session-session-b", cx);
+        })
+        .unwrap();
+        assert_eq!(harness.next(), AgentCommand::Load("session-b".into()));
+        assert_eq!(harness.state(cx), AppState::LoadingSession);
+        assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_load_keeps_the_current_conversation(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(history("session", "current answer"), cx);
+        assert_eq!(harness.rows(cx).len(), 1);
+
+        harness.send(AgentEvent::Loading("session-b".into()), cx);
+        harness.send(history("session-b", "stale history"), cx);
+        harness.send(AgentEvent::Error("load failed".into()), cx);
+
+        assert_eq!(harness.state(cx), AppState::Idle);
+        let rows = harness.rows(cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "current answer");
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).session.clone()),
+            Some(SessionId::new("session"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(history("session", "current answer"), cx);
+
+        harness.send(AgentEvent::Loading("session-b".into()), cx);
+        harness.send(history("session-b", "loaded history"), cx);
+        assert_eq!(harness.state(cx), AppState::LoadingSession);
+        harness.send(AgentEvent::Loaded("session-b".into()), cx);
+
+        assert_eq!(harness.state(cx), AppState::Idle);
+        let rows = harness.rows(cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "loaded history");
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).session.clone()),
+            Some(SessionId::new("session-b"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_session_picker_without_cancelling_the_turn(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert!(matches!(harness.next(), AgentCommand::Prompt { .. }));
+
+        harness.send(fixtures::sessions(), cx);
+        assert!(cx.update(|cx| harness.app.read(cx).picker.is_some()));
+
+        cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("escape", cx);
         })
         .unwrap();
         cx.run_until_parked();
-        assert!(cx.update(|cx| app.read(cx).picker.is_none()));
-        assert!(requests.try_recv().is_err(), "dismissing must not cancel");
+        assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
+        assert!(
+            harness.commands.try_recv().is_err(),
+            "dismissing must not cancel"
+        );
     }
 }

@@ -1,41 +1,30 @@
-use crate::client::PendingPermission;
 use gpui_kit::{
     component::{
-        ActiveTheme, WindowExt,
+        ActiveTheme,
         button::{Button, ButtonVariants},
     },
     *,
 };
 
-/// Answers the agent's permission request once; the app advances its queue afterwards.
+/// Reports what the user chose; the app answers the agent's request.
 pub(crate) struct PermissionDialog {
-    permission: Option<PendingPermission>,
     description: SharedString,
     options: Vec<(String, String)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PermissionEvent {
-    Resolved,
+    Select(String),
+    Cancel,
 }
 
 impl EventEmitter<PermissionEvent> for PermissionDialog {}
 
 impl PermissionDialog {
-    pub(crate) fn new(permission: PendingPermission) -> Self {
+    pub(crate) fn new(description: SharedString, options: Vec<(String, String)>) -> Self {
         Self {
-            description: permission.title().into(),
-            options: permission.choices(),
-            permission: Some(permission),
-        }
-    }
-
-    /// Answers with an offered option ID, or cancels when `None` is passed.
-    pub(crate) fn resolve(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(permission) = self.permission.take() {
-            permission.select(id);
-            cx.emit(PermissionEvent::Resolved);
-            cx.notify();
+            description,
+            options,
         }
     }
 }
@@ -62,9 +51,8 @@ impl Render for PermissionDialog {
                         Button::new(SharedString::from(format!("permission-{id}")))
                             .label(name)
                             .w_full()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.resolve(Some(&id), cx);
-                                window.close_dialog(cx);
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(PermissionEvent::Select(id.clone()));
                             }))
                     })),
             )
@@ -72,10 +60,7 @@ impl Render for PermissionDialog {
                 Button::new("permission-cancel")
                     .ghost()
                     .label("Cancel")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.resolve(None, cx);
-                        window.close_dialog(cx);
-                    })),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PermissionEvent::Cancel))),
             )
     }
 }

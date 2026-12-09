@@ -1,5 +1,6 @@
 mod app;
 mod client;
+mod conversation;
 mod screen;
 
 use gpui_kit::*;

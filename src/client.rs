@@ -3,31 +3,23 @@ use agent_client_protocol::{Agent, Client, ConnectionTo, Error};
 use agent_client_protocol_http::HttpClient;
 use tokio::sync::oneshot;
 
-/// Application actions, not a second ACP protocol.
+/// Application requests, not a second ACP protocol.
 #[derive(Debug, PartialEq)]
-pub enum Command {
-    Prompt { session: String, text: String },
-    Cancel(String),
-    Load(String),
+pub enum AgentCommand {
     New,
     List,
+    Load(String),
+    Prompt { session: String, text: String },
+    Cancel(String),
     Disconnect,
 }
 
-/// A listed agent session. Display-only copy of `SessionInfo` metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub id: String,
-    pub title: Option<String>,
-    pub updated_at: Option<String>,
-}
-
-/// Only lifecycle events are application-specific. ACP payloads stay intact.
-pub enum Event {
+/// Lifecycle events around the ACP payloads, which stay SDK types.
+pub enum AgentEvent {
     Loading(String),
     Loaded(String),
     Update(SessionNotification),
-    Sessions(Vec<SessionSummary>),
+    Sessions(Vec<SessionInfo>),
     Permission(PendingPermission),
     Finished(String, Result<PromptResponse, Error>),
     Error(String),
@@ -35,8 +27,8 @@ pub enum Event {
 }
 
 pub struct AgentClient {
-    pub commands: async_channel::Sender<Command>,
-    pub events: async_channel::Receiver<Event>,
+    pub commands: async_channel::Sender<AgentCommand>,
+    pub events: async_channel::Receiver<AgentEvent>,
     pub closed: async_channel::Receiver<()>,
 }
 
@@ -51,9 +43,9 @@ impl AgentClient {
                 let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
                 runtime.block_on(async move {
                     if let Err(error) = run(rx, tx.clone()).await {
-                        let _ = tx.send(Event::Error(error.to_string())).await;
+                        let _ = tx.send(AgentEvent::Error(error.to_string())).await;
                     }
-                    let _ = tx.send(Event::Disconnected).await;
+                    let _ = tx.send(AgentEvent::Disconnected).await;
                 });
                 closed_tx.close();
             })
@@ -66,7 +58,7 @@ impl AgentClient {
     }
 }
 
-// Connection policy belongs to the client, not application config-file parsing.
+// Connection policy belongs to the client; there is no config-file parser yet.
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:3284/acp";
 
 fn transport(
@@ -88,8 +80,8 @@ fn transport(
 }
 
 async fn run(
-    rx: async_channel::Receiver<Command>,
-    tx: async_channel::Sender<Event>,
+    rx: async_channel::Receiver<AgentCommand>,
+    tx: async_channel::Sender<AgentEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let endpoint = match std::env::var("WINGS_AGENT_ENDPOINT") {
         Ok(endpoint) => endpoint,
@@ -106,7 +98,7 @@ async fn run(
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
                 updates
-                    .send(Event::Update(notification))
+                    .send(AgentEvent::Update(notification))
                     .await
                     .map_err(Error::into_internal_error)
             },
@@ -116,7 +108,7 @@ async fn run(
             async move |request: RequestPermissionRequest, responder, _cx| {
                 let (reply, response) = oneshot::channel();
                 permissions
-                    .send(Event::Permission(PendingPermission { request, reply }))
+                    .send(AgentEvent::Permission(PendingPermission { request, reply }))
                     .await
                     .map_err(Error::into_internal_error)?;
                 // Dropping a pending permission (disconnect or window close) denies it.
@@ -141,30 +133,31 @@ async fn run(
                     .send_request(NewSessionRequest::new(cwd.clone()))
                     .block_task()
                     .await?;
-                tx.send(Event::Loaded(created.session_id.to_string()))
+                tx.send(AgentEvent::Loaded(created.session_id.to_string()))
                     .await
                     .map_err(Error::into_internal_error)?;
 
                 // A failed command is reported to the app; it never tears down the connection.
                 while let Ok(command) = rx.recv().await {
                     let failure = match command {
-                        Command::Disconnect => break,
-                        Command::Cancel(id) => connection
+                        AgentCommand::Disconnect => break,
+                        AgentCommand::Cancel(id) => connection
                             .send_notification(CancelNotification::new(SessionId::new(id)))
                             .err(),
-                        Command::Prompt { session, text } => {
-                            let id = session;
-                            let request =
-                                PromptRequest::new(SessionId::new(id.clone()), vec![text.into()]);
+                        AgentCommand::Prompt { session, text } => {
+                            let request = PromptRequest::new(
+                                SessionId::new(session.clone()),
+                                vec![text.into()],
+                            );
                             let future = connection.send_request(request);
                             let tx = tx.clone();
                             tokio::spawn(async move {
                                 let result = future.block_task().await;
-                                let _ = tx.send(Event::Finished(id, result)).await;
+                                let _ = tx.send(AgentEvent::Finished(session, result)).await;
                             });
                             None
                         }
-                        Command::New => match connection
+                        AgentCommand::New => match connection
                             .send_request(NewSessionRequest::new(cwd.clone()))
                             .block_task()
                             .await
@@ -172,16 +165,16 @@ async fn run(
                             Err(error) => Some(error),
                             Ok(response) => {
                                 let _ = tx
-                                    .send(Event::Loaded(response.session_id.to_string()))
+                                    .send(AgentEvent::Loaded(response.session_id.to_string()))
                                     .await;
                                 None
                             }
                         },
-                        Command::Load(_) if !can_load => {
+                        AgentCommand::Load(_) if !can_load => {
                             Some(unsupported("This agent cannot load sessions"))
                         }
-                        Command::Load(id) => {
-                            if tx.send(Event::Loading(id.clone())).await.is_err() {
+                        AgentCommand::Load(id) => {
+                            if tx.send(AgentEvent::Loading(id.clone())).await.is_err() {
                                 break;
                             }
                             match connection
@@ -194,37 +187,28 @@ async fn run(
                             {
                                 Err(error) => Some(error),
                                 Ok(_) => {
-                                    let _ = tx.send(Event::Loaded(id)).await;
+                                    let _ = tx.send(AgentEvent::Loaded(id)).await;
                                     None
                                 }
                             }
                         }
-                        Command::List if !can_list => {
+                        AgentCommand::List if !can_list => {
                             Some(unsupported("This agent cannot list sessions"))
                         }
-                        Command::List => match connection
+                        AgentCommand::List => match connection
                             .send_request(ListSessionsRequest::new())
                             .block_task()
                             .await
                         {
                             Err(error) => Some(error),
                             Ok(response) => {
-                                let sessions = response
-                                    .sessions
-                                    .into_iter()
-                                    .map(|session| SessionSummary {
-                                        id: session.session_id.to_string(),
-                                        title: session.title,
-                                        updated_at: session.updated_at,
-                                    })
-                                    .collect();
-                                let _ = tx.send(Event::Sessions(sessions)).await;
+                                let _ = tx.send(AgentEvent::Sessions(response.sessions)).await;
                                 None
                             }
                         },
                     };
                     if let Some(error) = failure
-                        && tx.send(Event::Error(error.to_string())).await.is_err()
+                        && tx.send(AgentEvent::Error(error.to_string())).await.is_err()
                     {
                         break;
                     }
@@ -250,7 +234,8 @@ impl PendingPermission {
     pub fn session(&self) -> &str {
         self.request.session_id.0.as_ref()
     }
-    pub fn title(&self) -> String {
+    /// Human-readable description of what the agent wants to do.
+    pub fn description(&self) -> String {
         self.request
             .tool_call
             .fields
@@ -266,7 +251,7 @@ impl PendingPermission {
             .unwrap_or_else(|| "The agent needs permission".to_owned())
     }
     /// Option ID and label pairs, in the order the agent offered them.
-    pub fn choices(&self) -> Vec<(String, String)> {
+    pub fn options(&self) -> Vec<(String, String)> {
         self.request
             .options
             .iter()
@@ -280,7 +265,7 @@ impl PendingPermission {
                 self.request
                     .options
                     .iter()
-                    .find(|o| o.option_id.0.as_ref() == id)
+                    .find(|option| option.option_id.0.as_ref() == id)
             })
             .map(|option| {
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
@@ -292,140 +277,12 @@ impl PendingPermission {
     }
 }
 
-/// Application display model of the agent's current turn.
-#[derive(Default)]
-pub struct SessionState {
-    pub id: String,
-    pub rows: Vec<Row>,
-    pub busy: bool,
-}
-
-impl SessionState {
-    pub fn new(id: String) -> Self {
-        Self {
-            id,
-            rows: Vec::new(),
-            busy: false,
-        }
-    }
-    pub fn push(&mut self, kind: RowKind, text: String) {
-        self.rows.push(Row {
-            id: format!("{}-{}", self.id, self.rows.len()),
-            kind,
-            text,
-        });
-    }
-    pub fn update_notification(&mut self, notification: SessionNotification) {
-        if self.id != notification.session_id.0.as_ref() {
-            return;
-        }
-        match notification.update {
-            SessionUpdate::AgentMessageChunk(chunk) => {
-                self.append_content(RowKind::Answer, chunk.content)
-            }
-            SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.append_content(RowKind::Reasoning, chunk.content)
-            }
-            SessionUpdate::UserMessageChunk(chunk) => {
-                self.append_content(RowKind::User, chunk.content)
-            }
-            SessionUpdate::ToolCall(call) => self.rows.push(Row {
-                id: format!("tool-{}", call.tool_call_id),
-                text: String::new(),
-                kind: RowKind::Tool(ToolCard {
-                    name: call.title,
-                    arguments: call
-                        .raw_input
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                    result: call.raw_output.map(|value| value.to_string()),
-                    failed: call.status == ToolCallStatus::Failed,
-                }),
-            }),
-            SessionUpdate::ToolCallUpdate(call) => {
-                if let Some(row) = self
-                    .rows
-                    .iter_mut()
-                    .find(|row| row.id == format!("tool-{}", call.tool_call_id))
-                    && let RowKind::Tool(tool) = &mut row.kind
-                {
-                    if let Some(title) = call.fields.title {
-                        tool.name = title;
-                    }
-                    if let Some(input) = call.fields.raw_input {
-                        tool.arguments = input.to_string();
-                    }
-                    if let Some(output) = call.fields.raw_output {
-                        tool.result = Some(output.to_string());
-                    }
-                    if let Some(status) = call.fields.status {
-                        tool.failed = status == ToolCallStatus::Failed;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    fn append_content(&mut self, kind: RowKind, content: ContentBlock) {
-        let text = match content {
-            ContentBlock::Text(text) => text.text,
-            other => format!("{other:?}"),
-        };
-        if let Some(row) = self.rows.last_mut().filter(|row| row.kind == kind) {
-            row.text.push_str(&text);
-        } else {
-            self.push(kind, text);
-        }
-    }
-    /// Ends the turn, recording a cancellation marker when the agent stopped early.
-    pub fn finish(&mut self, result: Result<PromptResponse, Error>) -> Option<String> {
-        self.busy = false;
-        match result {
-            Err(error) => Some(error.to_string()),
-            Ok(response) if response.stop_reason == StopReason::Cancelled => {
-                let replied = self
-                    .rows
-                    .last()
-                    .is_some_and(|row| row.kind != RowKind::User);
-                self.push(RowKind::Stopped { replied }, String::new());
-                None
-            }
-            Ok(_) => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub id: String,
-    pub kind: RowKind,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum RowKind {
-    User,
-    Answer,
-    Reasoning,
-    Tool(ToolCard),
-    Stopped { replied: bool },
-}
-
-/// Render-only summary; ACP ToolCall and ToolCallUpdate stay SDK types.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCard {
-    pub name: String,
-    pub arguments: String,
-    pub result: Option<String>,
-    pub failed: bool,
-}
-
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
 
-    pub fn finished(session: &str) -> Event {
-        Event::Finished(session.into(), Ok(PromptResponse::new(StopReason::EndTurn)))
+    pub fn finished(session: &str) -> AgentEvent {
+        AgentEvent::Finished(session.into(), Ok(PromptResponse::new(StopReason::EndTurn)))
     }
 
     pub struct PermissionReply(oneshot::Receiver<RequestPermissionResponse>);
@@ -437,6 +294,13 @@ pub(crate) mod fixtures {
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_owned()))
             );
         }
+        pub fn assert_pending(&mut self) {
+            assert_eq!(
+                self.0.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty),
+                "the agent must still be waiting"
+            );
+        }
         pub fn assert_cancelled(&mut self) {
             assert_eq!(
                 self.0.try_recv().unwrap().outcome,
@@ -445,7 +309,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub fn permission(session: &str) -> (Event, PermissionReply) {
+    pub fn permission(session: &str) -> (AgentEvent, PermissionReply) {
         let request = RequestPermissionRequest::new(
             SessionId::new(session.to_owned()),
             ToolCallUpdate::new("tool", ToolCallUpdateFields::default()),
@@ -456,23 +320,15 @@ pub(crate) mod fixtures {
         );
         let (reply, response) = oneshot::channel();
         (
-            Event::Permission(PendingPermission { request, reply }),
+            AgentEvent::Permission(PendingPermission { request, reply }),
             PermissionReply(response),
         )
     }
 
-    pub fn sessions() -> Event {
-        Event::Sessions(vec![
-            SessionSummary {
-                id: "session-a".into(),
-                title: Some("LLVM RTTI".into()),
-                updated_at: None,
-            },
-            SessionSummary {
-                id: "session-b".into(),
-                title: Some("Wings architecture".into()),
-                updated_at: None,
-            },
+    pub fn sessions() -> AgentEvent {
+        AgentEvent::Sessions(vec![
+            SessionInfo::new("session-a", "/tmp").title("LLVM RTTI"),
+            SessionInfo::new("session-b", "/tmp").title("Wings architecture"),
         ])
     }
 }
@@ -501,56 +357,49 @@ mod tests {
     }
 
     #[test]
-    fn streaming_keeps_row_identity_and_order() {
-        let mut state = SessionState::new("test".into());
-        let message = |text: &str| {
-            SessionNotification::new(
-                SessionId::new("test"),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
-            )
+    fn permission_selection_maps_only_offered_option_ids() {
+        let (AgentEvent::Permission(permission), mut reply) = fixtures::permission("session")
+        else {
+            panic!("expected a permission event")
         };
-        for text in ["hello ", "world", "!"] {
-            state.update_notification(message(text));
-        }
-        assert_eq!(state.rows.len(), 1);
-        assert_eq!(state.rows[0].text, "hello world!");
-        let id = state.rows[0].id.clone();
-        state.update_notification(message(" more"));
-        assert_eq!(state.rows[0].id, id);
-        state.update_notification(SessionNotification::new(
-            SessionId::new("test"),
-            SessionUpdate::AgentThoughtChunk(ContentChunk::new("thinking".into())),
-        ));
-        assert_eq!(state.rows.len(), 2);
-        state.update_notification(SessionNotification::new(
-            SessionId::new("other"),
-            SessionUpdate::AgentMessageChunk(ContentChunk::new("wrong session".into())),
-        ));
-        assert_eq!(state.rows.len(), 2);
+        assert_eq!(
+            permission.options(),
+            vec![
+                ("allow".to_owned(), "Allow once".to_owned()),
+                ("reject".to_owned(), "Reject".to_owned()),
+            ]
+        );
+        permission.select(Some("allow"));
+        reply.assert_selected("allow");
     }
 
     #[test]
-    fn permission_selection_maps_only_offered_option_ids() {
-        let request = RequestPermissionRequest::new(
-            SessionId::new("session"),
-            ToolCallUpdate::new("tool", ToolCallUpdateFields::default()),
-            vec![PermissionOption::new(
-                "allow",
-                "Allow once",
-                PermissionOptionKind::AllowOnce,
-            )],
-        );
-        let (reply, response) = oneshot::channel();
-        let pending = PendingPermission { request, reply };
-        assert_eq!(
-            pending.choices(),
-            vec![("allow".to_owned(), "Allow once".to_owned())]
-        );
-        pending.select(Some("allow"));
-        assert_eq!(
-            response.blocking_recv().unwrap().outcome,
-            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow"))
-        );
+    fn unknown_permission_option_cancels_the_request() {
+        let (AgentEvent::Permission(permission), mut reply) = fixtures::permission("session")
+        else {
+            panic!("expected a permission event")
+        };
+        permission.select(Some("not-offered"));
+        reply.assert_cancelled();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Goose server and GOOSE_SERVER__SECRET_KEY"]
+    async fn goose_initialize() {
+        let key = std::env::var("GOOSE_SERVER__SECRET_KEY").unwrap();
+        let transport = transport(DEFAULT_ENDPOINT, &key).unwrap();
+        Client
+            .builder()
+            .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                let response = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                assert!(response.agent_info.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -573,25 +422,6 @@ mod tests {
                     .block_task()
                     .await?;
                 println!("sessions: {}", listed.sessions.len());
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a running Goose server and GOOSE_SERVER__SECRET_KEY"]
-    async fn goose_initialize() {
-        let key = std::env::var("GOOSE_SERVER__SECRET_KEY").unwrap();
-        let transport = transport(DEFAULT_ENDPOINT, &key).unwrap();
-        Client
-            .builder()
-            .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                let response = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                assert!(response.agent_info.is_some());
                 Ok(())
             })
             .await

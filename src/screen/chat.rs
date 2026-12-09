@@ -1,5 +1,5 @@
 use super::message::MessageView;
-use crate::client::Row;
+use crate::conversation::Row;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable,
@@ -39,9 +39,9 @@ impl ChatScreen {
                 .auto_grow(1, 8)
         });
         input.read(cx).focus_handle(cx).focus(window, cx);
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, _window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
+                this.submit(cx);
             }
         });
         Self {
@@ -68,7 +68,13 @@ impl ChatScreen {
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn draft(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    /// Reports the draft; the app clears it once it accepts the prompt.
+    fn submit(&mut self, cx: &mut Context<Self>) {
         if !self.enabled || self.busy {
             return;
         }
@@ -76,7 +82,6 @@ impl ChatScreen {
         if text.trim().is_empty() {
             return;
         }
-        self.clear_input(window, cx);
         cx.emit(ChatEvent::Send(text));
     }
 
@@ -155,7 +160,7 @@ impl ChatScreen {
                 Button::new("send")
                     .label("Send")
                     .disabled(!self.enabled || self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
             )
             .child(
                 Button::new("stop")
@@ -180,7 +185,7 @@ impl Render for ChatScreen {
 #[cfg(test)]
 mod tests {
     use super::{ChatEvent, ChatScreen};
-    use crate::client::{Row, RowKind};
+    use crate::conversation::{Row, RowKind};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
@@ -230,7 +235,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn submitting_emits_the_draft_and_clears_it(cx: &mut TestAppContext) {
+    fn submitting_emits_the_draft_and_leaves_clearing_to_the_owner(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, chat) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -251,8 +256,7 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        cx.update(|cx| {
-            assert!(chat.read(cx).input.read(cx).value().is_empty());
-        });
+        // The screen reports intent only; the app clears the accepted draft.
+        cx.update(|cx| assert_eq!(chat.read(cx).draft(cx), "hello"));
     }
 }

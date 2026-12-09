@@ -48,8 +48,9 @@ non-text blocks use a diagnostic representation.
 `just fmt-check`, `just check`, `just lint`, `just test` do not call models.
 UI integration tests cover composer submission, busy-turn input preservation,
 Stop cancellation, permission option/cancel answers, declining a permission for
-another session, picker listing and load, dismissing an overlay without
-cancelling the turn, and retained transcript row identity. Protocol-level tests
+another session or the wrong session, queued permissions answered one at a time,
+picker listing and load, failed versus successful history loads, dismissing an
+overlay without cancelling the turn, and retained transcript row identity. Protocol-level tests
 cover streaming state, permission ID mapping and transport validation.
 
 For a real, authenticated Goose initialize test (no model call), start the
