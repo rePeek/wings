@@ -1,5 +1,5 @@
-use crate::agent::{AgentClient, Command, Event, RowKind, SessionState};
-use crate::view::session::SessionView;
+use crate::client::{AgentClient, Command, Event};
+use crate::view::session::{RowKind, SessionState, SessionView};
 use agent_client_protocol::schema::v1::*;
 use gpui_kit::{
     component::{
@@ -376,7 +376,7 @@ impl Render for WingsApp {
 #[cfg(test)]
 mod tests {
     use super::WingsApp;
-    use crate::agent::{AgentClient, Command, Event};
+    use crate::client::{AgentClient, Command, Event};
     use agent_client_protocol::schema::v1::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, WindowOptions};

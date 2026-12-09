@@ -1,11 +1,12 @@
-mod agent;
 mod app;
+mod client;
+mod config;
 mod view;
 
 use gpui_kit::*;
 
 fn main() {
-    let client = agent::AgentClient::start();
+    let client = client::AgentClient::start();
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
         app::bind_keys(cx);

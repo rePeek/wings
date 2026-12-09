@@ -1,4 +1,4 @@
-use crate::agent::{Row, RowKind, ToolCard};
+use super::session::{Row, RowKind, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,
