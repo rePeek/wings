@@ -49,8 +49,9 @@ non-text blocks use a diagnostic representation.
 UI integration tests cover composer submission, busy-turn input preservation,
 Stop cancellation, permission option/cancel answers, declining a permission for
 another session or the wrong session, queued permissions answered one at a time,
-picker listing and load, failed versus successful history loads, dismissing an
-overlay without cancelling the turn, and retained transcript row identity. Protocol-level tests
+picker listing and pointer/keyboard load, failed versus successful history loads,
+dismissing an overlay without cancelling the turn, retained transcript row
+identity, and tail following that pauses while the reader is scrolled up. Protocol-level tests
 cover streaming state, permission ID mapping and transport validation.
 
 For a real, authenticated Goose initialize test (no model call), start the

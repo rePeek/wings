@@ -45,16 +45,23 @@ the container still fills the window so future viewers can use the whole width.
 The composer is one surface with one action slot: it sends when idle and stops
 while generating. Transient state appears next to it — `Generating…` while a
 turn runs, and failures as a short line above the input instead of a global
-banner. Scrolling up pauses tail following, so a long answer is not yanked away
-while it is being read.
+banner. Tail following pauses as soon as the reader scrolls up, so streaming an
+answer never yanks away the passage being read; returning to the bottom resumes
+following.
 
 Two floating surfaces exist: the session picker and the permission dialog, both
 built on the framework dialog layer, so they trap focus, dismiss with `Escape`
-and restore focus. Permission options are whatever the agent offered.
+and restore focus. The picker filters by title or ID, moves the highlight with
+`Up`/`Down`, opens the highlighted session with `Enter`, and offers a new
+session. Permission options are whatever the agent offered.
 
 Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Enter` send,
 `Shift+Enter` newline, `Escape` dismiss the topmost overlay or cancel a running
 turn. Dismissing an overlay never cancels the turn.
+
+Starting typography is applied once at startup: 16px prose, 14px interface text
+and code, 8px radii, following the system light/dark mode. There is no custom
+theme engine; these become settings later.
 
 ## State
 

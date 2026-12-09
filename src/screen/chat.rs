@@ -260,6 +260,53 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ChatScreen::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&rows(60, "session-a"), cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(cx.update(|cx| chat.read(cx).scroll.read(cx).is_following_tail()));
+
+        let mut streamed = rows(60, "session-a");
+        streamed.last_mut().unwrap().text.push_str(" stream");
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&streamed, cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(cx.update(|cx| chat.read(cx).scroll.read(cx).is_following_tail()));
+
+        cx.update(|cx| {
+            chat.read(cx).scroll.clone().update(cx, |scroll, cx| {
+                scroll.scroll_to_item(5, cx);
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(!cx.update(|cx| chat.read(cx).scroll.read(cx).is_following_tail()));
+        let reading = cx.update(|cx| chat.read(cx).scroll.read(cx).logical_scroll_top().item_ix);
+
+        let mut more = streamed.clone();
+        more.push(Row {
+            id: "row-extra".into(),
+            kind: RowKind::Answer,
+            text: "more output".into(),
+        });
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&more, cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(
+            cx.update(|cx| chat.read(cx).scroll.read(cx).logical_scroll_top().item_ix),
+            reading,
+            "reading position must survive streaming output"
+        );
+    }
+
+    #[gpui_kit::test]
     fn submitting_emits_the_draft_and_leaves_clearing_to_the_owner(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, chat) = cx.update(|cx| {

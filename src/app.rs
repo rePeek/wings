@@ -4,7 +4,7 @@ use crate::screen::chat::{ChatEvent, ChatScreen};
 use crate::screen::dialog::{PermissionDialog, PermissionEvent};
 use crate::screen::main;
 use crate::screen::picker::{PickerEvent, SessionPicker};
-use crate::screen::{Dismiss, NewSession, OpenSessions};
+use crate::screen::{Dismiss, NewSession, OpenSessions, PickerNext, PickerPrev};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::{component::WindowExt, *};
 use std::collections::VecDeque;
@@ -14,6 +14,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("WingsApp")),
         KeyBinding::new("ctrl-n", NewSession, Some("WingsApp")),
         KeyBinding::new("ctrl-p", OpenSessions, Some("WingsApp")),
+        KeyBinding::new("down", PickerNext, Some("SessionPicker")),
+        KeyBinding::new("up", PickerPrev, Some("SessionPicker")),
     ]);
 }
 
@@ -452,7 +454,10 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> Harness {
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
+        });
         let (commands_tx, commands) = async_channel::unbounded();
         let (events, events_rx) = async_channel::unbounded();
         let (_closed, closed) = async_channel::unbounded();
@@ -671,6 +676,21 @@ mod tests {
         assert_eq!(harness.next(), AgentCommand::Load("session-b".into()));
         assert_eq!(harness.state(cx), AppState::LoadingSession);
         assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_opens_the_highlighted_session_with_the_keyboard(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(fixtures::sessions(), cx);
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert_eq!(harness.next(), AgentCommand::Load("session-b".into()));
+        assert_eq!(harness.state(cx), AppState::LoadingSession);
     }
 
     #[gpui_kit::test]
