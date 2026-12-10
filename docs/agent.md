@@ -1,67 +1,73 @@
-# External Goose
+# The agent
+
+Wings talks to a local agent over **ACP stdio**: it spawns `goose acp` as a
+child process and speaks JSON-RPC through its stdin/stdout pipes. The SDK owns
+the process (launch, pipes, stderr capture, exit cleanup); Wings implements no
+transport of its own.
 
 ```sh
 nix develop
-just agent-version                  # 1.60.2 with the current flake.lock
-just agent-configure                # configure provider/model in Goose
-export GOOSE_SERVER__SECRET_KEY='your-local-secret'
-just agent
+just agent-version      # 1.60.2 in the current flake.lock
+just agent-configure    # once: choose provider and model
+just run
 ```
 
-In a second terminal, enter `nix develop`, export the same secret, then
-`just run`. Wings never launches or bundles Goose. Goose's workspace and
-permissions are governed by its own environment; omitting client filesystem
-and terminal capabilities does not sandbox Goose itself.
+No server, port, or secret key is involved. Wings needs the `goose` binary on
+`PATH` — the devShell provides it. A packaged build will point `AcpAgent` at the
+bundled binary instead (see `agent()` in `src/client.rs`).
 
-The default endpoint is **http://127.0.0.1:3284/acp**. SDK 2.2.0's WebSocket
-implementation ignores the custom HTTP client's headers, so authenticated WS
-is deliberately unsupported rather than implementing a separate transport or
-silently dropping authentication. HTTP uses the official SDK's HTTP/SSE
-transport and an `X-Secret-Key` header. Remote deployment must use HTTPS or a
-trusted encrypted tunnel; do not expose unprotected HTTP publicly.
+## Starting Wings
 
-Connection setup and transport policy live in `src/client.rs`.
-`WINGS_AGENT_ENDPOINT` overrides the default endpoint; authentication reads
-`GOOSE_SERVER__SECRET_KEY`. Neither value requires a configuration file.
+Wings needs a desktop session. It requires the GUI platform, and nothing else:
+the window opens even when the agent is missing or misconfigured, showing the
+state in the centre of an empty transcript and the reason above the composer.
 
-The earlier `~/.config/wings/config.toml` connection parser has been removed;
-existing files are left untouched but are no longer read. General application
-configuration is a separate concern and is not implemented yet.
+If Goose has no provider configured, `session/new` fails with
+`GOOSE_PROVIDER` (or the equivalent message) and Wings reports it. The
+connection stays open: run `just agent-configure` in another terminal and press
+`Ctrl+N` to create a session, without restarting Wings.
 
 ## Implemented baseline
 
 Initialize, new session, prompt, cancel, text/reasoning chunks, tool cards,
 permission approval/decline through a dialog, session list through `session/list`
 (if advertised) and load by session ID. Prompt execution does not block
-receiving Cancel or permission choices; a rejected load reports an error without
-dropping the connection.
+receiving Cancel or permission choices; a rejected command reports an error
+without dropping the connection.
+
+Shutdown asks the agent to cancel a running turn, disconnects, and caps the wait
+at two seconds so a lingering task cannot hang the window; the child process is
+then cleaned up with the connection.
 
 Not implemented: settings screen, config-option/model selection, multiple
-simultaneous sessions, recent-session persistence, endpoint settings and
-reconnect. Restart Wings to reconnect. Disconnection preserves rendered history
-and reports unknown turn status; it never automatically replays a prompt. Tool
-content rendering still needs broader coverage beyond raw input/output, and
-non-text blocks use a diagnostic representation.
+simultaneous sessions, recent-session persistence, reconnect, and choosing a
+different agent. Restart Wings to reconnect. Disconnection preserves rendered
+history and reports unknown turn status; it never automatically replays a
+prompt. Tool content rendering covers raw input/output, and non-text blocks use
+a diagnostic representation.
 
 ## Validation
 
-`just fmt-check`, `just check`, `just lint`, `just test` do not call models.
-UI integration tests cover composer submission, busy-turn input preservation,
-Stop cancellation, permission option/cancel answers, declining a permission for
-another session or the wrong session, queued permissions answered one at a time,
-picker listing and pointer/keyboard load, failed versus successful history loads,
-dismissing an overlay without cancelling the turn, retained transcript row
-identity, and tail following that pauses while the reader is scrolled up. Protocol-level tests
-cover streaming state, permission ID mapping and transport validation.
+`just fmt-check`, `just check`, `just lint`, `just test` do not spawn an agent
+and do not call a model. UI integration tests cover composer submission,
+busy-turn input preservation, Stop cancellation, permission option/cancel
+answers, declining a permission for another session or the wrong session, queued
+permissions answered one at a time, picker listing and pointer/keyboard load,
+failed versus successful history loads, dismissing an overlay without cancelling
+the turn, retained transcript row identity, and tail following that pauses while
+the reader is scrolled up.
 
-For a real, authenticated Goose initialize test (no model call), start the
-server and run:
+These spawn the real `goose acp` binary and are ignored by default:
 
 ```sh
-cargo test goose_initialize -- --ignored --nocapture
+cargo test goose_ -- --ignored --nocapture            # initialize, session/list
+cargo test start_reports_state -- --ignored --nocapture  # full client lifecycle
 ```
 
-This smoke test was run successfully against Goose 1.60.2. End-to-end model
-prompt/cancel/load and permission interoperability still require a configured
-provider and explicit manual/integration validation; initialize alone does not
-prove those workflows.
+The lifecycle test also covers the unconfigured-provider path and asserts the
+connection survives it. A missing agent binary is covered by an ordinary test
+that requires no agent.
+
+Still needing manual validation: end-to-end prompt/streaming with a configured
+provider, permission interoperability, cancel during a live turn, and agent
+crash mid-turn.

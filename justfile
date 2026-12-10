@@ -33,11 +33,12 @@ nix-fmt:
 clean:
     cargo clean
 
-agent:
-    goose serve --host 127.0.0.1 --port 3284
-
-agent-configure:
-    goose configure
-
 agent-version:
     goose --version
+
+agent-check:
+    goose acp --help
+
+# Run once: choose provider and model. Wings spawns `goose acp` itself.
+agent-configure:
+    goose configure

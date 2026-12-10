@@ -7,9 +7,7 @@ edition = "2024"
 async-channel = "2"
 gpui-kit = "0.12.0"
 agent-client-protocol = "=2.2.0"
-agent-client-protocol-http = { version = "=2.2.0", features = ["client"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 gpui-kit = { version = "0.12.0", features = ["test-support"] }

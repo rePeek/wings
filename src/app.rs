@@ -32,7 +32,7 @@ pub(crate) enum AppState {
 }
 
 impl AppState {
-    fn is_busy(self) -> bool {
+    pub(crate) fn is_busy(self) -> bool {
         matches!(self, Self::Prompting)
     }
 
@@ -86,6 +86,14 @@ impl WingsApp {
         let quit = cx.on_app_quit(move |this: &mut Self, _| {
             this.active_permission = None;
             this.pending_permissions.clear();
+            // Let a running turn stop cleanly before the connection closes.
+            if this.state.is_busy()
+                && let Some(session) = this.session.clone()
+            {
+                let _ = this
+                    .commands
+                    .send_blocking(AgentCommand::Cancel(session.0.to_string()));
+            }
             let _ = this.commands.send_blocking(AgentCommand::Disconnect);
             let done = client.closed.clone();
             async move {

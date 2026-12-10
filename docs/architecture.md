@@ -81,16 +81,25 @@ are shown one at a time, and closing or cancelling a dialog answers `Cancelled`.
 
 ## Transport and lifecycle
 
+Wings spawns the agent itself: `AcpAgent` launches `goose acp` and speaks ACP
+over the child's stdin/stdout pipes. The SDK owns process launch, pipes, stderr
+capture and exit cleanup, so Wings has no transport, process manager or
+credentials of its own. There is no server, port or secret key.
+
 One background thread runs one Tokio runtime and the ACP client; two channels
 (`AgentCommand` inward, `AgentEvent` outward) plus a `closed` signal connect it
-to the GPUI thread, so the UI never awaits the network. A failed command (a
-rejected load, an unsupported capability) is reported as `AgentEvent::Error` and
-keeps the connection alive; only transport failure ends the runtime and reports
-`Disconnected`.
+to the GPUI thread, so the UI never awaits the agent. A failed command (a
+rejected load, an unsupported capability, a `session/new` the agent cannot
+satisfy) is reported as `AgentEvent::Error` and keeps the connection alive; only
+a transport failure ends the runtime and reports `Disconnected`.
 
-Endpoint defaults and authentication live in `client.rs`
-(`WINGS_AGENT_ENDPOINT`, `GOOSE_SERVER__SECRET_KEY`). The theme is GPUI Kit's
-own; there is no custom theme engine and no settings screen yet.
+Quitting asks the agent to cancel a running turn, sends `Disconnect`, and caps
+the runtime shutdown at two seconds, so a lingering task cannot hang the window;
+the child process is cleaned up with the connection.
+
+The agent path is one function in `client.rs`, which a packaged build points at
+the bundled binary. The theme is GPUI Kit's own; there is no custom theme engine
+and no settings screen yet.
 
 ## Deliberately absent
 

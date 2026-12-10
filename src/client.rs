@@ -1,6 +1,5 @@
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
-use agent_client_protocol::{Agent, Client, ConnectionTo, Error};
-use agent_client_protocol_http::HttpClient;
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, Error};
 use tokio::sync::oneshot;
 
 /// Application requests, not a second ACP protocol.
@@ -47,6 +46,8 @@ impl AgentClient {
                     }
                     let _ = tx.send(AgentEvent::Disconnected).await;
                 });
+                // Never hang the window on a lingering task or child process.
+                runtime.shutdown_timeout(std::time::Duration::from_secs(2));
                 closed_tx.close();
             })
             .expect("start ACP thread");
@@ -58,39 +59,17 @@ impl AgentClient {
     }
 }
 
-// Connection policy belongs to the client; there is no config-file parser yet.
-const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:3284/acp";
-
-fn transport(
-    endpoint: &str,
-    key: &str,
-) -> Result<HttpClient, Box<dyn std::error::Error + Send + Sync>> {
-    let url: reqwest::Url = endpoint.parse()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("SDK 2.2.0 cannot authenticate WebSocket connections; use HTTP(S)".into());
-    }
-    let mut headers = reqwest::header::HeaderMap::new();
-    let mut secret = reqwest::header::HeaderValue::from_str(key)?;
-    secret.set_sensitive(true);
-    headers.insert("X-Secret-Key", secret);
-    let http = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()?;
-    Ok(HttpClient::with_endpoint_and_client(endpoint, http)?)
+/// The local agent Wings talks to. Development uses the `goose` from PATH; a
+/// packaged build will point this at the bundled binary.
+fn agent() -> AcpAgent {
+    AcpAgent::new(AcpAgentConfig::new("goose").arg("acp"))
 }
 
 async fn run(
     rx: async_channel::Receiver<AgentCommand>,
     tx: async_channel::Sender<AgentEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let endpoint = match std::env::var("WINGS_AGENT_ENDPOINT") {
-        Ok(endpoint) => endpoint,
-        Err(std::env::VarError::NotPresent) => DEFAULT_ENDPOINT.into(),
-        Err(error) => return Err(error.into()),
-    };
-    let key = std::env::var("GOOSE_SERVER__SECRET_KEY")
-        .map_err(|_| "Set GOOSE_SERVER__SECRET_KEY before starting Wings")?;
-    let transport = transport(&endpoint, &key)?;
+    let agent = agent();
     let updates = tx.clone();
     let permissions = tx.clone();
     Client
@@ -118,104 +97,110 @@ async fn run(
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(
-            transport,
-            move |connection: ConnectionTo<Agent>| async move {
-                let init = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let can_load = init.agent_capabilities.load_session;
-                let can_list = init.agent_capabilities.session_capabilities.list.is_some();
-                let cwd = std::env::current_dir().map_err(Error::into_internal_error)?;
+        .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
+            let init = connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let can_load = init.agent_capabilities.load_session;
+            let can_list = init.agent_capabilities.session_capabilities.list.is_some();
+            let cwd = std::env::current_dir().map_err(Error::into_internal_error)?;
 
-                let created = connection
-                    .send_request(NewSessionRequest::new(cwd.clone()))
-                    .block_task()
-                    .await?;
-                tx.send(AgentEvent::Loaded(created.session_id.to_string()))
-                    .await
-                    .map_err(Error::into_internal_error)?;
+            // An agent without a configured provider fails here. Report it but keep
+            // the connection: the user can configure Goose and retry with Ctrl+N.
+            match connection
+                .send_request(NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await
+            {
+                Ok(created) => {
+                    tx.send(AgentEvent::Loaded(created.session_id.to_string()))
+                        .await
+                        .map_err(Error::into_internal_error)?;
+                }
+                Err(error) => {
+                    tx.send(AgentEvent::Error(error.to_string()))
+                        .await
+                        .map_err(Error::into_internal_error)?;
+                }
+            }
 
-                // A failed command is reported to the app; it never tears down the connection.
-                while let Ok(command) = rx.recv().await {
-                    let failure = match command {
-                        AgentCommand::Disconnect => break,
-                        AgentCommand::Cancel(id) => connection
-                            .send_notification(CancelNotification::new(SessionId::new(id)))
-                            .err(),
-                        AgentCommand::Prompt { session, text } => {
-                            let request = PromptRequest::new(
-                                SessionId::new(session.clone()),
-                                vec![text.into()],
-                            );
-                            let future = connection.send_request(request);
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                let result = future.block_task().await;
-                                let _ = tx.send(AgentEvent::Finished(session, result)).await;
-                            });
+            // A failed command is reported to the app; it never tears down the connection.
+            while let Ok(command) = rx.recv().await {
+                let failure = match command {
+                    AgentCommand::Disconnect => break,
+                    AgentCommand::Cancel(id) => connection
+                        .send_notification(CancelNotification::new(SessionId::new(id)))
+                        .err(),
+                    AgentCommand::Prompt { session, text } => {
+                        let request =
+                            PromptRequest::new(SessionId::new(session.clone()), vec![text.into()]);
+                        let future = connection.send_request(request);
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let result = future.block_task().await;
+                            let _ = tx.send(AgentEvent::Finished(session, result)).await;
+                        });
+                        None
+                    }
+                    AgentCommand::New => match connection
+                        .send_request(NewSessionRequest::new(cwd.clone()))
+                        .block_task()
+                        .await
+                    {
+                        Err(error) => Some(error),
+                        Ok(response) => {
+                            let _ = tx
+                                .send(AgentEvent::Loaded(response.session_id.to_string()))
+                                .await;
                             None
                         }
-                        AgentCommand::New => match connection
-                            .send_request(NewSessionRequest::new(cwd.clone()))
-                            .block_task()
-                            .await
-                        {
-                            Err(error) => Some(error),
-                            Ok(response) => {
-                                let _ = tx
-                                    .send(AgentEvent::Loaded(response.session_id.to_string()))
-                                    .await;
-                                None
-                            }
-                        },
-                        AgentCommand::Load(_) if !can_load => {
-                            Some(unsupported("This agent cannot load sessions"))
-                        }
-                        AgentCommand::Load(id) => {
-                            if tx.send(AgentEvent::Loading(id.clone())).await.is_err() {
-                                break;
-                            }
-                            match connection
-                                .send_request(LoadSessionRequest::new(
-                                    SessionId::new(id.clone()),
-                                    cwd.clone(),
-                                ))
-                                .block_task()
-                                .await
-                            {
-                                Err(error) => Some(error),
-                                Ok(_) => {
-                                    let _ = tx.send(AgentEvent::Loaded(id)).await;
-                                    None
-                                }
-                            }
-                        }
-                        AgentCommand::List if !can_list => {
-                            Some(unsupported("This agent cannot list sessions"))
-                        }
-                        AgentCommand::List => match connection
-                            .send_request(ListSessionsRequest::new())
-                            .block_task()
-                            .await
-                        {
-                            Err(error) => Some(error),
-                            Ok(response) => {
-                                let _ = tx.send(AgentEvent::Sessions(response.sessions)).await;
-                                None
-                            }
-                        },
-                    };
-                    if let Some(error) = failure
-                        && tx.send(AgentEvent::Error(error.to_string())).await.is_err()
-                    {
-                        break;
+                    },
+                    AgentCommand::Load(_) if !can_load => {
+                        Some(unsupported("This agent cannot load sessions"))
                     }
+                    AgentCommand::Load(id) => {
+                        if tx.send(AgentEvent::Loading(id.clone())).await.is_err() {
+                            break;
+                        }
+                        match connection
+                            .send_request(LoadSessionRequest::new(
+                                SessionId::new(id.clone()),
+                                cwd.clone(),
+                            ))
+                            .block_task()
+                            .await
+                        {
+                            Err(error) => Some(error),
+                            Ok(_) => {
+                                let _ = tx.send(AgentEvent::Loaded(id)).await;
+                                None
+                            }
+                        }
+                    }
+                    AgentCommand::List if !can_list => {
+                        Some(unsupported("This agent cannot list sessions"))
+                    }
+                    AgentCommand::List => match connection
+                        .send_request(ListSessionsRequest::new())
+                        .block_task()
+                        .await
+                    {
+                        Err(error) => Some(error),
+                        Ok(response) => {
+                            let _ = tx.send(AgentEvent::Sessions(response.sessions)).await;
+                            None
+                        }
+                    },
+                };
+                if let Some(error) = failure
+                    && tx.send(AgentEvent::Error(error.to_string())).await.is_err()
+                {
+                    break;
                 }
-                Ok(())
-            },
-        )
+            }
+            Ok(())
+        })
         .await?;
     Ok(())
 }
@@ -337,25 +322,6 @@ pub(crate) mod fixtures {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn authenticated_transport_accepts_http_and_https() {
-        assert!(transport(DEFAULT_ENDPOINT, "test-secret").is_ok());
-        assert!(transport("https://example.com/acp", "test-secret").is_ok());
-    }
-
-    #[tokio::test]
-    async fn unsupported_schemes_and_invalid_headers_are_rejected() {
-        for endpoint in [
-            "ws://localhost/acp",
-            "wss://example.com/acp",
-            "file:///acp",
-            "invalid",
-        ] {
-            assert!(transport(endpoint, "test-secret").is_err());
-        }
-        assert!(transport(DEFAULT_ENDPOINT, "invalid\nsecret").is_err());
-    }
-
     #[test]
     fn permission_selection_maps_only_offered_option_ids() {
         let (AgentEvent::Permission(permission), mut reply) = fixtures::permission("session")
@@ -383,14 +349,19 @@ mod tests {
         reply.assert_cancelled();
     }
 
+    #[test]
+    fn the_agent_is_the_goose_acp_subcommand() {
+        let config = AcpAgentConfig::new("goose").arg("acp");
+        assert_eq!(config.command().to_string_lossy(), "goose");
+        assert_eq!(config.arguments(), ["acp".to_owned()]);
+    }
+
     #[tokio::test]
-    #[ignore = "requires a running Goose server and GOOSE_SERVER__SECRET_KEY"]
-    async fn goose_initialize() {
-        let key = std::env::var("GOOSE_SERVER__SECRET_KEY").unwrap();
-        let transport = transport(DEFAULT_ENDPOINT, &key).unwrap();
+    #[ignore = "spawns goose acp; requires a configured provider"]
+    async fn goose_initializes_over_stdio() {
         Client
             .builder()
-            .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+            .connect_with(agent(), |connection: ConnectionTo<Agent>| async move {
                 let response = connection
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
@@ -403,13 +374,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a running Goose server and GOOSE_SERVER__SECRET_KEY"]
-    async fn goose_lists_sessions() {
-        let key = std::env::var("GOOSE_SERVER__SECRET_KEY").unwrap();
-        let transport = transport(DEFAULT_ENDPOINT, &key).unwrap();
+    #[ignore = "spawns goose acp; lists sessions over stdio"]
+    async fn goose_lists_sessions_over_stdio() {
         Client
             .builder()
-            .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+            .connect_with(agent(), |connection: ConnectionTo<Agent>| async move {
                 let init = connection
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
@@ -426,5 +395,70 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_missing_agent_binary_is_reported() {
+        let agent = AcpAgent::new(AcpAgentConfig::new("wings-missing-agent-binary"));
+        let result = Client
+            .builder()
+            .connect_with(
+                agent,
+                |_connection: ConnectionTo<Agent>| async move { Ok(()) },
+            )
+            .await;
+        assert!(result.is_err(), "a missing agent must not connect");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::{AgentClient, AgentCommand, AgentEvent};
+
+    /// End-to-end check of the wiring the window uses: spawn `goose acp`, take
+    /// the first event, list sessions, then shut the child process down.
+    #[tokio::test]
+    #[ignore = "spawns goose acp from PATH"]
+    async fn start_reports_state_and_shuts_down() {
+        let client = AgentClient::start();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(30), client.events.recv())
+            .await
+            .expect("the client should report its state")
+            .expect("the event channel should stay open");
+        match first {
+            AgentEvent::Loaded(session) => assert!(!session.is_empty()),
+            // A fresh agent without a provider reports this instead of dying.
+            AgentEvent::Error(error) => eprintln!("agent reported: {error}"),
+            _ => panic!("expected a session or an agent error"),
+        }
+
+        client
+            .commands
+            .send(AgentCommand::List)
+            .await
+            .expect("the command channel should stay open");
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(30), client.events.recv())
+            .await
+            .expect("listing should answer")
+            .expect("the event channel should stay open");
+        assert!(
+            matches!(listed, AgentEvent::Sessions(_)),
+            "expected a session list after the initial state"
+        );
+
+        client
+            .commands
+            .send(AgentCommand::Disconnect)
+            .await
+            .expect("the command channel should stay open");
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.closed.recv())
+            .await
+            .expect("the runtime should stop after Disconnect")
+            .ok();
     }
 }
