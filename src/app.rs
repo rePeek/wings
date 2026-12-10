@@ -4,7 +4,8 @@ use crate::screen::chat::{ChatEvent, ChatScreen};
 use crate::screen::dialog::{PermissionDialog, PermissionEvent};
 use crate::screen::main;
 use crate::screen::picker::{PickerEvent, SessionPicker};
-use crate::screen::{Dismiss, NewSession, OpenSessions, PickerNext, PickerPrev};
+use crate::screen::settings::SettingsScreen;
+use crate::screen::{Dismiss, NewSession, OpenSessions, OpenSettings, PickerNext, PickerPrev};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::{component::WindowExt, *};
 use std::collections::VecDeque;
@@ -14,6 +15,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("WingsApp")),
         KeyBinding::new("ctrl-n", NewSession, Some("WingsApp")),
         KeyBinding::new("ctrl-p", OpenSessions, Some("WingsApp")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," },
+            OpenSettings,
+            Some("WingsApp"),
+        ),
         KeyBinding::new("down", PickerNext, Some("SessionPicker")),
         KeyBinding::new("up", PickerPrev, Some("SessionPicker")),
     ]);
@@ -71,6 +77,7 @@ pub struct WingsApp {
     error: Option<String>,
 
     chat: Entity<ChatScreen>,
+    settings: Option<Entity<SettingsScreen>>,
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
     dialog: Option<Entity<PermissionDialog>>,
@@ -139,6 +146,7 @@ impl WingsApp {
             pending_prompt: None,
             error: None,
             chat,
+            settings: None,
             picker: None,
             picker_subscription: None,
             dialog: None,
@@ -296,7 +304,7 @@ impl WingsApp {
     /// Accepts a draft. Nothing is spawned until the first message arrives, so this
     /// starts the agent (and a session) on demand.
     fn send_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.is_ready() || text.trim().is_empty() {
+        if !self.state.is_ready() || self.settings.is_some() || text.trim().is_empty() {
             return;
         }
         self.error = None;
@@ -357,7 +365,7 @@ impl WingsApp {
     }
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_ready() {
+        if !self.state.is_ready() || self.settings.is_some() {
             return;
         }
         if self.command(AgentCommand::New) {
@@ -368,13 +376,56 @@ impl WingsApp {
     }
 
     fn open_sessions(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_ready() || self.picker.is_some() {
+        if !self.state.is_ready() || self.picker.is_some() || self.settings.is_some() {
             return;
         }
         if self.command(AgentCommand::List) {
             self.state = AppState::ListingSessions;
         }
         cx.notify();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep one application overlay active; permission requests take priority.
+        if !self.state.is_ready()
+            || self.settings.is_some()
+            || self.picker.is_some()
+            || self.dialog.is_some()
+        {
+            return;
+        }
+
+        let settings = cx.new(|_| SettingsScreen::new());
+        let body = settings.clone();
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let body = body.clone();
+            let weak = weak.clone();
+            dialog
+                .title("Settings")
+                .width(px(640.))
+                .centered()
+                .content(move |content, _, _| content.child(body.clone()))
+                .on_cancel(move |_, _, cx| {
+                    // The dialog host performs the actual close.
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.settings = None;
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+        });
+        self.settings = Some(settings);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            window.close_dialog(cx);
+            cx.notify();
+        }
     }
 
     fn open_picker(
@@ -437,6 +488,7 @@ impl WingsApp {
                 permission.select(None);
                 continue;
             }
+            self.close_settings(window, cx);
             let dialog = cx.new(|_| {
                 PermissionDialog::new(permission.description().into(), permission.options())
             });
@@ -498,6 +550,10 @@ impl WingsApp {
             self.close_picker(window, cx);
             return;
         }
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+            return;
+        }
         self.cancel(cx);
     }
 }
@@ -509,6 +565,9 @@ impl Render for WingsApp {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &NewSession, _window, cx| this.new_session(cx)))
             .on_action(cx.listener(|this, _: &OpenSessions, _window, cx| this.open_sessions(cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx)
+            }))
             .child(main::render(self.chat.clone()))
     }
 }
@@ -600,6 +659,33 @@ mod tests {
             SessionId::new(session.to_owned()),
             SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
         ))
+    }
+
+    #[gpui_kit::test]
+    fn settings_opens_and_closes_without_agent_commands(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::screen::OpenSettings), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| harness.app.read(cx).settings.is_some()));
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.click("settings-appearance", cx);
+            window.render_frame(cx);
+            window.click("settings-dark", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| gpui_kit::component::Theme::global(cx).is_dark()));
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| harness.app.read(cx).settings.is_none()));
+        assert!(harness.commands.try_recv().is_err());
     }
 
     #[gpui_kit::test]

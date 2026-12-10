@@ -37,7 +37,11 @@ Shutdown asks the agent to cancel a running turn, disconnects, and caps the wait
 at two seconds so a lingering task cannot hang the window; the child process is
 cleaned up with the connection.
 
-Not implemented: settings screen (including editing the agent's provider/model),
+The native Settings dialog opens with Ctrl+, (Cmd+, on macOS) while idle.
+Appearance changes light/dark mode and font size for the current run without
+starting the agent. The Models page is a placeholder, not an authentication UI.
+
+Not implemented: persisted appearance settings, editing the agent's provider/model,
 config-option/model selection, multiple simultaneous sessions, recent-session
 persistence, and choosing a different agent. Disconnection preserves the
 transcript, clears the session, and reports unknown turn status; the next
