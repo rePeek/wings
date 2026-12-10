@@ -22,7 +22,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
 /// Connection and turn state. One active session, one running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AppState {
-    Connecting,
     Disconnected,
     Idle,
     CreatingSession,
@@ -36,9 +35,19 @@ impl AppState {
         matches!(self, Self::Prompting)
     }
 
-    /// Only an idle connection can start a new session operation.
+    /// The composer accepts a prompt only when no operation is already running.
     fn is_ready(self) -> bool {
-        matches!(self, Self::Idle)
+        matches!(self, Self::Idle | Self::Disconnected)
+    }
+
+    fn hint_while_working(self) -> Option<&'static str> {
+        match self {
+            Self::CreatingSession => Some("Starting the agent…"),
+            Self::LoadingSession => Some("Loading the session…"),
+            Self::ListingSessions => Some("Listing sessions…"),
+            Self::Prompting => Some("Generating…"),
+            Self::Idle | Self::Disconnected => None,
+        }
     }
 }
 
@@ -57,6 +66,8 @@ pub struct WingsApp {
     session: Option<SessionId>,
     conversation: Conversation,
     loading: Option<LoadingSession>,
+    /// Text accepted before a session existed; sent once the session arrives.
+    pending_prompt: Option<String>,
     error: Option<String>,
 
     chat: Entity<ChatScreen>,
@@ -119,12 +130,13 @@ impl WingsApp {
             });
         });
 
-        Self {
+        let mut app = Self {
             commands: client.commands,
-            state: AppState::Connecting,
+            state: AppState::Idle,
             session: None,
             conversation: Conversation::new(),
             loading: None,
+            pending_prompt: None,
             error: None,
             chat,
             picker: None,
@@ -136,7 +148,10 @@ impl WingsApp {
             _chat_subscription: chat_subscription,
             _updates: task,
             _quit: quit,
-        }
+        };
+        // The composer must be usable before any agent event arrives.
+        app.refresh(cx);
+        app
     }
 
     fn receive(&mut self, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,10 +171,14 @@ impl WingsApp {
                     Some(loading) if loading.id == id => loading.conversation,
                     _ => Conversation::new(),
                 };
-                self.session = Some(id);
+                self.session = Some(id.clone());
                 self.conversation = conversation;
                 self.error = None;
                 self.state = AppState::Idle;
+                // The text typed before the session existed is sent now.
+                if let Some(text) = self.pending_prompt.take() {
+                    self.prompt(id, text, window, cx);
+                }
             }
             AgentEvent::Update(notification) => {
                 if let Some(loading) = self.loading.as_mut()
@@ -216,12 +235,15 @@ impl WingsApp {
                     picker.update(cx, |picker, cx| picker.set_failed(cx));
                 }
                 self.error = Some(error);
-                if self.state != AppState::Disconnected {
-                    self.state = AppState::Idle;
-                }
+                // A draft accepted for a session that never arrived returns to the composer.
+                self.restore_draft(window, cx);
+                self.state = AppState::Idle;
             }
             AgentEvent::Disconnected => {
                 self.state = AppState::Disconnected;
+                // The transcript stays readable; the next message starts a new session.
+                self.session = None;
+                self.pending_prompt = None;
                 self.loading = None;
                 self.active_permission = None;
                 self.pending_permissions.clear();
@@ -245,34 +267,81 @@ impl WingsApp {
     /// Mirrors authoritative application state into the conversation screen.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let busy = self.state.is_busy();
+        // A disconnected window still accepts a draft: sending reconnects.
         let enabled = self.state.is_ready();
         let notice = self.error.clone().map(Into::into);
+        let hint = match self.state.hint_while_working() {
+            Some(hint) => Some(hint),
+            None if self.state == AppState::Disconnected => {
+                Some("Disconnected · press Enter to reconnect")
+            }
+            None if self.session.is_none() => Some("Ask anything to start a session"),
+            None => None,
+        }
+        .filter(|_| self.conversation.rows.is_empty());
         self.chat.update(cx, |chat, cx| {
             chat.sync(&self.conversation.rows, cx);
-            chat.set_state(busy, enabled, notice, cx);
+            chat.set_state(
+                crate::screen::chat::ChatState {
+                    busy,
+                    enabled,
+                    notice,
+                    hint: hint.map(Into::into),
+                },
+                cx,
+            );
         });
     }
 
+    /// Accepts a draft. Nothing is spawned until the first message arrives, so this
+    /// starts the agent (and a session) on demand.
     fn send_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.is_ready() {
+        if !self.state.is_ready() || text.trim().is_empty() {
             return;
         }
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+        self.error = None;
+        self.chat
+            .update(cx, |chat, cx| chat.clear_input(window, cx));
+        match self.session.clone() {
+            Some(session) => self.prompt(session, text, window, cx),
+            None => {
+                if self.command(AgentCommand::New) {
+                    self.pending_prompt = Some(text);
+                    self.state = AppState::CreatingSession;
+                } else {
+                    self.restore_draft(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn prompt(
+        &mut self,
+        session: SessionId,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let command = AgentCommand::Prompt {
             session: session.0.to_string(),
             text: text.clone(),
         };
         if !self.command(command) {
+            self.restore_draft(window, cx);
             return;
         }
         self.conversation.push_user(text);
-        self.error = None;
         self.state = AppState::Prompting;
-        self.chat
-            .update(cx, |chat, cx| chat.clear_input(window, cx));
         cx.notify();
+    }
+
+    /// An accepted draft that could not be delivered goes back to the composer.
+    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.pending_prompt.take() {
+            self.chat
+                .update(cx, |chat, cx| chat.set_input(&text, window, cx));
+        }
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -761,5 +830,148 @@ mod tests {
             harness.commands.try_recv().is_err(),
             "dismissing must not cancel"
         );
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::{AppState, WingsApp};
+    use crate::client::{AgentClient, AgentCommand, AgentEvent};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+    use std::time::Duration;
+
+    struct Harness {
+        handle: gpui_kit::AnyWindowHandle,
+        app: Entity<WingsApp>,
+        commands: async_channel::Receiver<AgentCommand>,
+        events: async_channel::Sender<AgentEvent>,
+    }
+
+    fn open(cx: &mut TestAppContext) -> Harness {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
+        });
+        let (commands_tx, commands) = async_channel::unbounded();
+        let (events, events_rx) = async_channel::unbounded();
+        let (_closed, closed) = async_channel::unbounded();
+        let client = AgentClient {
+            commands: commands_tx,
+            events: events_rx,
+            closed,
+        };
+        let (handle, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                    cx.new(|cx| WingsApp::new(client, window, cx))
+                })
+            })
+            .unwrap();
+        Harness {
+            handle,
+            app,
+            commands,
+            events,
+        }
+    }
+
+    impl Harness {
+        fn next(&self) -> AgentCommand {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Ok(command) = self.commands.try_recv() {
+                    return command;
+                }
+                assert!(std::time::Instant::now() < deadline, "no command within 1s");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn state(&self, cx: &mut TestAppContext) -> AppState {
+            cx.update(|cx| self.app.read(cx).state)
+        }
+
+        fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
+            cx.update_window(self.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.input(text, cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn wings_starts_without_touching_the_agent(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(harness.state(cx), AppState::Idle);
+        assert!(harness.commands.try_recv().is_err());
+        assert!(cx.update(|cx| harness.app.read(cx).session.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_first_message_starts_the_agent_and_then_prompts(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+
+        // No session yet, so the draft becomes a session request.
+        assert_eq!(harness.next(), AgentCommand::New);
+        assert_eq!(harness.state(cx), AppState::CreatingSession);
+
+        harness
+            .events
+            .send_blocking(AgentEvent::Loaded("session".into()))
+            .unwrap();
+        cx.run_until_parked();
+
+        // The buffered draft is sent as soon as the session exists.
+        assert_eq!(
+            harness.next(),
+            AgentCommand::Prompt {
+                session: "session".into(),
+                text: "hello".into()
+            }
+        );
+        assert_eq!(harness.state(cx), AppState::Prompting);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_session_start_returns_the_draft(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "keep me");
+        assert_eq!(harness.next(), AgentCommand::New);
+
+        harness
+            .events
+            .send_blocking(AgentEvent::Error("no provider".into()))
+            .unwrap();
+        cx.run_until_parked();
+        harness
+            .events
+            .send_blocking(AgentEvent::Disconnected)
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(harness.state(cx), AppState::Disconnected);
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).draft(cx)),
+            "keep me"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_message_after_a_dropped_connection_opens_a_new_session(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness
+            .events
+            .send_blocking(AgentEvent::Disconnected)
+            .unwrap();
+        cx.run_until_parked();
+
+        harness.type_and_send(cx, "again");
+        assert_eq!(harness.next(), AgentCommand::New);
     }
 }

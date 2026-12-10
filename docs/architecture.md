@@ -65,8 +65,9 @@ theme engine; these become settings later.
 
 ## State
 
-`AppState` is the single connection/turn state: `Connecting`, `Disconnected`,
-`Idle`, `CreatingSession`, `ListingSessions`, `LoadingSession`, `Prompting`.
+`AppState` is the single connection/turn state: `Idle`, `Disconnected`,
+`CreatingSession`, `ListingSessions`, `LoadingSession`, `Prompting`. Wings opens in
+`Idle` with no agent running; the first message moves to `CreatingSession`.
 Screens hold only their own UI state (draft, scroll, fold, search) and report
 intent through GPUI events (`ChatEvent`, `PickerEvent`, `PermissionEvent`); only
 the app answers the agent, clears an accepted draft, or closes an overlay.
@@ -81,10 +82,11 @@ are shown one at a time, and closing or cancelling a dialog answers `Cancelled`.
 
 ## Transport and lifecycle
 
-Wings spawns the agent itself: `AcpAgent` launches `goose acp` and speaks ACP
-over the child's stdin/stdout pipes. The SDK owns process launch, pipes, stderr
-capture and exit cleanup, so Wings has no transport, process manager or
-credentials of its own. There is no server, port or secret key.
+Wings starts the agent on demand: the first message (or session operation) makes
+`AcpAgent` launch `goose acp` and speak ACP over the child's stdin/stdout pipes.
+Until then no process exists. The SDK owns launch, pipes, stderr capture and exit
+cleanup, so Wings has no transport, process manager or credentials of its own;
+there is no server, port or secret key.
 
 One background thread runs one Tokio runtime and the ACP client; two channels
 (`AgentCommand` inward, `AgentEvent` outward) plus a `closed` signal connect it

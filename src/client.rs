@@ -65,11 +65,36 @@ fn agent() -> AcpAgent {
     AcpAgent::new(AcpAgentConfig::new("goose").arg("acp"))
 }
 
+/// Starts the ACP thread. No agent process is spawned until the window asks the
+/// agent for something, so Wings starts instantly and works without Goose.
 async fn run(
     rx: async_channel::Receiver<AgentCommand>,
     tx: async_channel::Sender<AgentEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let agent = agent();
+    loop {
+        let Ok(command) = rx.recv().await else {
+            return Ok(());
+        };
+        if matches!(command, AgentCommand::Disconnect) {
+            return Ok(());
+        }
+        match connect(rx.clone(), tx.clone(), command).await {
+            // The app asked to disconnect.
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = tx.send(AgentEvent::Error(error.to_string())).await;
+                let _ = tx.send(AgentEvent::Disconnected).await;
+            }
+        }
+    }
+}
+
+/// Connects one agent process and serves commands until it disconnects or fails.
+async fn connect(
+    rx: async_channel::Receiver<AgentCommand>,
+    tx: async_channel::Sender<AgentEvent>,
+    first: AgentCommand,
+) -> Result<(), Error> {
     let updates = tx.clone();
     let permissions = tx.clone();
     Client
@@ -97,118 +122,121 @@ async fn run(
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
-            let init = connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let can_load = init.agent_capabilities.load_session;
-            let can_list = init.agent_capabilities.session_capabilities.list.is_some();
-            let cwd = std::env::current_dir().map_err(Error::into_internal_error)?;
-
-            // An agent without a configured provider fails here. Report it but keep
-            // the connection: the user can configure Goose and retry with Ctrl+N.
-            match connection
-                .send_request(NewSessionRequest::new(cwd.clone()))
-                .block_task()
-                .await
-            {
-                Ok(created) => {
-                    tx.send(AgentEvent::Loaded(created.session_id.to_string()))
-                        .await
-                        .map_err(Error::into_internal_error)?;
-                }
-                Err(error) => {
-                    tx.send(AgentEvent::Error(error.to_string()))
-                        .await
-                        .map_err(Error::into_internal_error)?;
-                }
-            }
-
-            // A failed command is reported to the app; it never tears down the connection.
-            while let Ok(command) = rx.recv().await {
-                let failure = match command {
-                    AgentCommand::Disconnect => break,
-                    AgentCommand::Cancel(id) => connection
-                        .send_notification(CancelNotification::new(SessionId::new(id)))
-                        .err(),
-                    AgentCommand::Prompt { session, text } => {
-                        let request =
-                            PromptRequest::new(SessionId::new(session.clone()), vec![text.into()]);
-                        let future = connection.send_request(request);
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            let result = future.block_task().await;
-                            let _ = tx.send(AgentEvent::Finished(session, result)).await;
-                        });
-                        None
-                    }
-                    AgentCommand::New => match connection
-                        .send_request(NewSessionRequest::new(cwd.clone()))
-                        .block_task()
-                        .await
-                    {
-                        Err(error) => Some(error),
-                        Ok(response) => {
-                            let _ = tx
-                                .send(AgentEvent::Loaded(response.session_id.to_string()))
-                                .await;
-                            None
-                        }
-                    },
-                    AgentCommand::Load(_) if !can_load => {
-                        Some(unsupported("This agent cannot load sessions"))
-                    }
-                    AgentCommand::Load(id) => {
-                        if tx.send(AgentEvent::Loading(id.clone())).await.is_err() {
-                            break;
-                        }
-                        match connection
-                            .send_request(LoadSessionRequest::new(
-                                SessionId::new(id.clone()),
-                                cwd.clone(),
-                            ))
-                            .block_task()
-                            .await
-                        {
-                            Err(error) => Some(error),
-                            Ok(_) => {
-                                let _ = tx.send(AgentEvent::Loaded(id)).await;
-                                None
-                            }
-                        }
-                    }
-                    AgentCommand::List if !can_list => {
-                        Some(unsupported("This agent cannot list sessions"))
-                    }
-                    AgentCommand::List => match connection
-                        .send_request(ListSessionsRequest::new())
-                        .block_task()
-                        .await
-                    {
-                        Err(error) => Some(error),
-                        Ok(response) => {
-                            let _ = tx.send(AgentEvent::Sessions(response.sessions)).await;
-                            None
-                        }
-                    },
-                };
-                if let Some(error) = failure
-                    && tx.send(AgentEvent::Error(error.to_string())).await.is_err()
-                {
-                    break;
-                }
-            }
-            Ok(())
+        .connect_with(agent(), move |connection: ConnectionTo<Agent>| async move {
+            serve(connection, rx, tx, first).await
         })
+        .await
+}
+
+/// Initializes the agent, then answers the command that triggered the launch and
+/// every command after it. A failed command never tears down the connection.
+async fn serve(
+    connection: ConnectionTo<Agent>,
+    rx: async_channel::Receiver<AgentCommand>,
+    tx: async_channel::Sender<AgentEvent>,
+    first: AgentCommand,
+) -> Result<(), Error> {
+    let init = connection
+        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+        .block_task()
         .await?;
-    Ok(())
+    let caps = init.agent_capabilities;
+    let cwd = std::env::current_dir().map_err(Error::into_internal_error)?;
+
+    let mut command = first;
+    loop {
+        if matches!(command, AgentCommand::Disconnect) {
+            return Ok(());
+        }
+        if let Some(error) = dispatch(&connection, &cwd, &caps, command, &tx).await
+            && tx.send(AgentEvent::Error(error.to_string())).await.is_err()
+        {
+            return Ok(());
+        }
+        match rx.recv().await {
+            Ok(next) => command = next,
+            Err(_) => return Ok(()),
+        }
+    }
 }
 
 fn unsupported(message: &str) -> Error {
     Error::invalid_params().data(message)
 }
 
+async fn dispatch(
+    connection: &ConnectionTo<Agent>,
+    cwd: &std::path::Path,
+    caps: &AgentCapabilities,
+    command: AgentCommand,
+    tx: &async_channel::Sender<AgentEvent>,
+) -> Option<Error> {
+    match command {
+        AgentCommand::Disconnect => None,
+        AgentCommand::Cancel(id) => connection
+            .send_notification(CancelNotification::new(SessionId::new(id)))
+            .err(),
+        AgentCommand::Prompt { session, text } => {
+            let request = PromptRequest::new(SessionId::new(session.clone()), vec![text.into()]);
+            let future = connection.send_request(request);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = future.block_task().await;
+                let _ = tx.send(AgentEvent::Finished(session, result)).await;
+            });
+            None
+        }
+        AgentCommand::New => match connection
+            .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+            .block_task()
+            .await
+        {
+            Err(error) => Some(error),
+            Ok(response) => {
+                let _ = tx
+                    .send(AgentEvent::Loaded(response.session_id.to_string()))
+                    .await;
+                None
+            }
+        },
+        AgentCommand::Load(_) if !caps.load_session => {
+            Some(unsupported("This agent cannot load sessions"))
+        }
+        AgentCommand::Load(id) => {
+            if tx.send(AgentEvent::Loading(id.clone())).await.is_err() {
+                return None;
+            }
+            match connection
+                .send_request(LoadSessionRequest::new(
+                    SessionId::new(id.clone()),
+                    cwd.to_path_buf(),
+                ))
+                .block_task()
+                .await
+            {
+                Err(error) => Some(error),
+                Ok(_) => {
+                    let _ = tx.send(AgentEvent::Loaded(id)).await;
+                    None
+                }
+            }
+        }
+        AgentCommand::List if caps.session_capabilities.list.is_none() => {
+            Some(unsupported("This agent cannot list sessions"))
+        }
+        AgentCommand::List => match connection
+            .send_request(ListSessionsRequest::new())
+            .block_task()
+            .await
+        {
+            Err(error) => Some(error),
+            Ok(response) => {
+                let _ = tx.send(AgentEvent::Sessions(response.sessions)).await;
+                None
+            }
+        },
+    }
+}
 /// Owns the SDK permission request and its reply channel.
 pub struct PendingPermission {
     request: RequestPermissionRequest,
@@ -420,36 +448,34 @@ mod startup_tests {
 mod lifecycle_tests {
     use super::{AgentClient, AgentCommand, AgentEvent};
 
-    /// End-to-end check of the wiring the window uses: spawn `goose acp`, take
-    /// the first event, list sessions, then shut the child process down.
+    /// End-to-end check of the wiring the window uses. Nothing is spawned until
+    /// the first command; then `goose acp` starts, answers, and can be stopped.
     #[tokio::test]
     #[ignore = "spawns goose acp from PATH"]
-    async fn start_reports_state_and_shuts_down() {
+    async fn connects_on_demand_and_shuts_down() {
         let client = AgentClient::start();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(30), client.events.recv())
-            .await
-            .expect("the client should report its state")
-            .expect("the event channel should stay open");
-        match first {
-            AgentEvent::Loaded(session) => assert!(!session.is_empty()),
-            // A fresh agent without a provider reports this instead of dying.
-            AgentEvent::Error(error) => eprintln!("agent reported: {error}"),
-            _ => panic!("expected a session or an agent error"),
-        }
+        // Nothing should arrive before the first command.
+        assert!(
+            client.events.try_recv().is_err(),
+            "the agent must not start on its own"
+        );
 
         client
             .commands
             .send(AgentCommand::List)
             .await
             .expect("the command channel should stay open");
-        let listed = tokio::time::timeout(std::time::Duration::from_secs(30), client.events.recv())
+        let first = tokio::time::timeout(std::time::Duration::from_secs(60), client.events.recv())
             .await
-            .expect("listing should answer")
+            .expect("the first command should start the agent")
             .expect("the event channel should stay open");
         assert!(
-            matches!(listed, AgentEvent::Sessions(_)),
-            "expected a session list after the initial state"
+            matches!(first, AgentEvent::Sessions(_) | AgentEvent::Error(_)),
+            "expected sessions or a startup error"
         );
+        if let AgentEvent::Error(error) = &first {
+            eprintln!("agent reported: {error}");
+        }
 
         client
             .commands

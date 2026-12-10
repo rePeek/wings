@@ -18,6 +18,15 @@ pub(crate) enum ChatEvent {
     Cancel,
 }
 
+/// What the app wants the conversation screen to show right now.
+pub(crate) struct ChatState {
+    pub(crate) busy: bool,
+    pub(crate) enabled: bool,
+    pub(crate) notice: Option<SharedString>,
+    /// Shown in the middle of an empty transcript, e.g. while connecting.
+    pub(crate) hint: Option<SharedString>,
+}
+
 /// Conversation screen: transcript list plus composer. It never talks to the agent.
 pub(crate) struct ChatScreen {
     input: Entity<TextareaState>,
@@ -26,6 +35,7 @@ pub(crate) struct ChatScreen {
     busy: bool,
     enabled: bool,
     notice: Option<SharedString>,
+    hint: Option<SharedString>,
     _input: Subscription,
 }
 
@@ -52,30 +62,34 @@ impl ChatScreen {
             busy: false,
             enabled: false,
             notice: None,
+            hint: None,
             _input: subscription,
         }
     }
 
     /// Mirrors application state into the screen; the app owns the only busy source.
-    pub(crate) fn set_state(
-        &mut self,
-        busy: bool,
-        enabled: bool,
-        notice: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy == busy && self.enabled == enabled && self.notice == notice {
+    pub(crate) fn set_state(&mut self, state: ChatState, cx: &mut Context<Self>) {
+        if self.busy == state.busy
+            && self.enabled == state.enabled
+            && self.notice == state.notice
+            && self.hint == state.hint
+        {
             return;
         }
-        self.busy = busy;
-        self.enabled = enabled;
-        self.notice = notice;
+        self.busy = state.busy;
+        self.enabled = state.enabled;
+        self.notice = state.notice;
+        self.hint = state.hint;
         cx.notify();
     }
 
     pub(crate) fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_input("", window, cx);
+    }
+
+    pub(crate) fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
     #[cfg(test)]
@@ -139,9 +153,18 @@ impl ChatScreen {
         });
         cx.notify();
     }
-    fn render_transcript(&self, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rows.is_empty() {
-            return div().size_full().into_any_element();
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .children(self.hint.clone())
+                .into_any_element();
         }
         let rows = self.rows.clone();
         MessageScroller::new("transcript", self.scroll.clone(), move |ix, _, _| {
@@ -316,7 +339,17 @@ mod tests {
             .unwrap()
         });
         cx.update(|cx| {
-            chat.update(cx, |chat, cx| chat.set_state(false, true, None, cx));
+            chat.update(cx, |chat, cx| {
+                chat.set_state(
+                    crate::screen::chat::ChatState {
+                        busy: false,
+                        enabled: true,
+                        notice: None,
+                        hint: None,
+                    },
+                    cx,
+                )
+            });
             cx.subscribe(&chat, |_, event: &ChatEvent, _| {
                 assert_eq!(event, &ChatEvent::Send("hello".into()));
             })
