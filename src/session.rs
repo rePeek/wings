@@ -45,8 +45,6 @@ pub(crate) struct Session {
     conversation: Conversation,
     loading: Option<LoadingSession>,
     pending_prompt: Option<String>,
-    /// Provider Wings asks Goose to use for the next session.
-    provider: Option<String>,
     error: Option<String>,
     pending_permissions: VecDeque<PendingPermission>,
     active_permission: Option<PendingPermission>,
@@ -61,7 +59,6 @@ impl Session {
             conversation: Conversation::new(),
             loading: None,
             pending_prompt: None,
-            provider: None,
             error: None,
             pending_permissions: VecDeque::new(),
             active_permission: None,
@@ -188,9 +185,7 @@ impl Session {
             effects.extend(self.prompt(id, text));
         } else {
             self.pending_prompt = Some(text);
-            if self.command(AgentCommand::New {
-                provider: self.provider.clone(),
-            }) {
+            if self.command(AgentCommand::New { provider: None }) {
                 self.state = SessionState::CreatingSession;
             } else {
                 effects.extend(self.restore_draft());
@@ -228,11 +223,7 @@ impl Session {
         vec![SessionEffect::ClosePermission]
     }
     pub(crate) fn new_session(&mut self) -> Vec<SessionEffect> {
-        if self.state.is_ready()
-            && self.command(AgentCommand::New {
-                provider: self.provider.clone(),
-            })
-        {
+        if self.state.is_ready() && self.command(AgentCommand::New { provider: None }) {
             self.error = None;
             self.state = SessionState::CreatingSession;
         }

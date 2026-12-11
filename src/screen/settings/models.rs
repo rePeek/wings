@@ -14,14 +14,31 @@ use gpui_kit::{
     *,
 };
 
+#[derive(Default)]
+enum RequestState {
+    #[default]
+    Idle,
+    Loading,
+    Authenticating(String),
+}
+
+impl RequestState {
+    fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn is_authenticating(&self, provider: &str) -> bool {
+        matches!(self, Self::Authenticating(id) if id == provider)
+    }
+}
+
 /// Provider list plus the transient state of the page itself.
 pub(crate) struct ModelsState {
     commands: async_channel::Sender<AgentCommand>,
     providers: Vec<Provider>,
     expanded: Option<String>,
     device_code: Option<DeviceCode>,
-    authenticating: Option<String>,
-    loading: bool,
+    state: RequestState,
     error: Option<SharedString>,
 }
 
@@ -32,8 +49,7 @@ impl ModelsState {
             providers: Vec::new(),
             expanded: None,
             device_code: None,
-            authenticating: None,
-            loading: false,
+            state: RequestState::Idle,
             error: None,
         }
     }
@@ -45,7 +61,7 @@ impl ModelsState {
     pub(crate) fn set_device_code(&mut self, code: Option<DeviceCode>, cx: &mut Context<Self>) {
         if code
             .as_ref()
-            .is_some_and(|code| self.authenticating.as_ref() != Some(&code.provider))
+            .is_some_and(|code| !self.state.is_authenticating(&code.provider))
         {
             return;
         }
@@ -68,13 +84,13 @@ impl ModelsState {
     /// Sends one action and replaces the list with Goose's answer, so the page
     /// never has to guess whether a change took effect.
     fn run(&mut self, action: ProviderAction, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.state.is_busy() {
             return;
         }
         self.device_code = None;
-        let authenticating = match &action {
-            ProviderAction::SignIn { provider } => Some(provider.clone()),
-            _ => None,
+        let state = match &action {
+            ProviderAction::SignIn { provider } => RequestState::Authenticating(provider.clone()),
+            _ => RequestState::Loading,
         };
         let (reply, response) = async_channel::bounded(1);
         let request = ProviderRequest { action, reply };
@@ -87,8 +103,7 @@ impl ModelsState {
             cx.notify();
             return;
         }
-        self.loading = true;
-        self.authenticating = authenticating;
+        self.state = state;
         self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -97,9 +112,8 @@ impl ModelsState {
                 .await
                 .unwrap_or_else(|_| Err("Goose closed the connection before answering".to_owned()));
             let _ = this.update(cx, |this, cx| {
-                this.loading = false;
+                this.state = RequestState::Idle;
                 this.device_code = None;
-                this.authenticating = None;
                 match result {
                     Ok(providers) => this.providers = providers,
                     Err(error) => this.error = Some(error.into()),
@@ -142,13 +156,13 @@ impl ModelsState {
             } else {
                 has_api = true;
                 let expanded = self.expanded.as_deref() == Some(provider.id.as_str());
-                api = api.item(self.provider_item(provider, expanded, None, cx));
+                api = api.item(self.api_provider_item(provider, expanded, cx));
             }
         }
         let mut page = SettingPage::new("Models");
         if let Some(error) = &self.error {
             page = page.description(error.clone());
-        } else if self.loading {
+        } else if self.state.is_busy() {
             page = page.description("Waiting for Goose…");
         }
         if has_subscriptions {
@@ -158,7 +172,7 @@ impl ModelsState {
             page = page.group(api);
         }
         if !has_subscriptions && !has_api {
-            let status = if self.loading {
+            let status = if self.state.is_busy() {
                 "Asking Goose for its providers…"
             } else {
                 "No subscription or API key providers available for setup."
@@ -174,8 +188,8 @@ impl ModelsState {
 
     fn subscription_item(&self, provider: Provider, cx: &mut Context<Self>) -> SettingItem {
         let state = cx.entity();
-        let loading = self.loading;
-        let waiting = self.authenticating.as_deref() == Some(provider.id.as_str());
+        let loading = self.state.is_busy();
+        let waiting = self.state.is_authenticating(&provider.id);
         let code = self
             .device_code
             .clone()
@@ -234,7 +248,7 @@ impl ModelsState {
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(if provider.configured {
-                                            "Account subscription · Connected"
+                                            "Account subscription · Configured"
                                         } else {
                                             "Account subscription"
                                         }),
@@ -255,11 +269,10 @@ impl ModelsState {
         .keywords(keywords)
     }
 
-    fn provider_item(
+    fn api_provider_item(
         &self,
         provider: Provider,
         expanded: bool,
-        device_code: Option<DeviceCode>,
         cx: &mut Context<Self>,
     ) -> SettingItem {
         let state = cx.entity();
@@ -268,9 +281,8 @@ impl ModelsState {
         let title = provider.name.clone();
         let description = provider.description.clone();
         let keys: Vec<_> = provider.editable_keys().cloned().collect();
-        let needs_sign_in = provider.needs_sign_in();
         let configured = provider.configured;
-        let loading = self.loading;
+        let loading = self.state.is_busy();
         let status = if configured {
             format!("Configured · {} models", provider.models.len())
         } else {
@@ -331,22 +343,12 @@ impl ModelsState {
                 return body;
             }
 
-            body = body
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description.clone()),
-                )
-                .children(device_code.clone().map(|code| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .text_xs()
-                        .child(format!("Open {} and enter this code", code.uri))
-                        .child(div().text_sm().child(code.code))
-                }));
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(description.clone()),
+            );
 
             let mut inputs = Vec::new();
             for key in &keys {
@@ -379,24 +381,6 @@ impl ModelsState {
             }
 
             let mut actions = div().flex().items_center().gap_2();
-            if needs_sign_in {
-                let state = state.clone();
-                let id = id.clone();
-                actions = actions.child(
-                    Button::new(SharedString::from(format!("provider-sign-in-{id}")))
-                        .primary()
-                        .disabled(loading)
-                        .label(if configured {
-                            "Sign in again"
-                        } else {
-                            "Sign in"
-                        })
-                        .on_click(move |_, _, cx| {
-                            let provider = id.clone();
-                            state.update(cx, |state, cx| state.sign_in(provider, cx));
-                        }),
-                );
-            }
             if !keys.is_empty() {
                 let state = state.clone();
                 let id = id.clone();
@@ -474,9 +458,8 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         state.read_with(cx, |state, _| {
-            assert!(!state.loading);
+            assert!(!state.state.is_busy());
             assert!(state.device_code.is_none());
-            assert!(state.authenticating.is_none());
             assert!(state.error.is_some());
         });
     }

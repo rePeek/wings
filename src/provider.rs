@@ -8,29 +8,30 @@ use agent_client_protocol::{Agent, ConnectionTo, JsonRpcRequest, JsonRpcResponse
 use serde::{Deserialize, Serialize};
 
 /// One provider as Goose reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct Provider {
+    #[serde(rename = "providerId")]
     pub(crate) id: String,
+    #[serde(rename = "providerName")]
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) configured: bool,
-    pub(crate) available: bool,
     pub(crate) acp: bool,
     pub(crate) visible_in_setup: bool,
     pub(crate) deprecated: bool,
-    pub(crate) models: Vec<String>,
-    pub(crate) default_model: String,
+    pub(crate) models: Vec<ProviderModel>,
     pub(crate) config_keys: Vec<ConfigKey>,
 }
 
 /// A configuration field a provider needs, such as an API key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct ConfigKey {
     pub(crate) name: String,
     pub(crate) label: String,
     pub(crate) secret: bool,
     pub(crate) required: bool,
-    pub(crate) placeholder: String,
     pub(crate) oauth_flow: bool,
     pub(crate) device_code_flow: bool,
 }
@@ -144,7 +145,7 @@ pub(crate) async fn apply(
         .block_task()
         .await
         .map_err(|error| error.to_string())?;
-    Ok(response.entries.into_iter().map(Provider::from).collect())
+    Ok(response.entries)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcRequest)]
@@ -158,87 +159,12 @@ struct ListProvidersRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 struct ListProvidersResponse {
     #[serde(default)]
-    entries: Vec<ProviderEntry>,
+    entries: Vec<Provider>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProviderEntry {
-    provider_id: String,
-    #[serde(default)]
-    provider_name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    configured: bool,
-    #[serde(default)]
-    available: bool,
-    #[serde(default)]
-    acp: bool,
-    #[serde(default)]
-    visible_in_setup: bool,
-    #[serde(default)]
-    deprecated: bool,
-    #[serde(default)]
-    default_model: String,
-    #[serde(default)]
-    config_keys: Vec<ProviderConfigKey>,
-    #[serde(default)]
-    models: Vec<ProviderModel>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProviderModel {
-    id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProviderConfigKey {
-    name: String,
-    #[serde(default)]
-    label: String,
-    #[serde(default)]
-    secret: bool,
-    #[serde(default)]
-    required: bool,
-    #[serde(default)]
-    placeholder: Option<String>,
-    #[serde(default)]
-    oauth_flow: bool,
-    #[serde(default)]
-    device_code_flow: bool,
-}
-
-impl From<ProviderEntry> for Provider {
-    fn from(entry: ProviderEntry) -> Self {
-        Self {
-            id: entry.provider_id,
-            name: entry.provider_name,
-            description: entry.description,
-            configured: entry.configured,
-            available: entry.available,
-            acp: entry.acp,
-            visible_in_setup: entry.visible_in_setup,
-            deprecated: entry.deprecated,
-            models: entry.models.into_iter().map(|model| model.id).collect(),
-            default_model: entry.default_model,
-            config_keys: entry
-                .config_keys
-                .into_iter()
-                .map(|key| ConfigKey {
-                    name: key.name,
-                    label: key.label,
-                    secret: key.secret,
-                    required: key.required,
-                    placeholder: key.placeholder.unwrap_or_default(),
-                    oauth_flow: key.oauth_flow,
-                    device_code_flow: key.device_code_flow,
-                })
-                .collect(),
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProviderModel {
+    pub(crate) id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
@@ -310,7 +236,7 @@ mod tests {
 
     #[test]
     fn provider_entries_become_provider_views() {
-        let entry: ProviderEntry = serde_json::from_str(
+        let provider: Provider = serde_json::from_str(
             r#"{
                 "providerId": "openai",
                 "providerName": "OpenAI",
@@ -326,9 +252,15 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let provider = Provider::from(entry);
         assert_eq!(provider.id, "openai");
-        assert_eq!(provider.models, ["gpt-5", "gpt-5-mini"]);
+        assert_eq!(
+            provider
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["gpt-5", "gpt-5-mini"]
+        );
         assert!(provider.configured);
         assert!(!provider.needs_sign_in());
         assert_eq!(provider.editable_keys().count(), 1);
@@ -340,16 +272,15 @@ mod tests {
             r#"{"providerId":"claude-acp","acp":true}"#,
             r#"{"providerId":"local","configKeys":[]}"#,
         ] {
-            let provider = Provider::from(serde_json::from_str::<ProviderEntry>(json).unwrap());
+            let provider = serde_json::from_str::<Provider>(json).unwrap();
             assert!(!provider.needs_sign_in());
         }
         for flow in ["oauthFlow", "deviceCodeFlow"] {
-            let entry = serde_json::from_value::<ProviderEntry>(serde_json::json!({
+            let provider = serde_json::from_value::<Provider>(serde_json::json!({
                 "providerId": "subscription",
                 "configKeys": [{"name":"TOKEN", "secret":true, "required":true, flow:true}]
             }))
             .unwrap();
-            let provider = Provider::from(entry);
             assert!(provider.needs_sign_in());
             assert_eq!(provider.editable_keys().count(), 0);
         }
@@ -358,7 +289,7 @@ mod tests {
 
 #[cfg(test)]
 mod visibility_tests {
-    use super::{Provider, ProviderEntry};
+    use super::Provider;
 
     #[test]
     fn models_only_lists_visible_non_deprecated_model_services() {
@@ -369,7 +300,7 @@ mod visibility_tests {
             (true, false, true, false),
         ] {
             for configured in [false, true] {
-                let entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+                let provider: Provider = serde_json::from_value(serde_json::json!({
                     "providerId": "arbitrary-provider",
                     "visibleInSetup": visible,
                     "deprecated": deprecated,
@@ -377,20 +308,19 @@ mod visibility_tests {
                     "configured": configured,
                 }))
                 .unwrap();
-                assert_eq!(Provider::from(entry).visible_in_models(), expected);
+                assert_eq!(provider.visible_in_models(), expected);
             }
         }
     }
 
     #[test]
     fn subscription_metadata_does_not_hide_native_model_services() {
-        let entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+        let provider: Provider = serde_json::from_value(serde_json::json!({
             "providerId": "subscription",
             "visibleInSetup": true,
             "configKeys": [{"name": "TOKEN", "oauthFlow": true}],
         }))
         .unwrap();
-        let provider = Provider::from(entry);
         assert!(provider.visible_in_models());
         assert!(provider.needs_sign_in());
     }
@@ -413,11 +343,11 @@ mod visibility_tests {
             ),
             (serde_json::json!([]), false),
         ] {
-            let entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+            let provider: Provider = serde_json::from_value(serde_json::json!({
                 "providerId": "arbitrary", "configKeys": keys,
             }))
             .unwrap();
-            assert_eq!(Provider::from(entry).uses_api_key(), expected);
+            assert_eq!(provider.uses_api_key(), expected);
         }
     }
 }
