@@ -2,6 +2,7 @@ use crate::conversation::{Row, RowKind, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,
+        bubble::{Bubble, BubbleContent},
         button::{Button, ButtonVariants},
         collapsible::Collapsible,
         message_scroller::MessageScrollerState,
@@ -118,15 +119,13 @@ impl Render for MessageView {
             text(&id).into_any_element()
         };
 
-        let mut row = div().flex().flex_col().gap_2();
-        if matches!(self.row.kind, RowKind::User) {
-            // Only the user turn gets a surface; answers read as documents.
-            row = row
-                .p_3()
-                .bg(cx.theme().muted)
-                .rounded(cx.theme().radius)
-                .w_full();
-        }
+        let row = if matches!(self.row.kind, RowKind::User) {
+            Bubble::new()
+                .content(BubbleContent::new().child(body))
+                .into_any_element()
+        } else {
+            body
+        };
         // Keep prose at a readable measure inside the full-width viewport.
         div()
             .id(SharedString::from(format!("{}-row", self.row.id)))
@@ -134,12 +133,6 @@ impl Render for MessageView {
             .flex()
             .justify_center()
             .py_3()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(READING_WIDTH))
-                    .px_4()
-                    .child(row.child(body)),
-            )
+            .child(div().w_full().max_w(px(READING_WIDTH)).px_4().child(row))
     }
 }

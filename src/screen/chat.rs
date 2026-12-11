@@ -3,6 +3,7 @@ use crate::conversation::Row;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
+        alert::Alert,
         button::Button,
         input::{InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
@@ -177,7 +178,6 @@ impl ChatScreen {
     /// Composer: one surface, one action slot that sends or stops.
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
         let notice = self.notice.clone();
         let status = (self.busy && notice.is_none()).then_some("Generating…");
         let action = if self.busy {
@@ -204,7 +204,7 @@ impl ChatScreen {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(notice.map(|notice| div().text_sm().text_color(danger).child(notice)))
+                .children(notice.map(|notice| Alert::error("chat-error", notice)))
                 .children(status.map(|status| div().text_sm().text_color(muted).child(status)))
                 .child(
                     div()

@@ -1,10 +1,9 @@
 use crate::client::{AgentClient, AgentCommand, AgentEvent, PendingPermission};
 use crate::conversation::{Conversation, RowKind};
-use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
+use crate::keys::{Dismiss, NewSession, OpenSettings};
 use crate::screen::chat::{ChatEvent, ChatScreen};
-use crate::screen::dialog::{PermissionDialog, PermissionEvent};
 use crate::screen::main;
-use crate::screen::picker::{PickerEvent, SessionPicker};
+use crate::screen::permission::{PermissionDialog, PermissionEvent};
 use crate::screen::settings::SettingsScreen;
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::{component::WindowExt, *};
@@ -16,7 +15,6 @@ pub(crate) enum AppState {
     Disconnected,
     Idle,
     CreatingSession,
-    ListingSessions,
     LoadingSession,
     Prompting,
 }
@@ -35,7 +33,6 @@ impl AppState {
         match self {
             Self::CreatingSession => Some("Starting the agent…"),
             Self::LoadingSession => Some("Loading the session…"),
-            Self::ListingSessions => Some("Listing sessions…"),
             Self::Prompting => Some("Generating…"),
             Self::Idle | Self::Disconnected => None,
         }
@@ -63,8 +60,6 @@ pub struct WingsApp {
 
     chat: Entity<ChatScreen>,
     settings: Option<Entity<SettingsScreen>>,
-    picker: Option<Entity<SessionPicker>>,
-    picker_subscription: Option<Subscription>,
     dialog: Option<Entity<PermissionDialog>>,
     dialog_subscription: Option<Subscription>,
     pending_permissions: VecDeque<PendingPermission>,
@@ -132,8 +127,6 @@ impl WingsApp {
             error: None,
             chat,
             settings: None,
-            picker: None,
-            picker_subscription: None,
             dialog: None,
             dialog_subscription: None,
             pending_permissions: VecDeque::new(),
@@ -184,14 +177,7 @@ impl WingsApp {
                     self.conversation.apply(notification.update);
                 }
             }
-            AgentEvent::Sessions(sessions) => {
-                self.state = AppState::Idle;
-                let picker = match self.picker.clone() {
-                    Some(picker) => picker,
-                    None => self.open_picker(window, cx),
-                };
-                picker.update(cx, |picker, cx| picker.set_sessions(sessions, cx));
-            }
+            AgentEvent::Sessions(_) => {}
             AgentEvent::Permission(permission) => {
                 self.pending_permissions.push_back(permission);
                 self.show_next_permission(window, cx);
@@ -222,11 +208,6 @@ impl WingsApp {
                 if self.state == AppState::LoadingSession {
                     self.loading = None;
                 }
-                if self.state == AppState::ListingSessions
-                    && let Some(picker) = &self.picker
-                {
-                    picker.update(cx, |picker, cx| picker.set_failed(cx));
-                }
                 self.error = Some(error);
                 // A draft accepted for a session that never arrived returns to the composer.
                 self.restore_draft(window, cx);
@@ -240,7 +221,6 @@ impl WingsApp {
                 self.loading = None;
                 self.active_permission = None;
                 self.pending_permissions.clear();
-                self.close_picker(window, cx);
                 if self.dialog.take().is_some() {
                     self.dialog_subscription = None;
                     window.close_dialog(cx);
@@ -360,23 +340,9 @@ impl WingsApp {
         cx.notify();
     }
 
-    fn open_sessions(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_ready() || self.picker.is_some() || self.settings.is_some() {
-            return;
-        }
-        if self.command(AgentCommand::List) {
-            self.state = AppState::ListingSessions;
-        }
-        cx.notify();
-    }
-
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep one application overlay active; permission requests take priority.
-        if !self.state.is_ready()
-            || self.settings.is_some()
-            || self.picker.is_some()
-            || self.dialog.is_some()
-        {
+        if !self.state.is_ready() || self.settings.is_some() || self.dialog.is_some() {
             return;
         }
 
@@ -410,55 +376,6 @@ impl WingsApp {
         if self.settings.take().is_some() {
             window.close_dialog(cx);
             cx.notify();
-        }
-    }
-
-    fn open_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<SessionPicker> {
-        let picker = cx.new(|cx| SessionPicker::new(window, cx));
-        self.picker_subscription =
-            Some(
-                cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
-                    let (command, next) = match event {
-                        PickerEvent::Open(id) => {
-                            (AgentCommand::Load(id.clone()), AppState::LoadingSession)
-                        }
-                        PickerEvent::New => (AgentCommand::New, AppState::CreatingSession),
-                    };
-                    this.close_picker(window, cx);
-                    if this.state.is_ready() && this.command(command) {
-                        this.state = next;
-                    }
-                    this.refresh(cx);
-                    cx.notify();
-                }),
-            );
-        let body = picker.clone();
-        let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let body = body.clone();
-            let weak = weak.clone();
-            dialog
-                .title("Sessions")
-                .content(move |content, _, _| content.child(body.clone()))
-                .on_cancel(move |_, window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |app, cx| app.close_picker(window, cx));
-                    }
-                    true
-                })
-        });
-        self.picker = Some(picker.clone());
-        picker
-    }
-
-    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.take().is_some() {
-            self.picker_subscription = None;
-            window.close_dialog(cx);
         }
     }
 
@@ -531,10 +448,6 @@ impl WingsApp {
             self.resolve_permission(None, window, cx);
             return;
         }
-        if self.picker.is_some() {
-            self.close_picker(window, cx);
-            return;
-        }
         if self.settings.is_some() {
             self.close_settings(window, cx);
             return;
@@ -549,7 +462,6 @@ impl Render for WingsApp {
             .size_full()
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &NewSession, _window, cx| this.new_session(cx)))
-            .on_action(cx.listener(|this, _: &OpenSessions, _window, cx| this.open_sessions(cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
@@ -659,7 +571,7 @@ mod tests {
         cx.update_window(harness.handle, |_, window, cx| {
             window.click("0-1", cx);
             window.render_frame(cx);
-            window.click("settings-dark", cx);
+            window.within("settings-theme").click(1usize, cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -804,44 +716,6 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_picker_lists_and_loads_a_session(cx: &mut TestAppContext) {
-        let harness = open(cx);
-        cx.update_window(harness.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
-        })
-        .unwrap();
-        assert_eq!(harness.next(), AgentCommand::List);
-        assert_eq!(harness.state(cx), AppState::ListingSessions);
-
-        harness.send(fixtures::sessions(), cx);
-        assert_eq!(harness.state(cx), AppState::Idle);
-        cx.update_window(harness.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("session-session-b", cx);
-        })
-        .unwrap();
-        assert_eq!(harness.next(), AgentCommand::Load("session-b".into()));
-        assert_eq!(harness.state(cx), AppState::LoadingSession);
-        assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
-    }
-
-    #[gpui_kit::test]
-    fn the_picker_opens_the_highlighted_session_with_the_keyboard(cx: &mut TestAppContext) {
-        let harness = open(cx);
-        harness.send(fixtures::sessions(), cx);
-
-        cx.update_window(harness.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.press("down", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert_eq!(harness.next(), AgentCommand::Load("session-b".into()));
-        assert_eq!(harness.state(cx), AppState::LoadingSession);
-    }
-
-    #[gpui_kit::test]
     fn a_failed_load_keeps_the_current_conversation(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.send(history("session", "current answer"), cx);
@@ -878,28 +752,6 @@ mod tests {
         assert_eq!(
             cx.update(|cx| harness.app.read(cx).session.clone()),
             Some(SessionId::new("session-b"))
-        );
-    }
-
-    #[gpui_kit::test]
-    fn escape_closes_the_session_picker_without_cancelling_the_turn(cx: &mut TestAppContext) {
-        let harness = open(cx);
-        harness.type_and_send(cx, "hello");
-        assert!(matches!(harness.next(), AgentCommand::Prompt { .. }));
-
-        harness.send(fixtures::sessions(), cx);
-        assert!(cx.update(|cx| harness.app.read(cx).picker.is_some()));
-
-        cx.update_window(harness.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.press("escape", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
-        assert!(
-            harness.commands.try_recv().is_err(),
-            "dismissing must not cancel"
         );
     }
 }
