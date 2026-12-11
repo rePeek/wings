@@ -3,6 +3,7 @@ use crate::keys::{Dismiss, NewSession, OpenSettings};
 use crate::screen::chat::{ChatEvent, ChatScreen};
 use crate::screen::main::MainScreen;
 use crate::screen::permission::{PermissionDialog, PermissionEvent};
+use crate::screen::settings::ModelsState;
 use crate::screen::settings::SettingsScreen;
 use crate::session::{Session, SessionEffect};
 use gpui_kit::{component::WindowExt, *};
@@ -11,6 +12,7 @@ pub struct Controller {
     session: Session,
     main: Entity<MainScreen>,
     chat: Entity<ChatScreen>,
+    models: Entity<ModelsState>,
     settings: Option<Entity<SettingsScreen>>,
     dialog: Option<Entity<PermissionDialog>>,
     dialog_subscription: Option<Subscription>,
@@ -51,8 +53,10 @@ impl Controller {
             });
         });
 
+        let models = cx.new(|_| ModelsState::new(client.commands.clone()));
         let mut app = Self {
             session: Session::new(client.commands),
+            models,
             main: cx.new(|_| MainScreen::new(chat.clone())),
             chat,
             settings: None,
@@ -94,6 +98,11 @@ impl Controller {
         cx.notify();
     }
     fn receive(&mut self, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let AgentEvent::DeviceCode(code) = event {
+            self.models
+                .update(cx, |models, cx| models.set_device_code(Some(code), cx));
+            return;
+        }
         let effects = self.session.receive(event);
         self.apply_effects(effects, window, cx);
     }
@@ -101,8 +110,14 @@ impl Controller {
         if self.settings.is_some() {
             return;
         }
+        self.sync_provider(cx);
         let effects = self.session.send(text);
         self.apply_effects(effects, window, cx);
+    }
+    /// Tells the session which provider Goose should use for its next session.
+    fn sync_provider(&mut self, cx: &mut Context<Self>) {
+        let provider = self.models.read(cx).selected_provider();
+        self.session.set_provider(provider);
     }
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let effects = self.session.cancel();
@@ -112,6 +127,7 @@ impl Controller {
         if self.settings.is_some() {
             return;
         }
+        self.sync_provider(cx);
         let effects = self.session.new_session();
         self.apply_effects(effects, window, cx);
     }
@@ -136,7 +152,8 @@ impl Controller {
             return;
         }
 
-        let settings = cx.new(|_| SettingsScreen::new());
+        let models = self.models.clone();
+        let settings = cx.new(|cx| SettingsScreen::new(models, cx));
         let weak = cx.entity().downgrade();
         SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
             if let Some(owner) = weak.upgrade() {
@@ -146,6 +163,7 @@ impl Controller {
                 });
             }
         });
+        self.models.update(cx, |models, cx| models.refresh(cx));
         self.settings = Some(settings);
         cx.notify();
     }
@@ -324,6 +342,8 @@ mod tests {
         .unwrap();
         assert!(cx.update(|cx| harness.app.read(cx).settings.is_some()));
         cx.update_window(harness.handle, |_, window, cx| {
+            window.click("0-0", cx);
+            window.render_frame(cx);
             window.click("0-1", cx);
             window.render_frame(cx);
             window.within("settings-theme").click(1usize, cx);
@@ -337,6 +357,8 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(cx.update(|cx| harness.app.read(cx).settings.is_none()));
+        // Opening Models asks Goose for its providers; it never sends a prompt.
+        assert!(matches!(harness.next(), AgentCommand::Providers(_)));
         assert!(harness.commands.try_recv().is_err());
     }
 
@@ -385,7 +407,7 @@ mod tests {
         let harness = open(cx);
         harness.send(AgentEvent::Disconnected, cx);
         harness.type_and_send(cx, "original");
-        assert_eq!(harness.next(), AgentCommand::New);
+        assert_eq!(harness.next(), AgentCommand::New { provider: None });
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.input("next draft", cx);
@@ -652,7 +674,7 @@ mod lazy_tests {
         harness.type_and_send(cx, "hello");
 
         // No session yet, so the draft becomes a session request.
-        assert_eq!(harness.next(), AgentCommand::New);
+        assert_eq!(harness.next(), AgentCommand::New { provider: None });
         assert_eq!(harness.state(cx), AppState::CreatingSession);
 
         harness
@@ -676,7 +698,7 @@ mod lazy_tests {
     fn a_failed_session_start_returns_the_draft(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.type_and_send(cx, "keep me");
-        assert_eq!(harness.next(), AgentCommand::New);
+        assert_eq!(harness.next(), AgentCommand::New { provider: None });
 
         harness
             .events
@@ -709,6 +731,6 @@ mod lazy_tests {
         cx.run_until_parked();
 
         harness.type_and_send(cx, "again");
-        assert_eq!(harness.next(), AgentCommand::New);
+        assert_eq!(harness.next(), AgentCommand::New { provider: None });
     }
 }

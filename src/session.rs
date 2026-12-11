@@ -45,6 +45,8 @@ pub(crate) struct Session {
     conversation: Conversation,
     loading: Option<LoadingSession>,
     pending_prompt: Option<String>,
+    /// Provider Wings asks Goose to use for the next session.
+    provider: Option<String>,
     error: Option<String>,
     pending_permissions: VecDeque<PendingPermission>,
     active_permission: Option<PendingPermission>,
@@ -59,10 +61,14 @@ impl Session {
             conversation: Conversation::new(),
             loading: None,
             pending_prompt: None,
+            provider: None,
             error: None,
             pending_permissions: VecDeque::new(),
             active_permission: None,
         }
+    }
+    pub(crate) fn set_provider(&mut self, provider: Option<String>) {
+        self.provider = provider;
     }
     pub(crate) fn state(&self) -> SessionState {
         self.state
@@ -117,7 +123,7 @@ impl Session {
                     self.conversation.apply(notification.update);
                 }
             }
-            AgentEvent::Sessions(_) => {}
+            AgentEvent::Sessions(_) | AgentEvent::DeviceCode(_) => {}
             AgentEvent::Permission(permission) => {
                 self.pending_permissions.push_back(permission);
                 effects.extend(self.next_permission());
@@ -185,7 +191,9 @@ impl Session {
             effects.extend(self.prompt(id, text));
         } else {
             self.pending_prompt = Some(text);
-            if self.command(AgentCommand::New) {
+            if self.command(AgentCommand::New {
+                provider: self.provider.clone(),
+            }) {
                 self.state = SessionState::CreatingSession;
             } else {
                 effects.extend(self.restore_draft());
@@ -223,7 +231,11 @@ impl Session {
         vec![SessionEffect::ClosePermission]
     }
     pub(crate) fn new_session(&mut self) -> Vec<SessionEffect> {
-        if self.state.is_ready() && self.command(AgentCommand::New) {
+        if self.state.is_ready()
+            && self.command(AgentCommand::New {
+                provider: self.provider.clone(),
+            })
+        {
             self.error = None;
             self.state = SessionState::CreatingSession;
         }
@@ -283,7 +295,10 @@ mod tests {
             session.send("hello".into()).as_slice(),
             [SessionEffect::ClearDraft]
         ));
-        assert_eq!(commands.try_recv().unwrap(), AgentCommand::New);
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            AgentCommand::New { provider: None }
+        );
         assert_eq!(session.state(), SessionState::CreatingSession);
         session.receive(AgentEvent::Loaded("one".into()));
         assert_eq!(
@@ -300,7 +315,10 @@ mod tests {
     fn disconnect_restores_waiting_draft_and_closes_permission() {
         let (mut session, commands) = session();
         session.send("keep me".into());
-        assert_eq!(commands.try_recv().unwrap(), AgentCommand::New);
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            AgentCommand::New { provider: None }
+        );
         let effects = session.receive(AgentEvent::Disconnected);
         assert!(
             matches!(effects.as_slice(), [SessionEffect::RestoreDraft(text), SessionEffect::ClosePermission] if text == "keep me")

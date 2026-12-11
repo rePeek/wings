@@ -3,6 +3,7 @@ mod client;
 mod controller;
 mod conversation;
 mod keys;
+mod provider;
 mod screen;
 mod session;
 

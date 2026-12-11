@@ -1,11 +1,16 @@
+use crate::provider::{DEVICE_CODE_METHOD, DeviceCode, DeviceCodeNotification, ProviderRequest};
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, Error};
+use agent_client_protocol::{
+    AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, Error, UntypedMessage,
+};
 use tokio::sync::oneshot;
 
 /// Application requests, not a second ACP protocol.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum AgentCommand {
-    New,
+    New {
+        provider: Option<String>,
+    },
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Session picker removed; ACP listing retained")
@@ -18,6 +23,7 @@ pub enum AgentCommand {
         text: String,
     },
     Cancel(String),
+    Providers(ProviderRequest),
     Disconnect,
 }
 
@@ -49,6 +55,7 @@ pub enum AgentEvent {
         message: String,
     },
     Disconnected,
+    DeviceCode(DeviceCode),
 }
 
 pub struct AgentClient {
@@ -89,11 +96,42 @@ impl AgentClient {
         }
     }
 }
+/// Commands are compared in tests; provider requests carry a reply channel.
+impl PartialEq for AgentCommand {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::New { provider: a }, Self::New { provider: b }) => a == b,
+            (Self::List, Self::List) => true,
+            (Self::Load(a), Self::Load(b)) => a == b,
+            (
+                Self::Prompt {
+                    session: a,
+                    text: b,
+                },
+                Self::Prompt {
+                    session: c,
+                    text: d,
+                },
+            ) => a == c && b == d,
+            (Self::Cancel(a), Self::Cancel(b)) => a == b,
+            (Self::Disconnect, Self::Disconnect) => true,
+            _ => false,
+        }
+    }
+}
 
 /// The local agent Wings talks to. Development uses the `goose` from PATH; a
 /// packaged build will point this at the bundled binary.
 fn agent() -> AcpAgent {
-    AcpAgent::new(AcpAgentConfig::new("goose").arg("acp"))
+    // Goose requires an absolute root; never fall back to the user's global config.
+    let root = std::env::current_dir()
+        .expect("resolve Wings project directory")
+        .join(".wings/goose");
+    let config = AcpAgentConfig::new("goose")
+        .arg("acp")
+        .env("GOOSE_PATH_ROOT", root.to_string_lossy().into_owned())
+        .env("GOOSE_DISABLE_KEYRING", "1");
+    AcpAgent::new(config)
 }
 
 /// Starts the ACP thread. No agent process is spawned until the window asks the
@@ -133,6 +171,7 @@ async fn connect(
 ) -> Result<(), Error> {
     let updates = tx.clone();
     let permissions = tx.clone();
+    let devices = tx.clone();
     Client
         .builder()
         .on_receive_notification(
@@ -141,6 +180,21 @@ async fn connect(
                     .send(AgentEvent::Update(notification))
                     .await
                     .map_err(Error::into_internal_error)
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        // Goose's provider sign-in code arrives as an extension notification.
+        .on_receive_notification(
+            async move |notification: UntypedMessage, _cx| {
+                if notification.method == DEVICE_CODE_METHOD
+                    && let Ok(notification) =
+                        serde_json::from_value::<DeviceCodeNotification>(notification.params)
+                {
+                    let _ = devices
+                        .send(AgentEvent::DeviceCode(notification.into_device_code()))
+                        .await;
+                }
+                Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
@@ -185,12 +239,14 @@ async fn serve(
             return Ok(());
         }
         let operation = match &command {
-            AgentCommand::New => AgentOperation::NewSession,
+            AgentCommand::New { .. } => AgentOperation::NewSession,
             AgentCommand::Load(_) => AgentOperation::LoadSession,
             AgentCommand::List => AgentOperation::ListSessions,
             AgentCommand::Cancel(_) => AgentOperation::Cancel,
             // Prompt failures are reported by Finished, not Error.
-            AgentCommand::Prompt { .. } | AgentCommand::Disconnect => AgentOperation::Connect,
+            AgentCommand::Prompt { .. } | AgentCommand::Disconnect | AgentCommand::Providers(_) => {
+                AgentOperation::Connect
+            }
         };
         if let Some(error) = dispatch(&connection, &cwd, &caps, command, &tx).await
             && tx
@@ -210,6 +266,16 @@ async fn serve(
     }
 }
 
+fn new_session(cwd: &std::path::Path, provider: Option<String>) -> NewSessionRequest {
+    let mut request = NewSessionRequest::new(cwd.to_path_buf());
+    if let Some(provider) = provider {
+        let mut meta = agent_client_protocol::schema::v1::Meta::new();
+        meta.insert("provider".to_owned(), serde_json::Value::String(provider));
+        request.meta = Some(meta);
+    }
+    request
+}
+
 fn unsupported(message: &str) -> Error {
     Error::invalid_params().data(message)
 }
@@ -226,6 +292,14 @@ async fn dispatch(
         AgentCommand::Cancel(id) => connection
             .send_notification(CancelNotification::new(SessionId::new(id)))
             .err(),
+        AgentCommand::Providers(request) => {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                let result = crate::provider::apply(&connection, request.action).await;
+                let _ = request.reply.send(result).await;
+            });
+            None
+        }
         AgentCommand::Prompt { session, text } => {
             let request = PromptRequest::new(SessionId::new(session.clone()), vec![text.into()]);
             let future = connection.send_request(request);
@@ -236,8 +310,8 @@ async fn dispatch(
             });
             None
         }
-        AgentCommand::New => match connection
-            .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+        AgentCommand::New { provider } => match connection
+            .send_request(new_session(cwd, provider))
             .block_task()
             .await
         {
@@ -422,9 +496,27 @@ mod tests {
 
     #[test]
     fn the_agent_is_the_goose_acp_subcommand() {
-        let config = AcpAgentConfig::new("goose").arg("acp");
+        let agent = super::agent();
+        let config = agent.config();
         assert_eq!(config.command().to_string_lossy(), "goose");
         assert_eq!(config.arguments(), ["acp".to_owned()]);
+        assert_eq!(
+            config.environment().get("GOOSE_PATH_ROOT"),
+            Some(
+                &std::env::current_dir()
+                    .unwrap()
+                    .join(".wings/goose")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert_eq!(
+            config
+                .environment()
+                .get("GOOSE_DISABLE_KEYRING")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[tokio::test]
@@ -438,6 +530,31 @@ mod tests {
                     .block_task()
                     .await?;
                 assert!(response.agent_info.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "spawns goose acp; reads the provider list over stdio"]
+    async fn goose_lists_providers_over_stdio() {
+        Client
+            .builder()
+            .connect_with(agent(), |connection: ConnectionTo<Agent>| async move {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let providers =
+                    crate::provider::apply(&connection, crate::provider::ProviderAction::List)
+                        .await
+                        .expect("providers are listed over ACP");
+                assert!(
+                    providers.iter().any(|provider| provider.id == "openai"),
+                    "the OpenAI provider is reported: {providers:?}"
+                );
+                assert!(providers.iter().any(|provider| provider.id == "claude-acp"));
                 Ok(())
             })
             .await

@@ -8857,6 +8857,8 @@ dependencies = [
  "agent-client-protocol",
  "async-channel",
  "gpui-kit",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
