@@ -110,14 +110,8 @@ impl Controller {
         if self.settings.is_some() {
             return;
         }
-        self.sync_provider(cx);
         let effects = self.session.send(text);
         self.apply_effects(effects, window, cx);
-    }
-    /// Tells the session which provider Goose should use for its next session.
-    fn sync_provider(&mut self, cx: &mut Context<Self>) {
-        let provider = self.models.read(cx).selected_provider();
-        self.session.set_provider(provider);
     }
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let effects = self.session.cancel();
@@ -127,7 +121,6 @@ impl Controller {
         if self.settings.is_some() {
             return;
         }
-        self.sync_provider(cx);
         let effects = self.session.new_session();
         self.apply_effects(effects, window, cx);
     }

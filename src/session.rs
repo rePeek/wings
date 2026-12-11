@@ -67,9 +67,6 @@ impl Session {
             active_permission: None,
         }
     }
-    pub(crate) fn set_provider(&mut self, provider: Option<String>) {
-        self.provider = provider;
-    }
     pub(crate) fn state(&self) -> SessionState {
         self.state
     }

@@ -17,6 +17,7 @@ pub(crate) struct Provider {
     pub(crate) available: bool,
     pub(crate) acp: bool,
     pub(crate) visible_in_setup: bool,
+    pub(crate) deprecated: bool,
     pub(crate) models: Vec<String>,
     pub(crate) default_model: String,
     pub(crate) config_keys: Vec<ConfigKey>,
@@ -30,19 +31,34 @@ pub(crate) struct ConfigKey {
     pub(crate) secret: bool,
     pub(crate) required: bool,
     pub(crate) placeholder: String,
+    pub(crate) oauth_flow: bool,
+    pub(crate) device_code_flow: bool,
 }
 
 impl Provider {
+    /// Models configures Goose's model services, not external agent runtimes.
+    pub(crate) fn visible_in_models(&self) -> bool {
+        self.visible_in_setup && !self.deprecated && !self.acp
+    }
+
+    /// API-key setup requires an editable secret; endpoint-only local services
+    /// are deliberately omitted until Models supports local configuration.
+    pub(crate) fn uses_api_key(&self) -> bool {
+        !self.needs_sign_in() && self.editable_keys().any(|key| key.secret)
+    }
+
     /// Fields a person can fill in. OAuth providers have none.
     pub(crate) fn editable_keys(&self) -> impl Iterator<Item = &ConfigKey> {
         self.config_keys
             .iter()
-            .filter(|key| !key.secret || key.required)
+            .filter(|key| !key.oauth_flow && !key.device_code_flow)
     }
 
     /// Goose signs this provider in through its own provider-owned flow.
     pub(crate) fn needs_sign_in(&self) -> bool {
-        self.acp || self.config_keys.is_empty()
+        self.config_keys
+            .iter()
+            .any(|key| key.oauth_flow || key.device_code_flow)
     }
 }
 
@@ -162,6 +178,8 @@ struct ProviderEntry {
     #[serde(default)]
     visible_in_setup: bool,
     #[serde(default)]
+    deprecated: bool,
+    #[serde(default)]
     default_model: String,
     #[serde(default)]
     config_keys: Vec<ProviderConfigKey>,
@@ -187,6 +205,10 @@ struct ProviderConfigKey {
     required: bool,
     #[serde(default)]
     placeholder: Option<String>,
+    #[serde(default)]
+    oauth_flow: bool,
+    #[serde(default)]
+    device_code_flow: bool,
 }
 
 impl From<ProviderEntry> for Provider {
@@ -199,6 +221,7 @@ impl From<ProviderEntry> for Provider {
             available: entry.available,
             acp: entry.acp,
             visible_in_setup: entry.visible_in_setup,
+            deprecated: entry.deprecated,
             models: entry.models.into_iter().map(|model| model.id).collect(),
             default_model: entry.default_model,
             config_keys: entry
@@ -210,6 +233,8 @@ impl From<ProviderEntry> for Provider {
                     secret: key.secret,
                     required: key.required,
                     placeholder: key.placeholder.unwrap_or_default(),
+                    oauth_flow: key.oauth_flow,
+                    device_code_flow: key.device_code_flow,
                 })
                 .collect(),
         }
@@ -310,13 +335,89 @@ mod tests {
     }
 
     #[test]
-    fn acp_providers_are_signed_in_rather_than_filled_in() {
-        let entry: ProviderEntry = serde_json::from_str(
-            r#"{"providerId": "claude-acp", "acp": true, "available": false, "configKeys": []}"#,
-        )
+    fn authentication_uses_metadata_not_acp_or_empty_fields() {
+        for json in [
+            r#"{"providerId":"claude-acp","acp":true}"#,
+            r#"{"providerId":"local","configKeys":[]}"#,
+        ] {
+            let provider = Provider::from(serde_json::from_str::<ProviderEntry>(json).unwrap());
+            assert!(!provider.needs_sign_in());
+        }
+        for flow in ["oauthFlow", "deviceCodeFlow"] {
+            let entry = serde_json::from_value::<ProviderEntry>(serde_json::json!({
+                "providerId": "subscription",
+                "configKeys": [{"name":"TOKEN", "secret":true, "required":true, flow:true}]
+            }))
+            .unwrap();
+            let provider = Provider::from(entry);
+            assert!(provider.needs_sign_in());
+            assert_eq!(provider.editable_keys().count(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::{Provider, ProviderEntry};
+
+    #[test]
+    fn models_only_lists_visible_non_deprecated_model_services() {
+        for (visible, deprecated, acp, expected) in [
+            (true, false, false, true),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+        ] {
+            for configured in [false, true] {
+                let entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+                    "providerId": "arbitrary-provider",
+                    "visibleInSetup": visible,
+                    "deprecated": deprecated,
+                    "acp": acp,
+                    "configured": configured,
+                }))
+                .unwrap();
+                assert_eq!(Provider::from(entry).visible_in_models(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn subscription_metadata_does_not_hide_native_model_services() {
+        let entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+            "providerId": "subscription",
+            "visibleInSetup": true,
+            "configKeys": [{"name": "TOKEN", "oauthFlow": true}],
+        }))
         .unwrap();
         let provider = Provider::from(entry);
+        assert!(provider.visible_in_models());
         assert!(provider.needs_sign_in());
-        assert_eq!(provider.editable_keys().count(), 0);
+    }
+
+    #[test]
+    fn api_key_group_excludes_subscriptions_and_endpoint_only_services() {
+        for (keys, expected) in [
+            (serde_json::json!([{ "name": "KEY", "secret": true }]), true),
+            (
+                serde_json::json!([{ "name": "TOKEN", "secret": true, "oauthFlow": true }]),
+                false,
+            ),
+            (
+                serde_json::json!([{ "name": "TOKEN", "secret": true, "deviceCodeFlow": true }]),
+                false,
+            ),
+            (
+                serde_json::json!([{ "name": "HOST", "secret": false }]),
+                false,
+            ),
+            (serde_json::json!([]), false),
+        ] {
+            let entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+                "providerId": "arbitrary", "configKeys": keys,
+            }))
+            .unwrap();
+            assert_eq!(Provider::from(entry).uses_api_key(), expected);
+        }
     }
 }

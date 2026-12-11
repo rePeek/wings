@@ -226,10 +226,14 @@ async fn serve(
     tx: async_channel::Sender<AgentEvent>,
     first: AgentCommand,
 ) -> Result<(), Error> {
-    let init = connection
-        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-        .block_task()
-        .await?;
+    let mut initialize = InitializeRequest::new(ProtocolVersion::V1);
+    let mut meta = Meta::new();
+    meta.insert(
+        "goose".into(),
+        serde_json::json!({"customNotifications": true}),
+    );
+    initialize.client_capabilities.meta = Some(meta);
+    let init = connection.send_request(initialize).block_task().await?;
     let caps = init.agent_capabilities;
     let cwd = std::env::current_dir().map_err(Error::into_internal_error)?;
 
