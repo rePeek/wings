@@ -1,7 +1,22 @@
 use super::chat::ChatScreen;
 use gpui_kit::*;
 
-/// Window container. It holds one viewer; the chat is the only viewer today.
-pub(crate) fn render(chat: Entity<ChatScreen>) -> impl IntoElement {
-    div().key_context("WingsApp").size_full().child(chat)
+/// Owns the main window's content layout.
+pub(crate) struct MainScreen {
+    chat: Entity<ChatScreen>,
+}
+
+impl MainScreen {
+    pub(crate) fn new(chat: Entity<ChatScreen>) -> Self {
+        Self { chat }
+    }
+}
+
+impl Render for MainScreen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("WingsApp")
+            .size_full()
+            .child(self.chat.clone())
+    }
 }

@@ -1,9 +1,10 @@
-mod app;
 mod appearance;
 mod client;
+mod controller;
 mod conversation;
 mod keys;
 mod screen;
+mod session;
 
 use gpui_kit::*;
 
@@ -22,7 +23,7 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            move |window, cx| cx.new(|cx| app::WingsApp::new(client, window, cx)),
+            move |window, cx| cx.new(|cx| controller::Controller::new(client, window, cx)),
         )
         .expect("Failed to open Wings window");
     });

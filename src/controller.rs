@@ -1,98 +1,36 @@
-use crate::client::{AgentClient, AgentCommand, AgentEvent, PendingPermission};
-use crate::conversation::{Conversation, RowKind};
+use crate::client::{AgentClient, AgentEvent};
 use crate::keys::{Dismiss, NewSession, OpenSettings};
 use crate::screen::chat::{ChatEvent, ChatScreen};
-use crate::screen::main;
+use crate::screen::main::MainScreen;
 use crate::screen::permission::{PermissionDialog, PermissionEvent};
 use crate::screen::settings::SettingsScreen;
-use agent_client_protocol::schema::v1::SessionId;
+use crate::session::{Session, SessionEffect};
 use gpui_kit::{component::WindowExt, *};
-use std::collections::VecDeque;
-
-/// Connection and turn state. One active session, one running turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AppState {
-    Disconnected,
-    Idle,
-    CreatingSession,
-    LoadingSession,
-    Prompting,
-}
-
-impl AppState {
-    pub(crate) fn is_busy(self) -> bool {
-        matches!(self, Self::Prompting)
-    }
-
-    /// The composer accepts a prompt only when no operation is already running.
-    fn is_ready(self) -> bool {
-        matches!(self, Self::Idle | Self::Disconnected)
-    }
-
-    fn hint_while_working(self) -> Option<&'static str> {
-        match self {
-            Self::CreatingSession => Some("Starting the agent…"),
-            Self::LoadingSession => Some("Loading the session…"),
-            Self::Prompting => Some("Generating…"),
-            Self::Idle | Self::Disconnected => None,
-        }
-    }
-}
-
-/// Notifications for a session being loaded arrive before `session/load`
-/// completes, so they are collected here until the load succeeds.
-struct LoadingSession {
-    id: SessionId,
-    conversation: Conversation,
-}
-
-/// Coordinates the window: owns agent state and screen lifecycles, not ACP details.
-pub struct WingsApp {
-    commands: async_channel::Sender<AgentCommand>,
-
-    state: AppState,
-    session: Option<SessionId>,
-    conversation: Conversation,
-    loading: Option<LoadingSession>,
-    /// Text accepted before a session existed; sent once the session arrives.
-    pending_prompt: Option<String>,
-    error: Option<String>,
-
+/// Routes application events and owns UI lifecycles; Session owns business state.
+pub struct Controller {
+    session: Session,
+    main: Entity<MainScreen>,
     chat: Entity<ChatScreen>,
     settings: Option<Entity<SettingsScreen>>,
     dialog: Option<Entity<PermissionDialog>>,
     dialog_subscription: Option<Subscription>,
-    pending_permissions: VecDeque<PendingPermission>,
-    active_permission: Option<PendingPermission>,
 
     _chat_subscription: Subscription,
     _updates: Task<()>,
     _quit: Subscription,
 }
 
-impl WingsApp {
+impl Controller {
     pub fn new(client: AgentClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chat = cx.new(|cx| ChatScreen::new(window, cx));
-        let chat_subscription = cx.subscribe_in(&chat, window, |this, _, event, window, cx| {
-            match event {
+        let chat_subscription =
+            cx.subscribe_in(&chat, window, |this, _, event, window, cx| match event {
                 ChatEvent::Send(text) => this.send_prompt(text.clone(), window, cx),
-                ChatEvent::Cancel => this.cancel(cx),
-            }
-            this.refresh(cx);
-        });
+                ChatEvent::Cancel => this.cancel(window, cx),
+            });
 
         let quit = cx.on_app_quit(move |this: &mut Self, _| {
-            this.active_permission = None;
-            this.pending_permissions.clear();
-            // Let a running turn stop cleanly before the connection closes.
-            if this.state.is_busy()
-                && let Some(session) = this.session.clone()
-            {
-                let _ = this
-                    .commands
-                    .send_blocking(AgentCommand::Cancel(session.0.to_string()));
-            }
-            let _ = this.commands.send_blocking(AgentCommand::Disconnect);
+            this.session.shutdown();
             let done = client.closed.clone();
             async move {
                 let _ = done.recv().await;
@@ -103,8 +41,6 @@ impl WingsApp {
             while let Ok(event) = client.events.recv().await {
                 let updated = owner.update_in(cx, |this, window, cx| {
                     this.receive(event, window, cx);
-                    this.refresh(cx);
-                    cx.notify();
                 });
                 if updated.is_err() {
                     return;
@@ -112,25 +48,16 @@ impl WingsApp {
             }
             let _ = owner.update_in(cx, |this, window, cx| {
                 this.receive(AgentEvent::Disconnected, window, cx);
-                this.refresh(cx);
-                cx.notify();
             });
         });
 
         let mut app = Self {
-            commands: client.commands,
-            state: AppState::Idle,
-            session: None,
-            conversation: Conversation::new(),
-            loading: None,
-            pending_prompt: None,
-            error: None,
+            session: Session::new(client.commands),
+            main: cx.new(|_| MainScreen::new(chat.clone())),
             chat,
             settings: None,
             dialog: None,
             dialog_subscription: None,
-            pending_permissions: VecDeque::new(),
-            active_permission: None,
             _chat_subscription: chat_subscription,
             _updates: task,
             _quit: quit,
@@ -140,120 +67,71 @@ impl WingsApp {
         app
     }
 
-    fn receive(&mut self, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            AgentEvent::Loading(id) => {
-                self.loading = Some(LoadingSession {
-                    id: SessionId::new(id),
-                    conversation: Conversation::new(),
-                });
-                self.state = AppState::LoadingSession;
-            }
-            AgentEvent::Loaded(id) => {
-                let id = SessionId::new(id);
-                // A loaded session keeps the history streamed during the load;
-                // a new session starts from an empty transcript.
-                let conversation = match self.loading.take() {
-                    Some(loading) if loading.id == id => loading.conversation,
-                    _ => Conversation::new(),
-                };
-                self.session = Some(id.clone());
-                self.conversation = conversation;
-                self.error = None;
-                self.state = AppState::Idle;
-                // The text typed before the session existed is sent now.
-                if let Some(text) = self.pending_prompt.take() {
-                    self.prompt(id, text, window, cx);
-                }
-            }
-            AgentEvent::Update(notification) => {
-                if let Some(loading) = self.loading.as_mut()
-                    && loading.id == notification.session_id
-                {
-                    loading.conversation.apply(notification.update);
-                    return;
-                }
-                if self.session.as_ref() == Some(&notification.session_id) {
-                    self.conversation.apply(notification.update);
-                }
-            }
-            AgentEvent::Sessions(_) => {}
-            AgentEvent::Permission(permission) => {
-                self.pending_permissions.push_back(permission);
-                self.show_next_permission(window, cx);
-            }
-            AgentEvent::Finished(id, result) => {
-                if self.session.as_ref() == Some(&SessionId::new(id)) {
-                    self.state = AppState::Idle;
-                    match result {
-                        Err(error) => self.error = Some(error.to_string()),
-                        Ok(response)
-                            if response.stop_reason
-                                == agent_client_protocol::schema::v1::StopReason::Cancelled =>
-                        {
-                            let replied = self
-                                .conversation
-                                .rows
-                                .last()
-                                .is_some_and(|row| row.kind != RowKind::User);
-                            self.conversation
-                                .push(RowKind::Stopped { replied }, String::new());
-                        }
-                        Ok(_) => {}
+    fn apply_effects(
+        &mut self,
+        effects: Vec<SessionEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects {
+            match effect {
+                SessionEffect::ClearDraft => self
+                    .chat
+                    .update(cx, |chat, cx| chat.clear_input(window, cx)),
+                SessionEffect::RestoreDraft(text) => self
+                    .chat
+                    .update(cx, |chat, cx| chat.set_input(&text, window, cx)),
+                SessionEffect::ShowPermission => self.show_next_permission(window, cx),
+                SessionEffect::ClosePermission => {
+                    if self.dialog.take().is_some() {
+                        self.dialog_subscription = None;
+                        window.close_dialog(cx);
                     }
                 }
             }
-            AgentEvent::Error(error) => {
-                // A failed load keeps the previous conversation; a failed turn stays visible.
-                if self.state == AppState::LoadingSession {
-                    self.loading = None;
-                }
-                self.error = Some(error);
-                // A draft accepted for a session that never arrived returns to the composer.
-                self.restore_draft(window, cx);
-                self.state = AppState::Idle;
-            }
-            AgentEvent::Disconnected => {
-                self.state = AppState::Disconnected;
-                // The transcript stays readable; the next message starts a new session.
-                self.session = None;
-                self.pending_prompt = None;
-                self.loading = None;
-                self.active_permission = None;
-                self.pending_permissions.clear();
-                if self.dialog.take().is_some() {
-                    self.dialog_subscription = None;
-                    window.close_dialog(cx);
-                }
-            }
         }
+        self.refresh(cx);
+        cx.notify();
     }
-
-    fn command(&mut self, command: AgentCommand) -> bool {
-        if self.commands.send_blocking(command).is_ok() {
-            return true;
+    fn receive(&mut self, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let effects = self.session.receive(event);
+        self.apply_effects(effects, window, cx);
+    }
+    fn send_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
         }
-        self.state = AppState::Disconnected;
-        false
+        let effects = self.session.send(text);
+        self.apply_effects(effects, window, cx);
     }
-
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let effects = self.session.cancel();
+        self.apply_effects(effects, window, cx);
+    }
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
+        let effects = self.session.new_session();
+        self.apply_effects(effects, window, cx);
+    }
     /// Mirrors authoritative application state into the conversation screen.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let busy = self.state.is_busy();
+        let busy = self.session.state().is_busy();
         // A disconnected window still accepts a draft: sending reconnects.
-        let enabled = self.state.is_ready();
-        let notice = self.error.clone().map(Into::into);
-        let hint = match self.state.hint_while_working() {
+        let enabled = self.session.state().is_ready();
+        let notice = self.session.error().map(str::to_owned).map(Into::into);
+        let hint = match self.session.state().hint_while_working() {
             Some(hint) => Some(hint),
-            None if self.state == AppState::Disconnected => {
+            None if self.session.state() == crate::session::SessionState::Disconnected => {
                 Some("Disconnected · press Enter to reconnect")
             }
-            None if self.session.is_none() => Some("Ask anything to start a session"),
+            None if self.session.id().is_none() => Some("Ask anything to start a session"),
             None => None,
         }
-        .filter(|_| self.conversation.rows.is_empty());
+        .filter(|_| self.session.conversation().rows.is_empty());
         self.chat.update(cx, |chat, cx| {
-            chat.sync(&self.conversation.rows, cx);
+            chat.sync(&self.session.conversation().rows, cx);
             chat.set_state(
                 crate::screen::chat::ChatState {
                     busy,
@@ -266,107 +144,21 @@ impl WingsApp {
         });
     }
 
-    /// Accepts a draft. Nothing is spawned until the first message arrives, so this
-    /// starts the agent (and a session) on demand.
-    fn send_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.is_ready() || self.settings.is_some() || text.trim().is_empty() {
-            return;
-        }
-        self.error = None;
-        self.chat
-            .update(cx, |chat, cx| chat.clear_input(window, cx));
-        match self.session.clone() {
-            Some(session) => self.prompt(session, text, window, cx),
-            None => {
-                if self.command(AgentCommand::New) {
-                    self.pending_prompt = Some(text);
-                    self.state = AppState::CreatingSession;
-                } else {
-                    self.restore_draft(window, cx);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn prompt(
-        &mut self,
-        session: SessionId,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let command = AgentCommand::Prompt {
-            session: session.0.to_string(),
-            text: text.clone(),
-        };
-        if !self.command(command) {
-            self.restore_draft(window, cx);
-            return;
-        }
-        self.conversation.push_user(text);
-        self.state = AppState::Prompting;
-        cx.notify();
-    }
-
-    /// An accepted draft that could not be delivered goes back to the composer.
-    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.pending_prompt.take() {
-            self.chat
-                .update(cx, |chat, cx| chat.set_input(&text, window, cx));
-        }
-    }
-
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_busy() {
-            return;
-        }
-        if let Some(session) = self.session.clone() {
-            self.command(AgentCommand::Cancel(session.0.to_string()));
-        }
-        self.active_permission = None;
-        self.pending_permissions.clear();
-        cx.notify();
-    }
-
-    fn new_session(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_ready() || self.settings.is_some() {
-            return;
-        }
-        if self.command(AgentCommand::New) {
-            self.error = None;
-            self.state = AppState::CreatingSession;
-        }
-        cx.notify();
-    }
-
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep one application overlay active; permission requests take priority.
-        if !self.state.is_ready() || self.settings.is_some() || self.dialog.is_some() {
+        if !self.session.state().is_ready() || self.settings.is_some() || self.dialog.is_some() {
             return;
         }
 
         let settings = cx.new(|_| SettingsScreen::new());
-        let body = settings.clone();
         let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let body = body.clone();
-            let weak = weak.clone();
-            dialog
-                .title("Settings")
-                .width(px(640.))
-                .centered()
-                .content(move |content, _, _| content.child(body.clone()))
-                .on_cancel(move |_, _, cx| {
-                    // The dialog host performs the actual close.
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.settings = None;
-                            cx.notify();
-                        });
-                    }
-                    true
-                })
+        SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
+            if let Some(owner) = weak.upgrade() {
+                owner.update(cx, |this, cx| {
+                    this.settings = None;
+                    cx.notify();
+                });
+            }
         });
         self.settings = Some(settings);
         cx.notify();
@@ -383,46 +175,28 @@ impl WingsApp {
         if self.dialog.is_some() {
             return;
         }
-        while let Some(permission) = self.pending_permissions.pop_front() {
-            if self.session.as_ref().map(SessionId::to_string).as_deref()
-                != Some(permission.session())
-            {
-                permission.select(None);
-                continue;
-            }
+        if let Some(permission) = self.session.permission() {
+            let description = permission.description().to_owned();
+            let options = permission.options();
             self.close_settings(window, cx);
-            let dialog = cx.new(|_| {
-                PermissionDialog::new(permission.description().into(), permission.options())
-            });
+            let dialog = cx.new(|_| PermissionDialog::new(description.into(), options));
             self.dialog_subscription =
                 Some(
                     cx.subscribe_in(&dialog, window, |this, _, event, window, cx| {
                         let selection = match event {
-                            PermissionEvent::Select(id) => Some(Some(id.clone())),
-                            PermissionEvent::Cancel => Some(None),
+                            PermissionEvent::Select(id) => Some(id.clone()),
+                            PermissionEvent::Cancel => None,
                         };
-                        if let Some(selection) = selection {
-                            this.resolve_permission(selection, window, cx);
-                        }
+                        this.resolve_permission(selection, window, cx);
                     }),
                 );
-            let body = dialog.clone();
             let weak = cx.entity().downgrade();
-            window.open_dialog(cx, move |d, _, _| {
-                let body = body.clone();
-                let weak = weak.clone();
-                d.title("Agent permission")
-                    .content(move |content, _, _| content.child(body.clone()))
-                    .on_cancel(move |_, window, cx| {
-                        if let Some(app) = weak.upgrade() {
-                            app.update(cx, |app, cx| app.resolve_permission(None, window, cx));
-                        }
-                        true
-                    })
+            PermissionDialog::open(dialog.clone(), window, cx, move |window, cx| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.update(cx, |this, cx| this.resolve_permission(None, window, cx));
+                }
             });
             self.dialog = Some(dialog);
-            self.active_permission = Some(permission);
-            return;
         }
     }
 
@@ -432,14 +206,8 @@ impl WingsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(permission) = self.active_permission.take() {
-            permission.select(selection.as_deref());
-        }
-        self.dialog = None;
-        self.dialog_subscription = None;
-        window.close_dialog(cx);
-        self.show_next_permission(window, cx);
-        cx.notify();
+        let effects = self.session.resolve_permission(selection);
+        self.apply_effects(effects, window, cx);
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,27 +220,28 @@ impl WingsApp {
             self.close_settings(window, cx);
             return;
         }
-        self.cancel(cx);
+        self.cancel(window, cx);
     }
 }
 
-impl Render for WingsApp {
+impl Render for Controller {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
-            .on_action(cx.listener(|this, _: &NewSession, _window, cx| this.new_session(cx)))
+            .on_action(cx.listener(|this, _: &NewSession, window, cx| this.new_session(window, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
-            .child(main::render(self.chat.clone()))
+            .child(self.main.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, WingsApp};
+    use super::Controller;
     use crate::client::{AgentClient, AgentCommand, AgentEvent, fixtures};
+    use crate::session::SessionState as AppState;
     use agent_client_protocol::schema::v1::{
         ContentChunk, SessionId, SessionNotification, SessionUpdate,
     };
@@ -481,7 +250,7 @@ mod tests {
 
     struct Harness {
         handle: AnyWindowHandle,
-        app: Entity<WingsApp>,
+        app: Entity<Controller>,
         commands: async_channel::Receiver<AgentCommand>,
         events: async_channel::Sender<AgentEvent>,
     }
@@ -502,7 +271,7 @@ mod tests {
         let (handle, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                    cx.new(|cx| WingsApp::new(client, window, cx))
+                    cx.new(|cx| Controller::new(client, window, cx))
                 })
             })
             .unwrap();
@@ -534,11 +303,11 @@ mod tests {
         }
 
         fn state(&self, cx: &mut TestAppContext) -> AppState {
-            cx.update(|cx| self.app.read(cx).state)
+            cx.update(|cx| self.app.read(cx).session.state())
         }
 
         fn rows(&self, cx: &mut TestAppContext) -> Vec<crate::conversation::Row> {
-            cx.update(|cx| self.app.read(cx).conversation.rows.clone())
+            cx.update(|cx| self.app.read(cx).session.conversation().rows.clone())
         }
 
         fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
@@ -730,7 +499,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "current answer");
         assert_eq!(
-            cx.update(|cx| harness.app.read(cx).session.clone()),
+            cx.update(|cx| harness.app.read(cx).session.id().cloned()),
             Some(SessionId::new("session"))
         );
     }
@@ -750,7 +519,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "loaded history");
         assert_eq!(
-            cx.update(|cx| harness.app.read(cx).session.clone()),
+            cx.update(|cx| harness.app.read(cx).session.id().cloned()),
             Some(SessionId::new("session-b"))
         );
     }
@@ -758,15 +527,16 @@ mod tests {
 
 #[cfg(test)]
 mod lazy_tests {
-    use super::{AppState, WingsApp};
+    use super::Controller;
     use crate::client::{AgentClient, AgentCommand, AgentEvent};
+    use crate::session::SessionState as AppState;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
     use std::time::Duration;
 
     struct Harness {
         handle: gpui_kit::AnyWindowHandle,
-        app: Entity<WingsApp>,
+        app: Entity<Controller>,
         commands: async_channel::Receiver<AgentCommand>,
         events: async_channel::Sender<AgentEvent>,
     }
@@ -787,7 +557,7 @@ mod lazy_tests {
         let (handle, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                    cx.new(|cx| WingsApp::new(client, window, cx))
+                    cx.new(|cx| Controller::new(client, window, cx))
                 })
             })
             .unwrap();
@@ -812,7 +582,7 @@ mod lazy_tests {
         }
 
         fn state(&self, cx: &mut TestAppContext) -> AppState {
-            cx.update(|cx| self.app.read(cx).state)
+            cx.update(|cx| self.app.read(cx).session.state())
         }
 
         fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
@@ -832,7 +602,7 @@ mod lazy_tests {
             .unwrap();
         assert_eq!(harness.state(cx), AppState::Idle);
         assert!(harness.commands.try_recv().is_err());
-        assert!(cx.update(|cx| harness.app.read(cx).session.is_none()));
+        assert!(cx.update(|cx| harness.app.read(cx).session.id().is_none()));
     }
 
     #[gpui_kit::test]

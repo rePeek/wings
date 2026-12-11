@@ -65,3 +65,27 @@ impl Render for SettingsScreen {
         )
     }
 }
+
+impl SettingsScreen {
+    pub(crate) fn open(
+        body: Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+        on_cancel: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    ) {
+        use gpui_kit::component::WindowExt;
+        window.open_dialog(cx, move |dialog, _, _| {
+            let body = body.clone();
+            let on_cancel = on_cancel.clone();
+            dialog
+                .title("Settings")
+                .width(px(640.))
+                .centered()
+                .content(move |content, _, _| content.child(body.clone()))
+                .on_cancel(move |_, window, cx| {
+                    on_cancel(window, cx);
+                    true
+                })
+        });
+    }
+}
