@@ -2,7 +2,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, ThemeMode,
         radio::RadioGroup,
-        setting::{SettingGroup, SettingItem, SettingPage, Settings},
+        setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     },
     *,
 };
@@ -26,36 +26,39 @@ impl Render for SettingsScreen {
             .description("Changes apply immediately for this run.")
             .group(
                 SettingGroup::new()
-                    .title("Theme")
-                    .item(SettingItem::render(|_, _, cx| {
-                        RadioGroup::horizontal("settings-theme")
-                            .children(["Light", "Dark"])
-                            .selected_index(Some(usize::from(cx.theme().mode == ThemeMode::Dark)))
-                            .on_change(|ix, window, cx| {
-                                crate::appearance::set_mode(
-                                    [ThemeMode::Light, ThemeMode::Dark][*ix],
-                                    window,
-                                    cx,
-                                );
-                            })
-                    })),
-            )
-            .group(
-                SettingGroup::new()
-                    .title("Font size")
-                    .item(SettingItem::render(|_, _, cx| {
-                        let sizes = [14., 16., 18.];
-                        RadioGroup::horizontal("settings-font")
-                            .children(["14", "16", "18"])
-                            .selected_index(
-                                sizes
-                                    .iter()
-                                    .position(|size| cx.theme().font_size == px(*size)),
-                            )
-                            .on_change(move |ix, _, cx| {
-                                crate::appearance::set_font_size(px(sizes[*ix]), cx)
-                            })
-                    })),
+                    .item(SettingItem::new(
+                        "Theme",
+                        SettingField::render(|_, _, cx| {
+                            RadioGroup::horizontal("settings-theme")
+                                .children(["Light", "Dark"])
+                                .selected_index(Some(usize::from(
+                                    cx.theme().mode == ThemeMode::Dark,
+                                )))
+                                .on_change(|ix, window, cx| {
+                                    crate::appearance::set_mode(
+                                        [ThemeMode::Light, ThemeMode::Dark][*ix],
+                                        window,
+                                        cx,
+                                    );
+                                })
+                        }),
+                    ))
+                    .item(SettingItem::new(
+                        "Font size",
+                        SettingField::render(|_, _, cx| {
+                            let sizes = [14., 16., 18.];
+                            RadioGroup::horizontal("settings-font")
+                                .children(["14", "16", "18"])
+                                .selected_index(
+                                    sizes
+                                        .iter()
+                                        .position(|size| cx.theme().font_size == px(*size)),
+                                )
+                                .on_change(move |ix, _, cx| {
+                                    crate::appearance::set_font_size(px(sizes[*ix]), cx)
+                                })
+                        }),
+                    )),
             );
         div().w_full().h(rems(30.)).child(
             Settings::new("wings-settings")
