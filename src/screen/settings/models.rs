@@ -2,13 +2,14 @@
 //! lists them and sends configuration requests over ACP.
 
 use crate::client::AgentCommand;
-use crate::provider::{DeviceCode, Provider, ProviderAction, ProviderRequest};
+use crate::provider::{Defaults, DeviceCode, Provider, ProviderAction, ProviderRequest};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         setting::{SettingGroup, SettingItem, SettingPage},
     },
     *,
@@ -36,6 +37,7 @@ impl RequestState {
 pub(crate) struct ModelsState {
     commands: async_channel::Sender<AgentCommand>,
     providers: Vec<Provider>,
+    defaults: Defaults,
     expanded: Option<String>,
     device_code: Option<DeviceCode>,
     state: RequestState,
@@ -47,6 +49,7 @@ impl ModelsState {
         Self {
             commands,
             providers: Vec::new(),
+            defaults: Defaults::default(),
             expanded: None,
             device_code: None,
             state: RequestState::Idle,
@@ -115,7 +118,10 @@ impl ModelsState {
                 this.state = RequestState::Idle;
                 this.device_code = None;
                 match result {
-                    Ok(providers) => this.providers = providers,
+                    Ok(setup) => {
+                        this.providers = setup.providers;
+                        this.defaults = setup.defaults;
+                    }
                     Err(error) => this.error = Some(error.into()),
                 }
                 cx.notify();
@@ -159,7 +165,8 @@ impl ModelsState {
                 api = api.item(self.api_provider_item(provider, expanded, cx));
             }
         }
-        let mut page = SettingPage::new("Models");
+        let mut page = SettingPage::new("Models")
+            .group(content_group("Default Model").item(self.defaults_item(cx)));
         if let Some(error) = &self.error {
             page = page.description(error.clone());
         } else if self.state.is_busy() {
@@ -184,6 +191,115 @@ impl ModelsState {
             );
         }
         page
+    }
+
+    fn defaults_item(&self, cx: &mut Context<Self>) -> SettingItem {
+        let mut providers: Vec<_> = self
+            .providers
+            .iter()
+            .filter(|p| {
+                p.visible_in_models() && p.configured && (p.needs_sign_in() || p.uses_api_key())
+            })
+            .collect();
+        providers.sort_by_key(|p| p.name.to_lowercase());
+        let selected = self
+            .providers
+            .iter()
+            .find(|p| Some(&p.id) == self.defaults.provider_id.as_ref());
+        let provider_label = selected
+            .map(|p| p.name.clone())
+            .or(self.defaults.provider_id.clone())
+            .unwrap_or_else(|| "Choose provider".into());
+        let model_label = self
+            .defaults
+            .model_id
+            .clone()
+            .unwrap_or_else(|| "Choose model".into());
+        let provider_options: Vec<_> = providers
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    ProviderAction::SetDefault {
+                        provider: p.id.clone(),
+                        model: (!p.default_model.is_empty()).then(|| p.default_model.clone()),
+                    },
+                )
+            })
+            .collect();
+        let mut model_options = Vec::new();
+        if let Some(p) = selected {
+            model_options.extend(p.models.iter().map(|m| {
+                (
+                    m.id.clone(),
+                    ProviderAction::SetDefault {
+                        provider: p.id.clone(),
+                        model: Some(m.id.clone()),
+                    },
+                )
+            }));
+        }
+        let state = cx.entity();
+        let busy = self.state.is_busy();
+        SettingItem::render(move |_, _, cx| {
+            let picker =
+                |id: &'static str, label: String, options: Vec<(String, ProviderAction)>| {
+                    let state = state.clone();
+                    Button::new(id)
+                        .label(label)
+                        .icon(IconName::ChevronDown)
+                        .disabled(busy || options.is_empty())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (label, action) in &options {
+                                let state = state.clone();
+                                let action = action.clone();
+                                menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                    move |_, _, cx| {
+                                        state.update(cx, |state, cx| state.run(action.clone(), cx));
+                                    },
+                                ));
+                            }
+                            menu
+                        })
+                };
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child("Provider")
+                        .child(picker(
+                            "default-provider",
+                            provider_label.clone(),
+                            provider_options.clone(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child("Model")
+                        .child(picker(
+                            "default-model",
+                            model_label.clone(),
+                            model_options.clone(),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Changes apply to new chats."),
+                )
+        })
+        .keywords(["Default Model", "Provider", "Model"])
     }
 
     fn subscription_item(&self, provider: Provider, cx: &mut Context<Self>) -> SettingItem {
@@ -460,6 +576,95 @@ mod tests {
         state.read_with(cx, |state, _| {
             assert!(!state.state.is_busy());
             assert!(state.device_code.is_none());
+            assert!(state.error.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn default_provider_is_explicit_and_only_updates_after_goose_saves(cx: &mut TestAppContext) {
+        use crate::provider::{Defaults, Provider, ProviderAction, ProviderSetup};
+        use crate::screen::settings::SettingsScreen;
+        use gpui_kit::WindowOptions;
+        use gpui_kit::test::TestWindowExt;
+        cx.update(gpui_kit::init);
+        let (commands, requests) = async_channel::unbounded();
+        let models = cx.new(|_| ModelsState::new(commands));
+        models.update(cx, |state, _| {
+            state.providers.push(
+                serde_json::from_value::<Provider>(serde_json::json!({
+                    "providerId":"chatgpt_codex", "providerName":"ChatGPT Codex",
+                    "configured":true, "visibleInSetup":true,
+                    "defaultModel":"gpt-5.5",
+                    "configKeys":[{"name":"TOKEN", "oauthFlow":true}],
+                    "models":[{"id":"gpt-5.5"}]
+                }))
+                .unwrap(),
+            );
+        });
+        assert!(
+            requests.try_recv().is_err(),
+            "one configured provider must not auto-select"
+        );
+        let (handle, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    cx.new(|cx| SettingsScreen::new(models.clone(), cx))
+                })
+            })
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("default-provider", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let AgentCommand::Providers(request) =
+            requests.try_recv().expect("selection requests Goose save")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            request.action,
+            ProviderAction::SetDefault {
+                provider: "chatgpt_codex".into(),
+                model: Some("gpt-5.5".into())
+            }
+        );
+        assert!(models.read_with(cx, |state, _| state.defaults.provider_id.is_none()));
+        let providers = models.read_with(cx, |state, _| state.providers.clone());
+        request
+            .reply
+            .send_blocking(Ok(ProviderSetup {
+                providers,
+                defaults: Defaults {
+                    provider_id: Some("chatgpt_codex".into()),
+                    model_id: Some("gpt-5.5".into()),
+                },
+            }))
+            .unwrap();
+        cx.run_until_parked();
+        models.update(cx, |state, cx| {
+            assert_eq!(state.defaults.model_id.as_deref(), Some("gpt-5.5"));
+            state.run(
+                ProviderAction::SetDefault {
+                    provider: "chatgpt_codex".into(),
+                    model: Some("bad-model".into()),
+                },
+                cx,
+            );
+        });
+        let AgentCommand::Providers(request) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        request
+            .reply
+            .send_blocking(Err("Cannot save model".into()))
+            .unwrap();
+        cx.run_until_parked();
+        models.read_with(cx, |state, _| {
+            assert_eq!(state.defaults.model_id.as_deref(), Some("gpt-5.5"));
             assert!(state.error.is_some());
         });
     }

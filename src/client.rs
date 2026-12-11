@@ -539,7 +539,8 @@ mod tests {
                 let providers =
                     crate::provider::apply(&connection, crate::provider::ProviderAction::List)
                         .await
-                        .expect("providers are listed over ACP");
+                        .expect("providers are listed over ACP")
+                        .providers;
                 assert!(
                     providers.iter().any(|provider| provider.id == "openai"),
                     "the OpenAI provider is reported: {providers:?}"

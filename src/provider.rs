@@ -21,6 +21,7 @@ pub(crate) struct Provider {
     pub(crate) visible_in_setup: bool,
     pub(crate) deprecated: bool,
     pub(crate) models: Vec<ProviderModel>,
+    pub(crate) default_model: String,
     pub(crate) config_keys: Vec<ConfigKey>,
 }
 
@@ -77,9 +78,19 @@ pub(crate) enum ProviderAction {
     Remove {
         provider: String,
     },
+    SetDefault {
+        provider: String,
+        model: Option<String>,
+    },
 }
 
-pub(crate) type ProviderResult = Result<Vec<Provider>, String>;
+#[derive(Debug)]
+pub(crate) struct ProviderSetup {
+    pub(crate) providers: Vec<Provider>,
+    pub(crate) defaults: Defaults,
+}
+
+pub(crate) type ProviderResult = Result<ProviderSetup, String>;
 
 impl std::fmt::Debug for ProviderAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,6 +103,11 @@ impl std::fmt::Debug for ProviderAction {
             Self::List => f.write_str("List"),
             Self::SignIn { provider } => f.debug_tuple("SignIn").field(provider).finish(),
             Self::Remove { provider } => f.debug_tuple("Remove").field(provider).finish(),
+            Self::SetDefault { provider, model } => f
+                .debug_tuple("SetDefault")
+                .field(provider)
+                .field(model)
+                .finish(),
         }
     }
 }
@@ -156,6 +172,16 @@ pub(crate) async fn apply(
                 .await
                 .map_err(|error| error.to_string())?;
         }
+        ProviderAction::SetDefault { provider, model } => {
+            connection
+                .send_request(DefaultsSaveRequest {
+                    provider_id: provider,
+                    model_id: model,
+                })
+                .block_task()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
     }
 
     let response = connection
@@ -163,7 +189,15 @@ pub(crate) async fn apply(
         .block_task()
         .await
         .map_err(|error| error.to_string())?;
-    Ok(response.entries)
+    let defaults = connection
+        .send_request(DefaultsReadRequest {})
+        .block_task()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(ProviderSetup {
+        providers: response.entries,
+        defaults,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcRequest)]
@@ -229,6 +263,26 @@ struct ProviderConfigChangeResponse {
 }
 
 pub(crate) const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
+
+/// Goose owns and persists these defaults; Wings only displays its response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Defaults {
+    pub(crate) provider_id: Option<String>,
+    pub(crate) model_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_goose/unstable/defaults/read", response = Defaults)]
+struct DefaultsReadRequest {}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_goose/unstable/defaults/save", response = Defaults)]
+#[serde(rename_all = "camelCase")]
+struct DefaultsSaveRequest {
+    provider_id: String,
+    model_id: Option<String>,
+}
 
 #[cfg(test)]
 mod tests {
