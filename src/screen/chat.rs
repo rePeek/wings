@@ -1,5 +1,6 @@
 use super::message::{self, MessageView};
 use crate::conversation::Row;
+use crate::session::SessionState;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
@@ -19,13 +20,12 @@ pub(crate) enum ChatEvent {
     Cancel,
 }
 
-/// What the app wants the conversation screen to show right now.
+/// Business state supplied by the controller; presentation is derived here.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChatState {
-    pub(crate) busy: bool,
-    pub(crate) enabled: bool,
-    pub(crate) notice: Option<SharedString>,
-    /// Shown in the middle of an empty transcript, e.g. while connecting.
-    pub(crate) hint: Option<SharedString>,
+    pub(crate) state: SessionState,
+    pub(crate) has_session: bool,
+    pub(crate) error: Option<SharedString>,
 }
 
 /// Conversation screen: transcript list plus composer. It never talks to the agent.
@@ -33,10 +33,7 @@ pub(crate) struct ChatScreen {
     input: Entity<TextareaState>,
     rows: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
-    busy: bool,
-    enabled: bool,
-    notice: Option<SharedString>,
-    hint: Option<SharedString>,
+    state: ChatState,
     _input: Subscription,
 }
 
@@ -60,28 +57,33 @@ impl ChatScreen {
             input,
             rows: Rc::new(Vec::new()),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
-            busy: false,
-            enabled: false,
-            notice: None,
-            hint: None,
+            state: ChatState {
+                state: SessionState::Idle,
+                has_session: false,
+                error: None,
+            },
             _input: subscription,
         }
     }
 
-    /// Mirrors application state into the screen; the app owns the only busy source.
     pub(crate) fn set_state(&mut self, state: ChatState, cx: &mut Context<Self>) {
-        if self.busy == state.busy
-            && self.enabled == state.enabled
-            && self.notice == state.notice
-            && self.hint == state.hint
-        {
-            return;
+        if self.state != state {
+            self.state = state;
+            cx.notify();
         }
-        self.busy = state.busy;
-        self.enabled = state.enabled;
-        self.notice = state.notice;
-        self.hint = state.hint;
-        cx.notify();
+    }
+
+    fn hint(&self) -> Option<&'static str> {
+        match self.state.state {
+            SessionState::CreatingSession => Some("Starting the agent…"),
+            SessionState::LoadingSession => Some("Loading the session…"),
+            SessionState::Prompting => Some("Generating…"),
+            SessionState::Disconnected => Some("Disconnected · press Enter to reconnect"),
+            SessionState::Idle if !self.state.has_session => {
+                Some("Ask anything to start a session")
+            }
+            SessionState::Idle => None,
+        }
     }
 
     pub(crate) fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -116,7 +118,7 @@ impl ChatScreen {
 
     /// Reports the draft; the app clears it once it accepts the prompt.
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if !self.enabled || self.busy {
+        if !self.state.state.is_ready() {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -180,7 +182,7 @@ impl ChatScreen {
                 .px_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .children(self.hint.clone())
+                .children(self.hint())
                 .into_any_element();
         }
         let rows = self.rows.clone();
@@ -194,9 +196,10 @@ impl ChatScreen {
     /// Composer: one surface, one action slot that sends or stops.
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let notice = self.notice.clone();
-        let status = (self.busy && notice.is_none()).then_some("Generating…");
-        let action = if self.busy {
+        let notice = self.state.error.clone();
+        let busy = self.state.state.is_busy();
+        let status = (busy && notice.is_none()).then_some("Generating…");
+        let action = if busy {
             Button::new("submit")
                 .icon(IconName::Square)
                 .accessibility_label("Stop generating")
@@ -207,7 +210,7 @@ impl ChatScreen {
                 .icon(IconName::ArrowUp)
                 .accessibility_label("Send message")
                 .tooltip("Send")
-                .disabled(!self.enabled)
+                .disabled(!self.state.state.is_ready())
                 .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
         };
         div().w_full().flex().justify_center().child(
@@ -252,6 +255,67 @@ mod tests {
     use crate::conversation::{Row, RowKind};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+
+    #[gpui_kit::test]
+    fn session_state_controls_hints_and_submission(cx: &mut TestAppContext) {
+        use crate::session::SessionState;
+        cx.update(gpui_kit::init);
+        let (_, chat) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ChatScreen::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| {
+            let events = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = events.clone();
+            let _subscription =
+                cx.subscribe(&chat, move |_, _: &ChatEvent, _| count.set(count.get() + 1));
+            chat.update(cx, |chat, cx| {
+                for (state, hint) in [
+                    (SessionState::CreatingSession, "Starting the agent…"),
+                    (SessionState::LoadingSession, "Loading the session…"),
+                    (SessionState::Prompting, "Generating…"),
+                    (
+                        SessionState::Disconnected,
+                        "Disconnected · press Enter to reconnect",
+                    ),
+                ] {
+                    chat.set_state(
+                        super::ChatState {
+                            state,
+                            has_session: false,
+                            error: None,
+                        },
+                        cx,
+                    );
+                    assert_eq!(chat.hint(), Some(hint));
+                    if state != SessionState::Disconnected {
+                        chat.submit(cx);
+                    }
+                }
+                chat.set_state(
+                    super::ChatState {
+                        state: SessionState::Idle,
+                        has_session: false,
+                        error: None,
+                    },
+                    cx,
+                );
+                assert_eq!(chat.hint(), Some("Ask anything to start a session"));
+                chat.set_state(
+                    super::ChatState {
+                        state: SessionState::Idle,
+                        has_session: true,
+                        error: None,
+                    },
+                    cx,
+                );
+                assert_eq!(chat.hint(), None);
+            });
+            assert_eq!(events.get(), 0);
+        });
+    }
 
     fn rows(count: usize, prefix: &str) -> Vec<Row> {
         (0..count)
@@ -358,10 +422,9 @@ mod tests {
             chat.update(cx, |chat, cx| {
                 chat.set_state(
                     crate::screen::chat::ChatState {
-                        busy: false,
-                        enabled: true,
-                        notice: None,
-                        hint: None,
+                        state: crate::session::SessionState::Idle,
+                        has_session: true,
+                        error: None,
                     },
                     cx,
                 )

@@ -117,30 +117,13 @@ impl Controller {
     }
     /// Mirrors authoritative application state into the conversation screen.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let busy = self.session.state().is_busy();
-        // A disconnected window still accepts a draft: sending reconnects.
-        let enabled = self.session.state().is_ready();
-        let notice = self.session.error().map(str::to_owned).map(Into::into);
-        use crate::session::SessionState;
-        let hint = match self.session.state() {
-            SessionState::CreatingSession => Some("Starting the agent…"),
-            SessionState::LoadingSession => Some("Loading the session…"),
-            SessionState::Prompting => Some("Generating…"),
-            SessionState::Disconnected => Some("Disconnected · press Enter to reconnect"),
-            SessionState::Idle if self.session.id().is_none() => {
-                Some("Ask anything to start a session")
-            }
-            SessionState::Idle => None,
-        }
-        .filter(|_| self.session.conversation().rows.is_empty());
         self.chat.update(cx, |chat, cx| {
             chat.sync(&self.session.conversation().rows, cx);
             chat.set_state(
                 crate::screen::chat::ChatState {
-                    busy,
-                    enabled,
-                    notice,
-                    hint: hint.map(Into::into),
+                    state: self.session.state(),
+                    has_session: self.session.id().is_some(),
+                    error: self.session.error().map(Into::into),
                 },
                 cx,
             );
