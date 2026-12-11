@@ -657,7 +657,7 @@ mod tests {
         .unwrap();
         assert!(cx.update(|cx| harness.app.read(cx).settings.is_some()));
         cx.update_window(harness.handle, |_, window, cx| {
-            window.click("settings-appearance", cx);
+            window.click("0-1", cx);
             window.render_frame(cx);
             window.click("settings-dark", cx);
             window.render_frame(cx);

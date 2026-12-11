@@ -1,118 +1,35 @@
 use gpui_kit::{
-    base::StyledExt,
     component::{
-        ActiveTheme, FocusableExt, ThemeMode,
+        ActiveTheme, ThemeMode,
         button::{Button, ButtonVariants},
+        setting::{SettingGroup, SettingItem, SettingPage, Settings},
     },
     *,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    Models,
-    Appearance,
-}
-
-/// Native settings content. The application owns the floating dialog lifecycle.
-pub(crate) struct SettingsScreen {
-    section: Section,
-}
+/// Settings content; the application owns the dialog lifecycle.
+pub(crate) struct SettingsScreen;
 
 impl SettingsScreen {
     pub(crate) fn new() -> Self {
-        Self {
-            section: Section::Models,
-        }
+        Self
     }
+}
 
-    fn navigation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
-            .w(px(136.))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .pr_3()
-            .children(
-                [
-                    (Section::Models, "settings-models", "Models"),
-                    (Section::Appearance, "settings-appearance", "Appearance"),
-                ]
-                .into_iter()
-                .map(|(section, id, label)| {
-                    let button = Button::new(id).label(label).w_full().focus_ring(false);
-                    let button = if self.section == section {
-                        button.secondary()
-                    } else {
-                        button.ghost()
-                    };
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        this.section = section;
-                        cx.notify();
-                    }))
-                }),
-            )
-    }
-
-    fn models(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().font_medium().child("Models"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Configure model providers and authentication."),
-            )
-            .child(
-                div()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_md()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().font_medium().child("Login / API Key"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Model configuration is not available in Wings yet. Use an existing configured provider for now."),
-                    ),
-            )
-    }
-
-    fn appearance(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mode = cx.theme().mode;
-        let font_size = cx.theme().font_size;
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().font_medium().child("Appearance"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Changes apply immediately for this run."),
-            )
-            .child(
-                div()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_md()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(div().text_sm().child("Theme"))
-                    .child(
-                        div().flex().gap_2().flex_wrap().children(
+impl Render for SettingsScreen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let models = SettingPage::new("Models").description("Configure model providers and authentication.")
+            .group(SettingGroup::new().title("Login / API Key").item(SettingItem::render(|_, _, _| {
+                "Model configuration is not available in Wings yet. Use an existing configured provider for now."
+            })));
+        let appearance = SettingPage::new("Appearance")
+            .description("Changes apply immediately for this run.")
+            .group(
+                SettingGroup::new()
+                    .title("Theme")
+                    .item(SettingItem::render(|_, _, cx| {
+                        let mode = cx.theme().mode;
+                        div().flex().gap_2().children(
                             [
                                 (ThemeMode::Light, "settings-light", "Light"),
                                 (ThemeMode::Dark, "settings-dark", "Dark"),
@@ -125,17 +42,19 @@ impl SettingsScreen {
                                 } else {
                                     button.secondary()
                                 };
-                                button.on_click(cx.listener(move |_, _, window, cx| {
-                                    crate::appearance::set_mode(choice, window, cx);
-                                    cx.notify();
-                                }))
+                                button.on_click(move |_, window, cx| {
+                                    crate::appearance::set_mode(choice, window, cx)
+                                })
                             }),
-                        ),
-                    )
-                    .child(div().border_t_1().border_color(cx.theme().border))
-                    .child(div().text_sm().child("Font size"))
-                    .child(
-                        div().flex().gap_2().flex_wrap().children(
+                        )
+                    })),
+            )
+            .group(
+                SettingGroup::new()
+                    .title("Font size")
+                    .item(SettingItem::render(|_, _, cx| {
+                        let font_size = cx.theme().font_size;
+                        div().flex().gap_2().children(
                             [
                                 (14., "settings-font-14", "14"),
                                 (16., "settings-font-16", "16"),
@@ -149,30 +68,18 @@ impl SettingsScreen {
                                 } else {
                                     button.secondary()
                                 };
-                                button.on_click(cx.listener(move |_, _, _, cx| {
-                                    crate::appearance::set_font_size(px(size), cx);
-                                    cx.notify();
-                                }))
+                                button.on_click(move |_, _, cx| {
+                                    crate::appearance::set_font_size(px(size), cx)
+                                })
                             }),
-                        ),
-                    ),
-            )
-    }
-}
-
-impl Render for SettingsScreen {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let navigation = self.navigation(cx);
-        let content = match self.section {
-            Section::Models => self.models(cx).into_any_element(),
-            Section::Appearance => self.appearance(cx).into_any_element(),
-        };
-        div()
-            .w_full()
-            .min_h(px(240.))
-            .flex()
-            .gap_4()
-            .child(navigation)
-            .child(div().flex_1().min_w_0().child(content))
+                        )
+                    })),
+            );
+        div().w_full().h(rems(30.)).child(
+            Settings::new("wings-settings")
+                .sidebar_width(px(160.))
+                .page(models)
+                .page(appearance),
+        )
     }
 }
