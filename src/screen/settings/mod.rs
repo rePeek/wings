@@ -18,11 +18,11 @@ impl SettingsScreen {
 }
 
 impl Render for SettingsScreen {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let models = self.models.update(cx, |models, cx| models.page(cx));
-        div().w_full().h(rems(30.)).child(
+        div().size_full().min_h_0().child(
             Settings::new("wings-settings")
-                .sidebar_width(px(160.))
+                .sidebar_width(window.rem_size() * 12.)
                 .page(models)
                 .page(appearance::page()),
         )
@@ -37,14 +37,15 @@ impl SettingsScreen {
         on_cancel: impl Fn(&mut Window, &mut App) + Clone + 'static,
     ) {
         use gpui_kit::component::WindowExt;
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, _| {
             let body = body.clone();
             let on_cancel = on_cancel.clone();
             dialog
                 .title("Settings")
-                .width(px(640.))
+                .width(window.viewport_size().width * 0.8)
+                .h(window.viewport_size().height * 0.8)
                 .centered()
-                .content(move |content, _, _| content.child(body.clone()))
+                .content(move |content, _, _| content.min_h_0().child(body.clone()))
                 .on_cancel(move |_, window, cx| {
                     on_cancel(window, cx);
                     true
