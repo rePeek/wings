@@ -47,9 +47,10 @@ impl Conversation {
                 self.append_content(RowKind::User, chunk.content)
             }
             SessionUpdate::ToolCall(call) => self.rows.push(Row {
-                id: format!("tool-{}", call.tool_call_id),
+                id: row_id(),
                 text: String::new(),
                 kind: RowKind::Tool(ToolCard {
+                    tool_call_id: call.tool_call_id,
                     name: call.title,
                     arguments: call
                         .raw_input
@@ -63,7 +64,7 @@ impl Conversation {
                 if let Some(row) = self
                     .rows
                     .iter_mut()
-                    .find(|row| row.id == format!("tool-{}", call.tool_call_id))
+                    .find(|row| matches!(&row.kind, RowKind::Tool(tool) if tool.tool_call_id == call.tool_call_id))
                     && let RowKind::Tool(tool) = &mut row.kind
                 {
                     if let Some(title) = call.fields.title {
@@ -118,6 +119,7 @@ pub(crate) enum RowKind {
 /// Render-only summary; ACP ToolCall and ToolCallUpdate stay SDK types.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ToolCard {
+    pub(crate) tool_call_id: agent_client_protocol::schema::v1::ToolCallId,
     pub(crate) name: String,
     pub(crate) arguments: String,
     pub(crate) result: Option<String>,
@@ -161,5 +163,32 @@ mod tests {
         let mut second = Conversation::new();
         second.push_user("two".into());
         assert_ne!(first.rows[0].id, second.rows[0].id);
+    }
+}
+
+#[cfg(test)]
+mod tool_identity_tests {
+    use super::*;
+    #[test]
+    fn tool_ids_are_display_unique_but_updates_use_protocol_ids() {
+        use agent_client_protocol::schema::v1::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
+        let call = || SessionUpdate::ToolCall(ToolCall::new("shared", "Read"));
+        let mut first = Conversation::new();
+        let mut second = Conversation::new();
+        first.apply(call());
+        second.apply(call());
+        assert_ne!(first.rows[0].id, second.rows[0].id);
+        let display_id = second.rows[0].id.clone();
+        second.apply(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "shared",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Failed)
+                .title("Read failed"),
+        )));
+        assert_eq!(second.rows[0].id, display_id);
+        assert!(
+            matches!(&second.rows[0].kind, RowKind::Tool(tool) if tool.failed && tool.name == "Read failed")
+        );
+        assert!(matches!(&first.rows[0].kind, RowKind::Tool(tool) if !tool.failed));
     }
 }

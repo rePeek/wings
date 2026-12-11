@@ -1,4 +1,4 @@
-use crate::client::{AgentCommand, AgentEvent, PendingPermission};
+use crate::client::{AgentCommand, AgentEvent, AgentOperation, PendingPermission};
 use crate::conversation::{Conversation, RowKind};
 use agent_client_protocol::schema::v1::SessionId;
 use std::collections::VecDeque;
@@ -21,15 +21,6 @@ impl SessionState {
     /// The composer accepts a prompt only when no operation is already running.
     pub(crate) fn is_ready(self) -> bool {
         matches!(self, Self::Idle | Self::Disconnected)
-    }
-
-    pub(crate) fn hint_while_working(self) -> Option<&'static str> {
-        match self {
-            Self::CreatingSession => Some("Starting the agent…"),
-            Self::LoadingSession => Some("Loading the session…"),
-            Self::Prompting => Some("Generating…"),
-            Self::Idle | Self::Disconnected => None,
-        }
     }
 }
 
@@ -152,15 +143,24 @@ impl Session {
                     }
                 }
             }
-            AgentEvent::Error(error) => {
-                // A failed load keeps the previous conversation; a failed turn stays visible.
-                if self.state == SessionState::LoadingSession {
-                    self.loading = None;
+            AgentEvent::Error { operation, message } => {
+                self.error = Some(message);
+                match operation {
+                    AgentOperation::Connect => {
+                        effects.extend(self.receive(AgentEvent::Disconnected))
+                    }
+                    AgentOperation::NewSession => {
+                        effects.extend(self.restore_draft());
+                        self.state = SessionState::Idle;
+                    }
+                    AgentOperation::LoadSession => {
+                        self.loading = None;
+                        if self.state == SessionState::LoadingSession {
+                            self.state = SessionState::Idle;
+                        }
+                    }
+                    AgentOperation::ListSessions | AgentOperation::Cancel => {}
                 }
-                self.error = Some(error);
-                // A draft accepted for a session that never arrived returns to the composer.
-                effects.extend(self.restore_draft());
-                self.state = SessionState::Idle;
             }
             AgentEvent::Disconnected => {
                 self.state = SessionState::Disconnected;
@@ -317,5 +317,25 @@ mod tests {
             matches!(session.send("keep me".into()).as_slice(), [SessionEffect::ClearDraft, SessionEffect::RestoreDraft(text)] if text == "keep me")
         );
         assert!(session.conversation().rows.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    #[test]
+    fn auxiliary_errors_do_not_finish_a_running_turn() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut session = Session::new(tx);
+        session.receive(AgentEvent::Loaded("one".into()));
+        session.send("hello".into());
+        for operation in [AgentOperation::Cancel, AgentOperation::ListSessions] {
+            let effects = session.receive(AgentEvent::Error {
+                operation,
+                message: "failed".into(),
+            });
+            assert!(effects.is_empty());
+            assert_eq!(session.state(), SessionState::Prompting);
+        }
     }
 }

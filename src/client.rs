@@ -6,11 +6,28 @@ use tokio::sync::oneshot;
 #[derive(Debug, PartialEq)]
 pub enum AgentCommand {
     New,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Session picker removed; ACP listing retained")
+    )]
     List,
+    #[expect(dead_code, reason = "Session picker removed; ACP loading retained")]
     Load(String),
-    Prompt { session: String, text: String },
+    Prompt {
+        session: String,
+        text: String,
+    },
     Cancel(String),
     Disconnect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentOperation {
+    Connect,
+    NewSession,
+    LoadSession,
+    ListSessions,
+    Cancel,
 }
 
 /// Lifecycle events around the ACP payloads, which stay SDK types.
@@ -18,10 +35,19 @@ pub enum AgentEvent {
     Loading(String),
     Loaded(String),
     Update(SessionNotification),
-    Sessions(Vec<SessionInfo>),
+    Sessions(
+        #[expect(
+            dead_code,
+            reason = "Session picker removed; no UI consumes session listings yet"
+        )]
+        Vec<SessionInfo>,
+    ),
     Permission(PendingPermission),
     Finished(String, Result<PromptResponse, Error>),
-    Error(String),
+    Error {
+        operation: AgentOperation,
+        message: String,
+    },
     Disconnected,
 }
 
@@ -42,7 +68,12 @@ impl AgentClient {
                 let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
                 runtime.block_on(async move {
                     if let Err(error) = run(rx, tx.clone()).await {
-                        let _ = tx.send(AgentEvent::Error(error.to_string())).await;
+                        let _ = tx
+                            .send(AgentEvent::Error {
+                                operation: AgentOperation::Connect,
+                                message: error.to_string(),
+                            })
+                            .await;
                     }
                     let _ = tx.send(AgentEvent::Disconnected).await;
                 });
@@ -82,7 +113,12 @@ async fn run(
             // The app asked to disconnect.
             Ok(()) => return Ok(()),
             Err(error) => {
-                let _ = tx.send(AgentEvent::Error(error.to_string())).await;
+                let _ = tx
+                    .send(AgentEvent::Error {
+                        operation: AgentOperation::Connect,
+                        message: error.to_string(),
+                    })
+                    .await;
                 let _ = tx.send(AgentEvent::Disconnected).await;
             }
         }
@@ -148,8 +184,22 @@ async fn serve(
         if matches!(command, AgentCommand::Disconnect) {
             return Ok(());
         }
+        let operation = match &command {
+            AgentCommand::New => AgentOperation::NewSession,
+            AgentCommand::Load(_) => AgentOperation::LoadSession,
+            AgentCommand::List => AgentOperation::ListSessions,
+            AgentCommand::Cancel(_) => AgentOperation::Cancel,
+            // Prompt failures are reported by Finished, not Error.
+            AgentCommand::Prompt { .. } | AgentCommand::Disconnect => AgentOperation::Connect,
+        };
         if let Some(error) = dispatch(&connection, &cwd, &caps, command, &tx).await
-            && tx.send(AgentEvent::Error(error.to_string())).await.is_err()
+            && tx
+                .send(AgentEvent::Error {
+                    operation,
+                    message: error.to_string(),
+                })
+                .await
+                .is_err()
         {
             return Ok(());
         }
@@ -337,13 +387,6 @@ pub(crate) mod fixtures {
             PermissionReply(response),
         )
     }
-
-    pub fn sessions() -> AgentEvent {
-        AgentEvent::Sessions(vec![
-            SessionInfo::new("session-a", "/tmp").title("LLVM RTTI"),
-            SessionInfo::new("session-b", "/tmp").title("Wings architecture"),
-        ])
-    }
 }
 
 #[cfg(test)]
@@ -470,10 +513,10 @@ mod lifecycle_tests {
             .expect("the first command should start the agent")
             .expect("the event channel should stay open");
         assert!(
-            matches!(first, AgentEvent::Sessions(_) | AgentEvent::Error(_)),
+            matches!(first, AgentEvent::Sessions(_) | AgentEvent::Error { .. }),
             "expected sessions or a startup error"
         );
-        if let AgentEvent::Error(error) = &first {
+        if let AgentEvent::Error { message: error, .. } = &first {
             eprintln!("agent reported: {error}");
         }
 

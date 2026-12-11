@@ -80,7 +80,7 @@ impl Controller {
                     .update(cx, |chat, cx| chat.clear_input(window, cx)),
                 SessionEffect::RestoreDraft(text) => self
                     .chat
-                    .update(cx, |chat, cx| chat.set_input(&text, window, cx)),
+                    .update(cx, |chat, cx| chat.restore_draft(text, window, cx)),
                 SessionEffect::ShowPermission => self.show_next_permission(window, cx),
                 SessionEffect::ClosePermission => {
                     if self.dialog.take().is_some() {
@@ -121,13 +121,16 @@ impl Controller {
         // A disconnected window still accepts a draft: sending reconnects.
         let enabled = self.session.state().is_ready();
         let notice = self.session.error().map(str::to_owned).map(Into::into);
-        let hint = match self.session.state().hint_while_working() {
-            Some(hint) => Some(hint),
-            None if self.session.state() == crate::session::SessionState::Disconnected => {
-                Some("Disconnected · press Enter to reconnect")
+        use crate::session::SessionState;
+        let hint = match self.session.state() {
+            SessionState::CreatingSession => Some("Starting the agent…"),
+            SessionState::LoadingSession => Some("Loading the session…"),
+            SessionState::Prompting => Some("Generating…"),
+            SessionState::Disconnected => Some("Disconnected · press Enter to reconnect"),
+            SessionState::Idle if self.session.id().is_none() => {
+                Some("Ask anything to start a session")
             }
-            None if self.session.id().is_none() => Some("Ask anything to start a session"),
-            None => None,
+            SessionState::Idle => None,
         }
         .filter(|_| self.session.conversation().rows.is_empty());
         self.chat.update(cx, |chat, cx| {
@@ -370,6 +373,55 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn escape_keeps_the_next_permission_visible(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (first, mut first_reply) = fixtures::permission("session");
+        let (second, mut second_reply) = fixtures::permission("session");
+        harness.send(first, cx);
+        harness.send(second, cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        first_reply.assert_cancelled();
+        second_reply.assert_pending();
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-allow", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        second_reply.assert_selected("allow");
+    }
+
+    #[gpui_kit::test]
+    fn restoring_a_failed_prompt_preserves_new_input(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(AgentEvent::Disconnected, cx);
+        harness.type_and_send(cx, "original");
+        assert_eq!(harness.next(), AgentCommand::New);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("next draft", cx);
+        })
+        .unwrap();
+        harness.send(
+            AgentEvent::Error {
+                operation: crate::client::AgentOperation::NewSession,
+                message: "failed".into(),
+            },
+            cx,
+        );
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).draft(cx)),
+            "original\n\nnext draft"
+        );
+    }
+
+    #[gpui_kit::test]
     fn running_turn_keeps_the_input_until_it_finishes(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.type_and_send(cx, "first");
@@ -492,7 +544,13 @@ mod tests {
 
         harness.send(AgentEvent::Loading("session-b".into()), cx);
         harness.send(history("session-b", "stale history"), cx);
-        harness.send(AgentEvent::Error("load failed".into()), cx);
+        harness.send(
+            AgentEvent::Error {
+                operation: crate::client::AgentOperation::LoadSession,
+                message: "load failed".into(),
+            },
+            cx,
+        );
 
         assert_eq!(harness.state(cx), AppState::Idle);
         let rows = harness.rows(cx);
@@ -639,7 +697,10 @@ mod lazy_tests {
 
         harness
             .events
-            .send_blocking(AgentEvent::Error("no provider".into()))
+            .send_blocking(AgentEvent::Error {
+                operation: crate::client::AgentOperation::NewSession,
+                message: "no provider".into(),
+            })
             .unwrap();
         cx.run_until_parked();
         harness

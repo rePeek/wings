@@ -81,7 +81,8 @@ impl PermissionDialog {
                 .content(move |content, _, _| content.child(body.clone()))
                 .on_cancel(move |_, window, cx| {
                     on_cancel(window, cx);
-                    true
+                    // The owner closes this dialog before opening the next request.
+                    false
                 })
         });
     }

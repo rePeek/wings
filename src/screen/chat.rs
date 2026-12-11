@@ -93,6 +93,22 @@ impl ChatScreen {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
+    /// Keep the undelivered prompt before any draft typed while waiting.
+    pub(crate) fn restore_draft(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.input.read(cx).value().to_string();
+        let restored = if current.is_empty() {
+            text
+        } else {
+            format!("{text}\n\n{current}")
+        };
+        self.set_input(&restored, window, cx);
+    }
+
     #[cfg(test)]
     pub(crate) fn draft(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
