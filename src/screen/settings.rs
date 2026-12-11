@@ -1,7 +1,7 @@
 use gpui_kit::{
     base::StyledExt,
     component::{
-        ActiveTheme, FocusableExt, Theme, ThemeMode,
+        ActiveTheme, FocusableExt, ThemeMode,
         button::{Button, ButtonVariants},
     },
     *,
@@ -35,21 +35,25 @@ impl SettingsScreen {
             .border_r_1()
             .border_color(cx.theme().border)
             .pr_3()
-            .children([
-                (Section::Models, "settings-models", "Models"),
-                (Section::Appearance, "settings-appearance", "Appearance"),
-            ].into_iter().map(|(section, id, label)| {
-                let button = Button::new(id).label(label).w_full().focus_ring(false);
-                let button = if self.section == section {
-                    button.secondary()
-                } else {
-                    button.ghost()
-                };
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.section = section;
-                    cx.notify();
-                }))
-            }))
+            .children(
+                [
+                    (Section::Models, "settings-models", "Models"),
+                    (Section::Appearance, "settings-appearance", "Appearance"),
+                ]
+                .into_iter()
+                .map(|(section, id, label)| {
+                    let button = Button::new(id).label(label).w_full().focus_ring(false);
+                    let button = if self.section == section {
+                        button.secondary()
+                    } else {
+                        button.ghost()
+                    };
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+                }),
+            )
     }
 
     fn models(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -108,53 +112,49 @@ impl SettingsScreen {
                     .gap_3()
                     .child(div().text_sm().child("Theme"))
                     .child(
-                        div().flex().gap_2().flex_wrap().children([
-                            (ThemeMode::Light, "settings-light", "Light"),
-                            (ThemeMode::Dark, "settings-dark", "Dark"),
-                        ].into_iter().map(|(choice, id, label)| {
-                            let button = Button::new(id).label(label);
-                            let button = if mode == choice {
-                                button.primary()
-                            } else {
-                                button.secondary()
-                            };
-                            button.on_click(cx.listener(move |_, _, window, cx| {
-                                // Loading a theme may replace typography; preserve
-                                // the current size and Wings' existing radius defaults.
-                                let size = cx.theme().font_size;
-                                let mono = cx.theme().mono_font_size;
-                                let radius = cx.theme().radius;
-                                let radius_lg = cx.theme().radius_lg;
-                                Theme::change(choice, Some(window), cx);
-                                Theme::update(cx, |theme| {
-                                    theme.font_size = size;
-                                    theme.mono_font_size = mono;
-                                    theme.radius = radius;
-                                    theme.radius_lg = radius_lg;
-                                });
-                                cx.notify();
-                            }))
-                        })),
+                        div().flex().gap_2().flex_wrap().children(
+                            [
+                                (ThemeMode::Light, "settings-light", "Light"),
+                                (ThemeMode::Dark, "settings-dark", "Dark"),
+                            ]
+                            .into_iter()
+                            .map(|(choice, id, label)| {
+                                let button = Button::new(id).label(label);
+                                let button = if mode == choice {
+                                    button.primary()
+                                } else {
+                                    button.secondary()
+                                };
+                                button.on_click(cx.listener(move |_, _, window, cx| {
+                                    crate::appearance::set_mode(choice, window, cx);
+                                    cx.notify();
+                                }))
+                            }),
+                        ),
                     )
                     .child(div().border_t_1().border_color(cx.theme().border))
                     .child(div().text_sm().child("Font size"))
                     .child(
-                        div().flex().gap_2().flex_wrap().children([
-                            (14., "settings-font-14", "14"),
-                            (16., "settings-font-16", "16"),
-                            (18., "settings-font-18", "18"),
-                        ].into_iter().map(|(size, id, label)| {
-                            let button = Button::new(id).label(label);
-                            let button = if font_size == px(size) {
-                                button.primary()
-                            } else {
-                                button.secondary()
-                            };
-                            button.on_click(cx.listener(move |_, _, _, cx| {
-                                Theme::update(cx, |theme| theme.font_size = px(size));
-                                cx.notify();
-                            }))
-                        })),
+                        div().flex().gap_2().flex_wrap().children(
+                            [
+                                (14., "settings-font-14", "14"),
+                                (16., "settings-font-16", "16"),
+                                (18., "settings-font-18", "18"),
+                            ]
+                            .into_iter()
+                            .map(|(size, id, label)| {
+                                let button = Button::new(id).label(label);
+                                let button = if font_size == px(size) {
+                                    button.primary()
+                                } else {
+                                    button.secondary()
+                                };
+                                button.on_click(cx.listener(move |_, _, _, cx| {
+                                    crate::appearance::set_font_size(px(size), cx);
+                                    cx.notify();
+                                }))
+                            }),
+                        ),
                     ),
             )
     }

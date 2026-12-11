@@ -1,29 +1,14 @@
 use crate::client::{AgentClient, AgentCommand, AgentEvent, PendingPermission};
 use crate::conversation::{Conversation, RowKind};
+use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use crate::screen::chat::{ChatEvent, ChatScreen};
 use crate::screen::dialog::{PermissionDialog, PermissionEvent};
 use crate::screen::main;
 use crate::screen::picker::{PickerEvent, SessionPicker};
 use crate::screen::settings::SettingsScreen;
-use crate::screen::{Dismiss, NewSession, OpenSessions, OpenSettings, PickerNext, PickerPrev};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::{component::WindowExt, *};
 use std::collections::VecDeque;
-
-pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("escape", Dismiss, Some("WingsApp")),
-        KeyBinding::new("ctrl-n", NewSession, Some("WingsApp")),
-        KeyBinding::new("ctrl-p", OpenSessions, Some("WingsApp")),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," },
-            OpenSettings,
-            Some("WingsApp"),
-        ),
-        KeyBinding::new("down", PickerNext, Some("SessionPicker")),
-        KeyBinding::new("up", PickerPrev, Some("SessionPicker")),
-    ]);
-}
 
 /// Connection and turn state. One active session, one running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -565,9 +550,9 @@ impl Render for WingsApp {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &NewSession, _window, cx| this.new_session(cx)))
             .on_action(cx.listener(|this, _: &OpenSessions, _window, cx| this.open_sessions(cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_settings(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .child(main::render(self.chat.clone()))
     }
 }
@@ -592,7 +577,7 @@ mod tests {
     fn open(cx: &mut TestAppContext) -> Harness {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::app::bind_keys(cx);
+            crate::keys::bind_keys(cx);
         });
         let (commands_tx, commands) = async_channel::unbounded();
         let (events, events_rx) = async_channel::unbounded();
@@ -666,7 +651,7 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::screen::OpenSettings), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSettings), cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -711,7 +696,7 @@ mod tests {
 
         harness.type_and_send(cx, "second");
         cx.update_window(harness.handle, |_, window, cx| {
-            window.dispatch_action(Box::new(crate::screen::NewSession), cx);
+            window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
         .unwrap();
         assert!(harness.commands.try_recv().is_err());
@@ -823,7 +808,7 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::screen::OpenSessions), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
         })
         .unwrap();
         assert_eq!(harness.next(), AgentCommand::List);
@@ -937,7 +922,7 @@ mod lazy_tests {
     fn open(cx: &mut TestAppContext) -> Harness {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::app::bind_keys(cx);
+            crate::keys::bind_keys(cx);
         });
         let (commands_tx, commands) = async_channel::unbounded();
         let (events, events_rx) = async_channel::unbounded();

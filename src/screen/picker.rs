@@ -1,4 +1,4 @@
-use super::{PickerNext, PickerPrev};
+use crate::keys::{PickerNext, PickerPrev};
 use agent_client_protocol::schema::v1::SessionInfo;
 use gpui_kit::{
     component::{

@@ -1,10 +1,3 @@
-use gpui_kit::*;
-
-actions!(
-    wings,
-    [NewSession, OpenSessions, OpenSettings, Dismiss, PickerNext, PickerPrev]
-);
-
 pub(crate) mod chat;
 pub(crate) mod dialog;
 pub(crate) mod main;
