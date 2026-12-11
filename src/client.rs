@@ -1,4 +1,4 @@
-use crate::provider::{DEVICE_CODE_METHOD, DeviceCode, DeviceCodeNotification, ProviderRequest};
+use crate::provider::{DEVICE_CODE_METHOD, DeviceCode, ProviderRequest};
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, Error, UntypedMessage,
@@ -8,9 +8,7 @@ use tokio::sync::oneshot;
 /// Application requests, not a second ACP protocol.
 #[derive(Debug)]
 pub enum AgentCommand {
-    New {
-        provider: Option<String>,
-    },
+    New,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Session picker removed; ACP listing retained")
@@ -100,7 +98,7 @@ impl AgentClient {
 impl PartialEq for AgentCommand {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::New { provider: a }, Self::New { provider: b }) => a == b,
+            (Self::New, Self::New) => true,
             (Self::List, Self::List) => true,
             (Self::Load(a), Self::Load(b)) => a == b,
             (
@@ -188,11 +186,9 @@ async fn connect(
             async move |notification: UntypedMessage, _cx| {
                 if notification.method == DEVICE_CODE_METHOD
                     && let Ok(notification) =
-                        serde_json::from_value::<DeviceCodeNotification>(notification.params)
+                        serde_json::from_value::<DeviceCode>(notification.params)
                 {
-                    let _ = devices
-                        .send(AgentEvent::DeviceCode(notification.into_device_code()))
-                        .await;
+                    let _ = devices.send(AgentEvent::DeviceCode(notification)).await;
                 }
                 Ok(())
             },
@@ -243,7 +239,7 @@ async fn serve(
             return Ok(());
         }
         let operation = match &command {
-            AgentCommand::New { .. } => AgentOperation::NewSession,
+            AgentCommand::New => AgentOperation::NewSession,
             AgentCommand::Load(_) => AgentOperation::LoadSession,
             AgentCommand::List => AgentOperation::ListSessions,
             AgentCommand::Cancel(_) => AgentOperation::Cancel,
@@ -268,16 +264,6 @@ async fn serve(
             Err(_) => return Ok(()),
         }
     }
-}
-
-fn new_session(cwd: &std::path::Path, provider: Option<String>) -> NewSessionRequest {
-    let mut request = NewSessionRequest::new(cwd.to_path_buf());
-    if let Some(provider) = provider {
-        let mut meta = agent_client_protocol::schema::v1::Meta::new();
-        meta.insert("provider".to_owned(), serde_json::Value::String(provider));
-        request.meta = Some(meta);
-    }
-    request
 }
 
 fn unsupported(message: &str) -> Error {
@@ -314,8 +300,8 @@ async fn dispatch(
             });
             None
         }
-        AgentCommand::New { provider } => match connection
-            .send_request(new_session(cwd, provider))
+        AgentCommand::New => match connection
+            .send_request(NewSessionRequest::new(cwd.to_path_buf()))
             .block_task()
             .await
         {

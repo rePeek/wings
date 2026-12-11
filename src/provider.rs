@@ -64,7 +64,7 @@ impl Provider {
 }
 
 /// A request the window sends to the agent thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ProviderAction {
     List,
     Save {
@@ -81,6 +81,21 @@ pub(crate) enum ProviderAction {
 
 pub(crate) type ProviderResult = Result<Vec<Provider>, String>;
 
+impl std::fmt::Debug for ProviderAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Save { provider, .. } => f
+                .debug_struct("Save")
+                .field("provider", provider)
+                .field("fields", &"[REDACTED]")
+                .finish(),
+            Self::List => f.write_str("List"),
+            Self::SignIn { provider } => f.debug_tuple("SignIn").field(provider).finish(),
+            Self::Remove { provider } => f.debug_tuple("Remove").field(provider).finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ProviderRequest {
     pub(crate) action: ProviderAction,
@@ -88,10 +103,13 @@ pub(crate) struct ProviderRequest {
 }
 
 /// A sign-in code Goose asks the person to enter on another device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct DeviceCode {
+    #[serde(rename = "providerId")]
     pub(crate) provider: String,
+    #[serde(rename = "userCode")]
     pub(crate) code: String,
+    #[serde(rename = "verificationUri")]
     pub(crate) uri: String,
 }
 
@@ -212,24 +230,6 @@ struct ProviderConfigChangeResponse {
 
 pub(crate) const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
 
-/// The device code notification Goose sends while signing in.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DeviceCodeNotification {
-    provider_id: String,
-    user_code: String,
-    verification_uri: String,
-}
-
-impl DeviceCodeNotification {
-    pub(crate) fn into_device_code(self) -> DeviceCode {
-        DeviceCode {
-            provider: self.provider_id,
-            code: self.user_code,
-            uri: self.verification_uri,
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +349,29 @@ mod visibility_tests {
             .unwrap();
             assert_eq!(provider.uses_api_key(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[test]
+    fn api_key_is_redacted_in_debug_output() {
+        let action = ProviderAction::Save {
+            provider: "openai".into(),
+            fields: vec![("KEY".into(), "secret-api-key".into())],
+        };
+        assert!(!format!("{action:?}").contains("secret-api-key"));
+    }
+
+    #[test]
+    fn device_code_uses_goose_field_names() {
+        let code: DeviceCode = serde_json::from_value(serde_json::json!({
+            "providerId":"copilot", "userCode":"ABCD", "verificationUri":"https://example.com"
+        }))
+        .unwrap();
+        assert_eq!(code.provider, "copilot");
+        assert_eq!(code.code, "ABCD");
     }
 }

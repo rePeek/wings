@@ -400,7 +400,7 @@ mod tests {
         let harness = open(cx);
         harness.send(AgentEvent::Disconnected, cx);
         harness.type_and_send(cx, "original");
-        assert_eq!(harness.next(), AgentCommand::New { provider: None });
+        assert_eq!(harness.next(), AgentCommand::New);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.input("next draft", cx);
@@ -667,7 +667,7 @@ mod lazy_tests {
         harness.type_and_send(cx, "hello");
 
         // No session yet, so the draft becomes a session request.
-        assert_eq!(harness.next(), AgentCommand::New { provider: None });
+        assert_eq!(harness.next(), AgentCommand::New);
         assert_eq!(harness.state(cx), AppState::CreatingSession);
 
         harness
@@ -691,7 +691,7 @@ mod lazy_tests {
     fn a_failed_session_start_returns_the_draft(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.type_and_send(cx, "keep me");
-        assert_eq!(harness.next(), AgentCommand::New { provider: None });
+        assert_eq!(harness.next(), AgentCommand::New);
 
         harness
             .events
@@ -724,6 +724,6 @@ mod lazy_tests {
         cx.run_until_parked();
 
         harness.type_and_send(cx, "again");
-        assert_eq!(harness.next(), AgentCommand::New { provider: None });
+        assert_eq!(harness.next(), AgentCommand::New);
     }
 }

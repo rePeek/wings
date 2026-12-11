@@ -185,7 +185,7 @@ impl Session {
             effects.extend(self.prompt(id, text));
         } else {
             self.pending_prompt = Some(text);
-            if self.command(AgentCommand::New { provider: None }) {
+            if self.command(AgentCommand::New) {
                 self.state = SessionState::CreatingSession;
             } else {
                 effects.extend(self.restore_draft());
@@ -223,7 +223,7 @@ impl Session {
         vec![SessionEffect::ClosePermission]
     }
     pub(crate) fn new_session(&mut self) -> Vec<SessionEffect> {
-        if self.state.is_ready() && self.command(AgentCommand::New { provider: None }) {
+        if self.state.is_ready() && self.command(AgentCommand::New) {
             self.error = None;
             self.state = SessionState::CreatingSession;
         }
@@ -283,10 +283,7 @@ mod tests {
             session.send("hello".into()).as_slice(),
             [SessionEffect::ClearDraft]
         ));
-        assert_eq!(
-            commands.try_recv().unwrap(),
-            AgentCommand::New { provider: None }
-        );
+        assert_eq!(commands.try_recv().unwrap(), AgentCommand::New);
         assert_eq!(session.state(), SessionState::CreatingSession);
         session.receive(AgentEvent::Loaded("one".into()));
         assert_eq!(
@@ -303,10 +300,7 @@ mod tests {
     fn disconnect_restores_waiting_draft_and_closes_permission() {
         let (mut session, commands) = session();
         session.send("keep me".into());
-        assert_eq!(
-            commands.try_recv().unwrap(),
-            AgentCommand::New { provider: None }
-        );
+        assert_eq!(commands.try_recv().unwrap(), AgentCommand::New);
         let effects = session.receive(AgentEvent::Disconnected);
         assert!(
             matches!(effects.as_slice(), [SessionEffect::RestoreDraft(text), SessionEffect::ClosePermission] if text == "keep me")
