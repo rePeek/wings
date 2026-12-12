@@ -65,10 +65,13 @@ identity and tail-follow pausing.
 These spawn the real `goose acp` binary and are ignored by default:
 
 ```sh
-cargo test goose_ -- --ignored --nocapture               # initialize, session/list
-cargo test connects_on_demand -- --ignored --nocapture    # lazy start + shutdown
+cargo test -- --ignored --nocapture
 ```
 
-Still needing manual validation: end-to-end prompt/streaming with a configured
-provider, permission interoperability, cancel during a live turn, and an agent
-crash mid-turn.
+The ignored tests also cover a real prompt turn, the config options the agent
+reports on `session/new`, and a bounded shutdown while a request is pending. They
+need `GOOSE_PROVIDER` and `GOOSE_MODEL` for the Wings Goose root; without them
+they print `skipped` instead of failing.
+
+Still needing manual validation: permission interoperability against a real
+tool call, cancel during a live turn, and an agent crash mid-turn.

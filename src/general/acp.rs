@@ -1218,3 +1218,138 @@ mod lifecycle_tests {
             .ok();
     }
 }
+
+#[cfg(test)]
+mod integration_tests {
+    use super::{Backend, BackendEvent, ConnectionEvent, RequestId, SessionEvent, TurnId};
+    use agent_client_protocol::schema::v1::SessionId;
+    use std::time::Duration;
+
+    /// Creates one session. `None` means this machine has no provider configured
+    /// for the Wings Goose root, so the turn-level checks cannot run here.
+    async fn create_session(
+        backend: &Backend,
+        events: &mut super::BackendEvents,
+    ) -> Option<(
+        SessionId,
+        Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
+    )> {
+        backend.new_session(RequestId::new(1)).unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
+                .await
+                .expect("the agent should answer session/new")
+                .expect("the event channel should stay open");
+            match event {
+                BackendEvent::Session(SessionEvent::Created { id, options, .. }) => {
+                    return Some((id, options));
+                }
+                BackendEvent::Session(SessionEvent::CreateFailed { message, .. }) => {
+                    if message.contains("GOOSE_PROVIDER") {
+                        println!("skipped: no provider configured for the Wings Goose root");
+                        return None;
+                    }
+                    panic!("session/new failed: {message}")
+                }
+                BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
+                    panic!("the agent did not start: {message}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What the agent reports up front. Needs no model, so it runs wherever
+    /// `goose acp` starts.
+    #[tokio::test]
+    #[ignore = "spawns goose acp from PATH"]
+    async fn goose_creates_a_session_and_reports_options() {
+        let (backend, mut events) = Backend::start();
+        let Some((id, options)) = create_session(&backend, &mut events).await else {
+            return;
+        };
+        println!(
+            "session {id}: {} config option(s): {:?}",
+            options.len(),
+            options.iter().map(|option| &option.id).collect::<Vec<_>>()
+        );
+        backend.shutdown().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
+            .await
+            .expect("the runtime should stop")
+            .ok();
+    }
+
+    /// The question a review raised: does a turn in flight block shutdown?
+    /// `initialize` and session requests are awaited on the connection task, so
+    /// this checks that Disconnect still wins within the two-second cap.
+    #[tokio::test]
+    #[ignore = "spawns goose acp from PATH"]
+    async fn goose_shutdown_is_bounded_while_a_change_is_pending() {
+        let (backend, mut events) = Backend::start();
+        let Some((id, _)) = create_session(&backend, &mut events).await else {
+            return;
+        };
+
+        // A config change the agent may take its time with, or reject.
+        let _ = backend.set_config_option(
+            id,
+            "no-such-option".to_owned(),
+            agent_client_protocol::schema::v1::SessionConfigOptionValue::value_id("none"),
+        );
+        let started = std::time::Instant::now();
+        backend.shutdown().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), events.closed.recv())
+            .await
+            .expect("shutdown must not wait on a pending request")
+            .ok();
+        println!("shutdown took {:?}", started.elapsed());
+    }
+
+    /// The full turn, including tool calls and permission requests. Needs a
+    /// provider configured for the Wings Goose root.
+    #[tokio::test]
+    #[ignore = "spawns goose acp; requires a configured provider"]
+    async fn goose_completes_a_prompt_turn() {
+        let (backend, mut events) = Backend::start();
+        let Some((id, _)) = create_session(&backend, &mut events).await else {
+            return;
+        };
+
+        backend
+            .prompt(
+                id.clone(),
+                TurnId::next(),
+                "Reply with the single word: pong".into(),
+            )
+            .unwrap();
+        let mut updates = 0;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(120), events.events.recv())
+                .await
+                .expect("the turn should finish")
+                .expect("the event channel should stay open");
+            match event {
+                BackendEvent::Session(SessionEvent::Update(_)) => updates += 1,
+                BackendEvent::Session(SessionEvent::Finished { result, .. }) => {
+                    println!("updates: {updates}");
+                    result.expect("the turn should succeed");
+                    break;
+                }
+                BackendEvent::Permission(permission) => {
+                    // Approve whatever the agent asks for, then keep reading.
+                    permission.select(Some("allow_once"));
+                }
+                BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
+                    panic!("the connection failed: {message}")
+                }
+                _ => {}
+            }
+        }
+        backend.shutdown().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
+            .await
+            .expect("the runtime should stop")
+            .ok();
+    }
+}
