@@ -40,7 +40,7 @@ impl Chat {
     }
 
     pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> Vec<ChatEffect> {
-        if !self.state(cx).is_ready() || text.trim().is_empty() {
+        if !self.state(cx).is_ready() || text.trim().is_empty() || self.configuring(cx) {
             return vec![];
         }
         let mut effects = vec![ChatEffect::ClearDraft];
@@ -113,6 +113,11 @@ impl Chat {
         value: String,
         cx: &mut Context<Self>,
     ) {
+        // Config changes and prompts are serialized: nothing is changed while a
+        // turn runs, and a prompt waits while a change is in flight.
+        if self.state(cx) != SessionState::Idle {
+            return;
+        }
         if let Some(session) = self.active.clone() {
             session.update(cx, |session, cx| {
                 session.set_config_choice(config_id, value, cx);
@@ -158,8 +163,10 @@ impl Chat {
             SessionsEvent::CreateFailed | SessionsEvent::Disconnected => {
                 effects.extend(self.restore_draft());
             }
-            // A failed load leaves the previous session and transcript alone.
-            SessionsEvent::LoadFailed => {}
+            // A failed load leaves the previous session and transcript alone. A prompt
+            // waiting for it comes back, so a later Ctrl+N cannot send it into a
+            // different session.
+            SessionsEvent::LoadFailed => effects.extend(self.restore_draft()),
             // Permissions are queued by the module that owns them.
             SessionsEvent::Permission(_) => {}
             // The session picker shows listings, not Chat.
@@ -194,6 +201,13 @@ impl Chat {
     /// its transcript.
     pub(crate) fn active_session(&self) -> Option<Entity<Session>> {
         self.active.clone()
+    }
+
+    /// True while a config change is on its way to the agent.
+    pub(crate) fn configuring(&self, cx: &App) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|session| session.read(cx).is_configuring())
     }
 
     pub(crate) fn messages(&self, cx: &App) -> Rc<Vec<Message>> {

@@ -149,6 +149,11 @@ impl RequestId {
 pub(crate) struct PermissionId(u64);
 
 impl PermissionId {
+    #[cfg(test)]
+    pub(crate) fn new(value: u64) -> Self {
+        Self(value)
+    }
+
     fn next() -> Self {
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self(IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)

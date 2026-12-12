@@ -187,13 +187,19 @@ impl MainScreen {
     }
 
     /// Keeps the permission dialog in step with the session's active request.
+    /// Keeps the dialog showing the request that is actually active: a promoted
+    /// request replaces the old dialog instead of reusing it.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_permission = self.permissions.read(cx).active().is_some();
-        match (has_permission, self.permission.is_some()) {
-            (true, false) => self.show_next_permission(window, cx),
-            (false, true) => self.close_permission(window, cx),
-            _ => {}
+        let active = self
+            .permissions
+            .read(cx)
+            .active()
+            .map(|permission| permission.id());
+        if active == self.permission_id {
+            return;
         }
+        self.close_permission(window, cx);
+        self.show_next_permission(window, cx);
     }
 
     fn show_next_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -210,18 +216,20 @@ impl MainScreen {
         let dialog = cx.new(|_| PermissionDialog::new(description.into(), options));
         self.permission_subscription =
             Some(
-                cx.subscribe_in(&dialog, window, |this, _, event, window, cx| {
+                cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
                     let selection = match event {
                         PermissionEvent::Select(id) => Some(id.clone()),
                         PermissionEvent::Cancel => None,
                     };
-                    this.resolve_permission(selection, window, cx);
+                    this.resolve_permission(request_id, selection, window, cx);
                 }),
             );
         let weak = cx.entity().downgrade();
         PermissionDialog::open(dialog.clone(), window, cx, move |window, cx| {
             if let Some(owner) = weak.upgrade() {
-                owner.update(cx, |this, cx| this.resolve_permission(None, window, cx));
+                owner.update(cx, |this, cx| {
+                    this.resolve_permission(request_id, None, window, cx)
+                });
             }
         });
         self.permission_id = Some(request_id);
@@ -236,16 +244,21 @@ impl MainScreen {
         }
     }
 
+    /// Answers the request the dialog was opened for. A dialog that outlived its
+    /// request names an id that is no longer the one on screen, and does nothing.
     fn resolve_permission(
         &mut self,
+        request: PermissionId,
         selection: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.permission_id.take() {
-            self.permissions
-                .update(cx, |permissions, cx| permissions.resolve(id, selection, cx));
+        if self.permission_id != Some(request) {
+            return;
         }
+        self.permissions.update(cx, |permissions, cx| {
+            permissions.resolve(request, selection, cx)
+        });
         self.close_permission(window, cx);
         self.show_next_permission(window, cx);
     }
@@ -354,8 +367,8 @@ impl MainScreen {
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The topmost overlay owns Escape; dismissing it never cancels the turn.
-        if self.permission.is_some() {
-            self.resolve_permission(None, window, cx);
+        if let Some(request) = self.permission_id {
+            self.resolve_permission(request, None, window, cx);
             return;
         }
         if self.picker.is_some() {
@@ -1054,5 +1067,92 @@ mod tests {
             harness.next(),
             Command::Load { id, .. } if id == "first"
         ));
+    }
+
+    #[gpui_kit::test]
+    fn a_promoted_request_replaces_the_dialog(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        // A request for the shown session is on screen.
+        let (first, mut first_reply) = fixtures::permission(SESSION);
+        harness.send(first, cx);
+        let shown = cx.update(|cx| harness.app.read(cx).permission_id);
+        assert!(shown.is_some());
+        first_reply.assert_pending();
+
+        // Answering the dialog clears the id it was opened for.
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        first_reply.assert_cancelled();
+        assert!(cx.update(|cx| harness.app.read(cx).permission_id.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_dialog_for_a_replaced_request_is_not_answered(cx: &mut TestAppContext) {
+        use crate::general::acp::PermissionId;
+
+        let harness = open(cx);
+        let (first, mut first_reply) = fixtures::permission(SESSION);
+        harness.send(first, cx);
+        let shown = cx
+            .update(|cx| harness.app.read(cx).permission_id)
+            .expect("a dialog is open");
+
+        // A late callback names the request it was opened for. Give it an id that
+        // is not the one on screen any more: nothing may be answered.
+        let stale = PermissionId::new(9999);
+        assert_ne!(stale, shown);
+        cx.update_window(harness.handle, |_, window, cx| {
+            harness.app.update(cx, |app, cx| {
+                app.resolve_permission(stale, Some("allow".into()), window, cx)
+            });
+        })
+        .unwrap();
+        first_reply.assert_pending();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_resume_returns_the_draft_and_never_sends_it_elsewhere(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.disconnected(cx);
+        harness.type_and_send(cx, "keep me");
+
+        // The resume request fails: the draft comes back.
+        let Command::Load { request, id } = harness.next() else {
+            panic!("expected a load request");
+        };
+        assert_eq!(id, SESSION);
+        harness.send(
+            BackendEvent::Session(SessionEvent::LoadFailed {
+                request,
+                id: SessionId::new(SESSION),
+                message: "reload failed".into(),
+            }),
+            cx,
+        );
+        assert_eq!(harness.draft(cx), "keep me");
+
+        // Starting a new session must not resend the stale prompt.
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::general::keys::NewSession), cx);
+        })
+        .unwrap();
+        let request = harness.create_request();
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("fresh"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        assert!(
+            harness.commands.try_recv().is_err(),
+            "the stale draft must not be sent into a new session"
+        );
     }
 }

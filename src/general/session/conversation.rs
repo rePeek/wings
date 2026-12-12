@@ -4,8 +4,15 @@
 //! renders: messages from one role, each made of content blocks, so a streamed
 //! answer grows one block instead of one row per chunk.
 //!
-//! Messages are the unit of identity; blocks are the unit of folding. `Rc`
-//! keeps handing the transcript to the screen cheap: only a change copies.
+//! Messages are the unit of identity; blocks are the unit of folding.
+//!
+//! `Conversation` holds `Rc<Vec<Message>>` so handing the transcript to a screen is
+//! free. That is not a promise that mutation is free: `Rc::make_mut` copies the
+//! whole vector (and every message in it) whenever another strong reference is
+//! alive. The screen only holds a snapshot for the duration of a reload, so the
+//! count is one on the streaming path. A long-lived holder — a viewer keeping a
+//! snapshot between frames — would turn every streamed chunk into a full copy,
+//! and that is the point where this needs an incremental API instead.
 
 use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
 use std::rc::Rc;
@@ -161,17 +168,19 @@ impl Conversation {
                 self.append(Role::User, Block::Text, chunk.content)
             }
             SessionUpdate::ToolCall(call) => {
-                self.blocks(Role::Assistant)
-                    .push(MessageContent::Tool(ToolCard {
-                        tool_call_id: call.tool_call_id,
-                        name: call.title,
-                        kind: Some(call.kind),
-                        status: call.status,
-                        input: call.raw_input,
-                        output: call.raw_output,
-                    }));
-                vec![ConversationChange::Updated {
-                    index: self.messages.len() - 1,
+                let (index, opened) = self.blocks(Role::Assistant);
+                self.last_blocks().push(MessageContent::Tool(ToolCard {
+                    tool_call_id: call.tool_call_id,
+                    name: call.title,
+                    kind: Some(call.kind),
+                    status: call.status,
+                    input: call.raw_input,
+                    output: call.raw_output,
+                }));
+                vec![if opened {
+                    ConversationChange::Appended { index }
+                } else {
+                    ConversationChange::Updated { index }
                 }]
             }
             SessionUpdate::ToolCallUpdate(call) => {
@@ -220,17 +229,24 @@ impl Conversation {
     }
 
     /// The blocks of the message being streamed, opening a message if the last
-    /// one belongs to the other role.
-    fn blocks(&mut self, role: Role) -> &mut Vec<MessageContent> {
+    /// one belongs to the other role. Returns the message index and whether it
+    /// is new, which is exactly what the screen needs to know.
+    fn blocks(&mut self, role: Role) -> (usize, bool) {
         let messages = Rc::make_mut(&mut self.messages);
-        if messages.last().map(|message| message.role) != Some(role) {
+        let opened = messages.last().map(|message| message.role) != Some(role);
+        if opened {
             messages.push(Message {
                 id: next_message_id(),
                 role,
                 content: Vec::new(),
             });
         }
-        &mut messages
+        (messages.len() - 1, opened)
+    }
+
+    /// The blocks of the last message, without opening one.
+    fn last_blocks(&mut self) -> &mut Vec<MessageContent> {
+        &mut Rc::make_mut(&mut self.messages)
             .last_mut()
             .expect("a message was just ensured")
             .content
@@ -248,12 +264,8 @@ impl Conversation {
             ContentBlock::Text(text) => text.text,
             other => return self.attach(role, block, other),
         };
-        let opened = self.messages.last().map(|message| message.role) != Some(role)
-            || self
-                .messages
-                .last()
-                .is_some_and(|message| message.content.is_empty());
-        let blocks = self.blocks(role);
+        let (index, opened) = self.blocks(role);
+        let blocks = self.last_blocks();
         let same = match (block, blocks.last_mut()) {
             (Block::Text, Some(MessageContent::Text(existing))) => Some(existing),
             (Block::Thinking, Some(MessageContent::Thinking(existing))) => Some(existing),
@@ -266,7 +278,6 @@ impl Conversation {
                 Block::Thinking => MessageContent::Thinking(text),
             }),
         }
-        let index = self.messages.len() - 1;
         vec![if opened {
             ConversationChange::Appended { index }
         } else {
@@ -302,10 +313,12 @@ impl Conversation {
             _ => return Vec::new(),
         };
         let _ = block;
-        let blocks = self.blocks(role);
-        blocks.push(content);
-        vec![ConversationChange::Updated {
-            index: self.messages.len() - 1,
+        let (index, opened) = self.blocks(role);
+        self.last_blocks().push(content);
+        vec![if opened {
+            ConversationChange::Appended { index }
+        } else {
+            ConversationChange::Updated { index }
         }]
     }
 
@@ -489,5 +502,21 @@ mod structured_tests {
             &messages[0].content[0],
             MessageContent::Image { mime_type } if mime_type == "image/png"
         ));
+    }
+}
+
+#[cfg(test)]
+mod first_block_tests {
+    use super::{Conversation, ConversationChange};
+    use agent_client_protocol::schema::v1::{SessionUpdate, ToolCall};
+
+    #[test]
+    fn a_tool_call_that_opens_a_message_is_an_append() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("please read this".into());
+        assert_eq!(
+            conversation.apply(SessionUpdate::ToolCall(ToolCall::new("read", "Read"))),
+            [ConversationChange::Appended { index: 1 }]
+        );
     }
 }

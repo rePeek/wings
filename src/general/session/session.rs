@@ -53,6 +53,8 @@ pub(crate) struct Session {
     error: Option<String>,
     active_turn: Option<TurnId>,
     config_options: Vec<SessionConfigOption>,
+    /// A config change is on its way to the agent; prompts wait for it.
+    configuring: bool,
 }
 
 impl Session {
@@ -70,6 +72,7 @@ impl Session {
             error: None,
             active_turn: None,
             config_options,
+            configuring: false,
         }
     }
 
@@ -153,6 +156,7 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         self.config_options = options;
+        self.configuring = false;
         cx.notify();
     }
 
@@ -164,6 +168,9 @@ impl Session {
         value: SessionConfigOptionValue,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.configuring || self.state != SessionState::Idle {
+            return false;
+        }
         if let Err(error) = self
             .backend
             .set_config_option(self.id.clone(), config_id, value)
@@ -172,7 +179,14 @@ impl Session {
             cx.notify();
             return false;
         }
+        // Serialized: the next prompt waits for the agent to answer this change.
+        self.configuring = true;
+        cx.notify();
         true
+    }
+
+    pub(crate) fn is_configuring(&self) -> bool {
+        self.configuring
     }
 
     /// Takes over a reloaded session: the transcript and options the agent just
@@ -188,12 +202,14 @@ impl Session {
         self.state = SessionState::Idle;
         self.error = None;
         self.active_turn = None;
+        self.configuring = false;
         cx.emit(ConversationChange::Reset);
         cx.notify();
     }
 
     pub(crate) fn config_failed(&mut self, message: String, cx: &mut Context<Self>) {
         self.error = Some(message);
+        self.configuring = false;
         cx.notify();
     }
 
@@ -229,6 +245,7 @@ impl Session {
     /// can no longer answer.
     pub(crate) fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.active_turn = None;
+        self.configuring = false;
         self.state = SessionState::Disconnected;
         cx.notify();
     }
@@ -237,6 +254,7 @@ impl Session {
 /// One configuration option as the interface shows it: a name, the value in
 /// effect, and the choices the agent offers. Boolean options become two choices,
 /// so the composer needs a single kind of control.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfigOptionView {
     pub(crate) id: String,
     pub(crate) name: String,

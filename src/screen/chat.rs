@@ -1,7 +1,7 @@
 use super::message::{self, MessageView};
 use crate::chat::{Chat, ChatEffect};
 use crate::general::session::SessionState;
-use crate::general::session::{ConversationChange, Message, Session};
+use crate::general::session::{ConfigOptionView, ConversationChange, Message, Session};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
@@ -21,6 +21,11 @@ pub(crate) struct ChatState {
     pub(crate) state: SessionState,
     pub(crate) has_session: bool,
     pub(crate) error: Option<SharedString>,
+    /// The agent's options as last read. Part of the state so a new value
+    /// repaints the composer even when nothing else changed.
+    pub(crate) config: Vec<ConfigOptionView>,
+    /// A config change is on its way; the composer waits for it.
+    pub(crate) configuring: bool,
 }
 
 /// Conversation screen: transcript list plus composer. It observes [`Chat`] and
@@ -62,6 +67,8 @@ impl ChatScreen {
                 state: SessionState::Idle,
                 has_session: false,
                 error: None,
+                config: Vec::new(),
+                configuring: false,
             },
             _input: input_subscription,
             _chat: chat_subscription,
@@ -95,6 +102,8 @@ impl ChatScreen {
                 state: chat.state(cx),
                 has_session: chat.id(cx).is_some(),
                 error: chat.error(cx).map(Into::into),
+                config: chat.config_options(cx),
+                configuring: chat.configuring(cx),
             }
         };
         self.set_state(state, cx);
@@ -227,7 +236,7 @@ impl ChatScreen {
 
     /// Accepts the draft; Chat clears it once it accepts the prompt.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chat.read(cx).state(cx).is_ready() {
+        if !self.chat.read(cx).state(cx).is_ready() || self.state.configuring {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -311,10 +320,12 @@ impl ChatScreen {
     /// One control per config option the agent reported. Nothing is shown when
     /// the agent offers nothing, so the composer stays a single surface.
     fn render_config_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let options = self.chat.read(cx).config_options(cx);
+        let options = self.state.config.clone();
         if options.is_empty() {
             return div().into_any_element();
         }
+        // Changing a setting mid-turn would race the prompt it applies to.
+        let enabled = self.state.state == SessionState::Idle && !self.state.configuring;
         let muted = cx.theme().muted_foreground;
         let screen = cx.entity();
         div()
@@ -335,6 +346,7 @@ impl ChatScreen {
                     .icon(IconName::ChevronDown)
                     .label(format!("{} · {current}", option.name))
                     .text_color(muted)
+                    .disabled(!enabled)
                     .dropdown_menu(move |mut menu, _, _| {
                         for (value, label) in &option.choices {
                             let screen = screen.clone();
@@ -384,7 +396,7 @@ impl ChatScreen {
                 .icon(IconName::ArrowUp)
                 .accessibility_label("Send message")
                 .tooltip("Send")
-                .disabled(!self.state.state.is_ready())
+                .disabled(!self.state.state.is_ready() || self.state.configuring)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
         div().w_full().flex().justify_center().child(
@@ -471,6 +483,8 @@ mod tests {
                             state,
                             has_session: false,
                             error: None,
+                            config: Vec::new(),
+                            configuring: false,
                         },
                         cx,
                     );
@@ -481,6 +495,8 @@ mod tests {
                         state: SessionState::Idle,
                         has_session: false,
                         error: None,
+                        config: Vec::new(),
+                        configuring: false,
                     },
                     cx,
                 );
@@ -490,6 +506,8 @@ mod tests {
                         state: SessionState::Idle,
                         has_session: true,
                         error: None,
+                        config: Vec::new(),
+                        configuring: false,
                     },
                     cx,
                 );
@@ -667,26 +685,35 @@ mod config_tests {
     use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent};
     use crate::general::permission::Permissions;
     use crate::general::session::Sessions;
-    use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigValueId, SessionId};
+    use agent_client_protocol::schema::v1::{
+        ConfigOptionUpdate, SessionConfigOption, SessionConfigSelectOption, SessionConfigValueId,
+        SessionId, SessionNotification, SessionUpdate,
+    };
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
-    fn option() -> SessionConfigOption {
+    fn option(current: &str) -> SessionConfigOption {
         SessionConfigOption::select(
             "thinking",
             "Thinking Effort",
-            SessionConfigValueId::new("medium"),
+            SessionConfigValueId::new(current),
             vec![
-                agent_client_protocol::schema::v1::SessionConfigSelectOption::new("low", "Low"),
-                agent_client_protocol::schema::v1::SessionConfigSelectOption::new(
-                    "medium", "Medium",
-                ),
+                SessionConfigSelectOption::new("low", "Low"),
+                SessionConfigSelectOption::new("medium", "Medium"),
             ],
         )
     }
 
-    #[gpui_kit::test]
-    fn the_composer_shows_the_options_the_agent_reports(cx: &mut TestAppContext) {
+    /// A screen with one open session carrying `options`.
+    struct Fixture {
+        sessions: Entity<Sessions>,
+        chat: Entity<Chat>,
+        screen: Entity<super::ChatScreen>,
+        handle: gpui_kit::AnyWindowHandle,
+        commands: async_channel::Receiver<Command>,
+    }
+
+    fn fixture(cx: &mut TestAppContext, options: Vec<SessionConfigOption>) -> Fixture {
         cx.update(gpui_kit::init);
         let (tx, commands) = async_channel::unbounded();
         let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
@@ -698,11 +725,6 @@ mod config_tests {
             })
             .unwrap()
         });
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        // Nothing to show before a session exists.
-        assert!(window_find(&handle, cx, "config-thinking").is_none());
-
         sessions.update(cx, |sessions, _| {
             sessions.load(SessionId::new("session")).unwrap()
         });
@@ -713,7 +735,7 @@ mod config_tests {
                 BackendEvent::Session(SessionEvent::Loaded {
                     request,
                     id: SessionId::new("session"),
-                    options: vec![option()],
+                    options,
                 }),
                 cx,
             )
@@ -725,29 +747,13 @@ mod config_tests {
         });
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert!(window_find(&handle, cx, "config-thinking").is_some());
-
-        cx.update_window(handle, |_, window, cx| {
-            window.click("config-thinking", cx);
-            window.press("down", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        let Command::SetConfigOption {
-            session,
-            config_id,
-            value,
-        } = commands.try_recv().expect("a config change")
-        else {
-            panic!("expected a config change");
-        };
-        assert_eq!(session, "session");
-        assert_eq!(config_id, "thinking");
-        assert_eq!(
-            value.as_value_id().map(ToString::to_string),
-            Some("low".into())
-        );
-        let _ = screen;
+        Fixture {
+            sessions,
+            chat,
+            screen,
+            handle,
+            commands,
+        }
     }
 
     fn window_find(
@@ -759,5 +765,108 @@ mod config_tests {
             window.try_find(id.to_owned()).map(|_| ())
         })
         .unwrap()
+    }
+
+    fn update(fixture: &Fixture, update: SessionUpdate, cx: &mut TestAppContext) {
+        fixture.sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                    SessionId::new("session"),
+                    update,
+                )))),
+                cx,
+            );
+        });
+        cx.update_window(fixture.handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_shown_without_options(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, Vec::new());
+        assert!(window_find(&fixture.handle, cx, "config-thinking").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_changes_an_option_through_the_agent(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, vec![option("medium")]);
+        assert!(window_find(&fixture.handle, cx, "config-thinking").is_some());
+
+        cx.update_window(fixture.handle, |_, window, cx| {
+            window.click("config-thinking", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let Command::SetConfigOption {
+            session,
+            config_id,
+            value,
+        } = fixture.commands.try_recv().expect("a config change")
+        else {
+            panic!("expected a config change");
+        };
+        assert_eq!(session, "session");
+        assert_eq!(config_id, "thinking");
+        assert_eq!(
+            value.as_value_id().map(ToString::to_string),
+            Some("low".into())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_new_option_value_repaints_without_a_turn_change(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, vec![option("medium")]);
+        assert_eq!(
+            cx.update(|cx| fixture.screen.read(cx).state.config[0].current.clone()),
+            "medium"
+        );
+
+        // Only the options change; the turn state stays Idle.
+        update(
+            &fixture,
+            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(vec![option("low")])),
+            cx,
+        );
+        assert_eq!(
+            cx.update(|cx| fixture.screen.read(cx).state.config[0].current.clone()),
+            "low"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_prompt_waits_for_the_config_answer(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, vec![option("medium")]);
+        fixture.chat.update(cx, |chat, cx| {
+            chat.set_config_choice("thinking".into(), "low".into(), cx)
+        });
+        assert!(matches!(
+            fixture.commands.try_recv().unwrap(),
+            Command::SetConfigOption { .. }
+        ));
+
+        // In flight: the prompt is not sent.
+        fixture.chat.update(cx, |chat, cx| {
+            chat.send("hello".into(), cx);
+        });
+        assert!(fixture.commands.try_recv().is_err());
+
+        // The agent answers, and the prompt goes.
+        fixture.sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::ConfigOptions {
+                    id: SessionId::new("session"),
+                    options: vec![option("low")],
+                }),
+                cx,
+            );
+        });
+        fixture.chat.update(cx, |chat, cx| {
+            chat.send("hello".into(), cx);
+        });
+        assert!(matches!(
+            fixture.commands.try_recv().unwrap(),
+            Command::Prompt { .. }
+        ));
     }
 }
