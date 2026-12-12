@@ -1,4 +1,4 @@
-use crate::general::session::{Message, MessageContent, Role, ToolCard};
+use crate::agent::{Message, MessageContent, Role, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,

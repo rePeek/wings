@@ -147,8 +147,23 @@ impl Conversation {
         self.messages.clone()
     }
 
-    pub(crate) fn push_user(&mut self, text: String) -> ConversationChange {
-        self.push_message(Role::User, MessageContent::Text(text))
+    /// Records what the business sent, with the blocks it sent them as.
+    pub(crate) fn push_user_prompt(&mut self, content: &[ContentBlock]) -> ConversationChange {
+        let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
+        if blocks.is_empty() {
+            // A prompt the screen cannot draw still gets a row, so the turn
+            // has a message the answer can follow.
+            blocks.push(MessageContent::Text(String::new()));
+        }
+        let messages = Rc::make_mut(&mut self.messages);
+        messages.push(Message {
+            id: next_message_id(),
+            role: Role::User,
+            content: blocks,
+        });
+        ConversationChange::Appended {
+            index: messages.len() - 1,
+        }
     }
 
     pub(crate) fn push_stopped(&mut self, replied: bool) -> ConversationChange {
@@ -292,25 +307,8 @@ impl Conversation {
         block: Block,
         content: ContentBlock,
     ) -> Vec<ConversationChange> {
-        let content = match content {
-            ContentBlock::Image(image) => MessageContent::Image {
-                mime_type: image.mime_type.clone(),
-            },
-            ContentBlock::Audio(audio) => MessageContent::Audio {
-                mime_type: audio.mime_type.clone(),
-            },
-            ContentBlock::ResourceLink(link) => MessageContent::Resource {
-                uri: link.uri.clone(),
-                title: Some(link.name.clone()).filter(|name| !name.is_empty()),
-            },
-            // Embedded contents carry their payload, not a URI; name the kind.
-            ContentBlock::Resource(_) => MessageContent::Resource {
-                uri: "embedded resource".to_owned(),
-                title: None,
-            },
-            // A text block never reaches here; keep the shape total.
-            ContentBlock::Text(text) => MessageContent::Text(text.text),
-            _ => return Vec::new(),
+        let Some(content) = display(content) else {
+            return Vec::new();
         };
         let _ = block;
         let (index, opened) = self.blocks(role);
@@ -325,6 +323,30 @@ impl Conversation {
     /// The message at `index`, for a screen that only updates what changed.
     pub(crate) fn message(&self, index: usize) -> Option<&Message> {
         self.messages.get(index)
+    }
+}
+
+/// One content block as the transcript shows it. Content Wings cannot draw
+/// keeps its kind instead of being dropped silently into a debug dump.
+fn display(content: ContentBlock) -> Option<MessageContent> {
+    match content {
+        ContentBlock::Text(text) => Some(MessageContent::Text(text.text)),
+        ContentBlock::Image(image) => Some(MessageContent::Image {
+            mime_type: image.mime_type,
+        }),
+        ContentBlock::Audio(audio) => Some(MessageContent::Audio {
+            mime_type: audio.mime_type,
+        }),
+        ContentBlock::ResourceLink(link) => Some(MessageContent::Resource {
+            uri: link.uri,
+            title: Some(link.name).filter(|name| !name.is_empty()),
+        }),
+        // Embedded contents carry their payload, not a URI; name the kind.
+        ContentBlock::Resource(_) => Some(MessageContent::Resource {
+            uri: "embedded resource".to_owned(),
+            title: None,
+        }),
+        _ => None,
     }
 }
 
@@ -372,7 +394,7 @@ mod tests {
             "hi".into(),
         )));
         conversation.apply(chunk("hello"));
-        conversation.push_user("second".into());
+        conversation.push_user_prompt(&["second".into()]);
         let messages = conversation.shared();
         assert_eq!(messages.len(), 3);
         assert_eq!(
@@ -384,9 +406,9 @@ mod tests {
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
         let mut first = Conversation::new();
-        first.push_user("one".into());
+        first.push_user_prompt(&["one".into()]);
         let mut second = Conversation::new();
-        second.push_user("two".into());
+        second.push_user_prompt(&["two".into()]);
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
     }
 }
@@ -447,7 +469,7 @@ mod change_tests {
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
-        conversation.push_user("next".into());
+        conversation.push_user_prompt(&["next".into()]);
         assert_eq!(
             conversation.apply(text("again")),
             [ConversationChange::Appended { index: 2 }]
@@ -513,7 +535,7 @@ mod first_block_tests {
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
         let mut conversation = Conversation::new();
-        conversation.push_user("please read this".into());
+        conversation.push_user_prompt(&["please read this".into()]);
         assert_eq!(
             conversation.apply(SessionUpdate::ToolCall(ToolCall::new("read", "Read"))),
             [ConversationChange::Appended { index: 1 }]

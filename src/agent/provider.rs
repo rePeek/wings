@@ -2,7 +2,7 @@
 //! Credentials and defaults are owned and persisted by Goose; Wings only tracks
 //! the state it has read and the current authentication flow.
 
-use crate::general::acp::{Backend, ConfigKey, Defaults, DeviceCode, Provider, ProviderAction};
+use super::acp::{Backend, ConfigKey, Defaults, DeviceCode, Provider, ProviderAction};
 use gpui_kit::Context;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -318,7 +318,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn authentication_is_serialized_and_codes_clear_on_failure(cx: &mut gpui_kit::TestAppContext) {
-        use crate::general::acp::{Backend, Command, DeviceCode};
+        use crate::agent::acp::{Backend, Command, DeviceCode};
 
         let (commands, requests) = async_channel::unbounded();
         let state = cx.new(|_| Providers::new(Backend::from_sender(commands)));

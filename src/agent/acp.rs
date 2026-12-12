@@ -261,6 +261,7 @@ pub(crate) enum BackendEvent {
 pub(crate) enum Command {
     New {
         request: RequestId,
+        working_dir: std::path::PathBuf,
     },
     List {
         request: RequestId,
@@ -268,11 +269,12 @@ pub(crate) enum Command {
     Load {
         request: RequestId,
         id: String,
+        working_dir: std::path::PathBuf,
     },
     Prompt {
         turn: TurnId,
         session: String,
-        text: String,
+        content: Vec<ContentBlock>,
     },
     SetConfigOption {
         session: String,
@@ -294,21 +296,30 @@ pub(crate) struct ProviderRequest {
 impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::New { request: a }, Self::New { request: b }) => a == b,
+            (Self::New { request: a, .. }, Self::New { request: b, .. }) => a == b,
             (Self::List { request: a }, Self::List { request: b }) => a == b,
-            (Self::Load { request: ar, id: a }, Self::Load { request: br, id: b }) => {
-                ar == br && a == b
-            }
+            (
+                Self::Load {
+                    request: ar,
+                    id: a,
+                    working_dir: aw,
+                },
+                Self::Load {
+                    request: br,
+                    id: b,
+                    working_dir: bw,
+                },
+            ) => ar == br && a == b && aw == bw,
             (
                 Self::Prompt {
                     turn: at,
                     session: a,
-                    text: b,
+                    content: b,
                 },
                 Self::Prompt {
                     turn: bt,
                     session: c,
-                    text: d,
+                    content: d,
                 },
             ) => at == bt && a == c && b == d,
             (
@@ -336,7 +347,7 @@ pub(crate) struct Backend {
     commands: async_channel::Sender<Command>,
 }
 
-/// The single consumer side of the backend; owned by the root screen.
+/// The single consumer side of the backend; owned by the agent client.
 pub(crate) struct BackendEvents {
     pub(crate) events: async_channel::Receiver<BackendEvent>,
     pub(crate) closed: async_channel::Receiver<()>,
@@ -360,17 +371,30 @@ impl Backend {
         (Backend { commands }, BackendEvents { events, closed })
     }
 
-    pub(crate) fn new_session(&self, request: RequestId) -> BackendResult<()> {
+    pub(crate) fn new_session(
+        &self,
+        request: RequestId,
+        working_dir: std::path::PathBuf,
+    ) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::New { request })
+            .send_blocking(Command::New {
+                request,
+                working_dir,
+            })
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn load_session(&self, request: RequestId, id: SessionId) -> BackendResult<()> {
+    pub(crate) fn load_session(
+        &self,
+        request: RequestId,
+        id: SessionId,
+        working_dir: std::path::PathBuf,
+    ) -> BackendResult<()> {
         self.commands
             .send_blocking(Command::Load {
                 request,
                 id: id.to_string(),
+                working_dir,
             })
             .map_err(|_| "Goose is not running".to_owned())
     }
@@ -381,12 +405,17 @@ impl Backend {
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn prompt(&self, id: SessionId, turn: TurnId, text: String) -> BackendResult<()> {
+    pub(crate) fn prompt(
+        &self,
+        id: SessionId,
+        turn: TurnId,
+        content: Vec<ContentBlock>,
+    ) -> BackendResult<()> {
         self.commands
             .send_blocking(Command::Prompt {
                 turn,
                 session: id.to_string(),
-                text,
+                content,
             })
             .map_err(|_| "Goose is not running".to_owned())
     }
@@ -455,7 +484,7 @@ fn agent_config() -> AcpAgentConfig {
             let legacy = std::env::current_dir()
                 .ok()
                 .map(|dir| dir.join(".wings/goose"));
-            super::config::goose_root(legacy, super::config::data_dir().join("goose"))
+            crate::config::goose_root(legacy, crate::config::data_dir().join("goose"))
         });
     AcpAgentConfig::new("goose")
         .arg("acp")
@@ -728,7 +757,6 @@ async fn serve(
     initialize.client_capabilities.meta = Some(client_meta());
     let init = connection.send_request(initialize).block_task().await?;
     let caps = init.agent_capabilities;
-    let cwd = std::env::current_dir().map_err(Error::into_internal_error)?;
 
     let mut command = first;
     loop {
@@ -736,7 +764,7 @@ async fn serve(
             return Ok(());
         }
         // A failed command reports itself and never tears down the connection.
-        if !dispatch(&connection, &cwd, &caps, command, &tx).await {
+        if !dispatch(&connection, &caps, command, &tx).await {
             return Ok(());
         }
         match rx.recv().await {
@@ -748,7 +776,6 @@ async fn serve(
 
 async fn dispatch(
     connection: &ConnectionTo<Agent>,
-    cwd: &std::path::Path,
     caps: &AgentCapabilities,
     command: Command,
     tx: &async_channel::Sender<BackendEvent>,
@@ -769,9 +796,9 @@ async fn dispatch(
         Command::Prompt {
             turn,
             session,
-            text,
+            content,
         } => {
-            let request = PromptRequest::new(SessionId::new(session.clone()), vec![text.into()]);
+            let request = PromptRequest::new(SessionId::new(session.clone()), content);
             let future = connection.send_request(request);
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -813,8 +840,11 @@ async fn dispatch(
             });
             true
         }
-        Command::New { request } => match connection
-            .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+        Command::New {
+            request,
+            working_dir,
+        } => match connection
+            .send_request(NewSessionRequest::new(working_dir))
             .block_task()
             .await
         {
@@ -834,7 +864,7 @@ async fn dispatch(
                 .await
                 .is_ok(),
         },
-        Command::Load { request, id } if !caps.load_session => tx
+        Command::Load { request, id, .. } if !caps.load_session => tx
             .send(BackendEvent::Session(SessionEvent::LoadFailed {
                 request,
                 id: SessionId::new(id),
@@ -842,10 +872,14 @@ async fn dispatch(
             }))
             .await
             .is_ok(),
-        Command::Load { request, id } => match connection
+        Command::Load {
+            request,
+            id,
+            working_dir,
+        } => match connection
             .send_request(LoadSessionRequest::new(
                 SessionId::new(id.clone()),
-                cwd.to_path_buf(),
+                working_dir,
             ))
             .block_task()
             .await
@@ -1223,7 +1257,9 @@ mod integration_tests {
         SessionId,
         Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
     )> {
-        backend.new_session(RequestId::new(1)).unwrap();
+        backend
+            .new_session(RequestId::new(1), std::env::current_dir().unwrap())
+            .unwrap();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
                 .await
@@ -1309,7 +1345,7 @@ mod integration_tests {
             .prompt(
                 id.clone(),
                 TurnId::next(),
-                "Reply with the single word: pong".into(),
+                vec!["Reply with the single word: pong".into()],
             )
             .unwrap();
         let mut updates = 0;

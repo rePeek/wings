@@ -4,7 +4,7 @@
 //! holds appearance only, and lives in the platform's data directory so a
 //! development build and an installed one can keep separate state.
 
-use crate::general::theme;
+use crate::theme;
 use gpui_kit::component::ThemeMode;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};

@@ -1,8 +1,8 @@
 mod appearance;
 mod models;
 
-use crate::general::config::Config;
-use crate::general::provider::Providers;
+use crate::agent::Providers;
+use crate::config::Config;
 use gpui_kit::{component::setting::Settings, *};
 use models::ModelsScreen;
 
@@ -77,9 +77,9 @@ impl SettingsScreen {
 #[cfg(test)]
 mod tests {
     use super::SettingsScreen;
-    use crate::general::acp::Backend;
-    use crate::general::config::Config;
-    use crate::general::provider::Providers;
+    use crate::agent::Backend;
+    use crate::agent::Providers;
+    use crate::config::Config;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Empty, TestAppContext, WindowOptions};
 

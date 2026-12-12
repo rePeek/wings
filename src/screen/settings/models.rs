@@ -1,10 +1,9 @@
 //! Models page of the Settings screen. Goose owns providers, credentials and
 //! sign-in; this page only lists them and asks [`Providers`] to run actions.
 
-use crate::general::acp::{ConfigKey, Provider};
-use crate::general::provider::{
-    Providers, editable_keys, needs_sign_in, uses_api_key, visible_in_models,
-};
+use crate::agent::ConfigKey;
+use crate::agent::Provider;
+use crate::agent::{Providers, editable_keys, needs_sign_in, uses_api_key, visible_in_models};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
@@ -480,11 +479,9 @@ fn refresh_group(providers: Entity<Providers>, busy: bool) -> SettingGroup {
 
 #[cfg(test)]
 mod tests {
-    use crate::general::acp::{
-        Backend, Command, Defaults, Provider, ProviderAction, ProviderSetup,
-    };
-    use crate::general::config::Config;
-    use crate::general::provider::Providers;
+    use crate::agent::testing::{Backend, Command, Defaults, ProviderAction, ProviderSetup};
+    use crate::agent::{Provider, Providers};
+    use crate::config::Config;
     use crate::screen::settings::SettingsScreen;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};

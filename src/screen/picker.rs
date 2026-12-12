@@ -1,4 +1,4 @@
-use crate::general::keys::{PickerDown, PickerOpen, PickerUp};
+use crate::keys::{PickerDown, PickerOpen, PickerUp};
 use agent_client_protocol::schema::v1::SessionInfo;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{

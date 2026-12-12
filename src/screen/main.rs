@@ -2,27 +2,21 @@ use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
 use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
-use crate::chat::{Chat, ChatEffect};
-use crate::general::acp::{
-    Backend, BackendEvent, BackendEvents, ConnectionEvent, PermissionId, ProviderEvent,
-};
-use crate::general::config::Config;
-use crate::general::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
-use crate::general::permission::Permissions;
-use crate::general::provider::Providers;
-use crate::general::session::{Sessions, SessionsEvent};
-use agent_client_protocol::schema::v1::SessionId;
+use crate::agent::{AgentClient, AgentClientEvent, AgentOptions, PermissionId};
+use crate::chat::Chat;
+use crate::config::Config;
+use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
+use agent_client_protocol::schema::v1::{SessionId, SessionInfo};
 use gpui_kit::{component::WindowExt, *};
 
-/// Root of the application: assembles the chat, owns overlay lifecycles, routes
-/// backend events, and coordinates shutdown.
+/// Root of the application: assembles the chat and owns the overlay lifecycles.
+///
+/// The agent side is not built or routed here: [`AgentClient`] is started once
+/// by the application and the screen only reads what it publishes.
 pub(crate) struct MainScreen {
-    backend: Backend,
-    sessions: Entity<Sessions>,
-    permissions: Entity<Permissions>,
+    client: Entity<AgentClient>,
     config: Entity<Config>,
     chat: Entity<Chat>,
-    providers: Entity<Providers>,
     chat_screen: Entity<ChatScreen>,
     settings: Option<Entity<SettingsScreen>>,
     permission: Option<Entity<PermissionDialog>>,
@@ -31,62 +25,38 @@ pub(crate) struct MainScreen {
     permission_subscription: Option<Subscription>,
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
-    stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
-    _updates: Task<()>,
-    _quit: Subscription,
+    stored: Vec<SessionInfo>,
+    _permissions: Subscription,
+    _listings: Subscription,
 }
 
 impl MainScreen {
     pub(crate) fn new(
-        backend: Backend,
-        events: BackendEvents,
+        client: Entity<AgentClient>,
         config: Entity<Config>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let BackendEvents { events, closed } = events;
-
-        let sessions = cx.new(|_| Sessions::new(backend.clone()));
         // Appearance is applied before anything draws, then remembered.
         config.update(cx, |config, cx| config.apply(window, cx));
-        let permissions = cx.new(|_| Permissions::new());
-        let providers = cx.new(|_| Providers::new(backend.clone()));
-        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions.clone(), cx));
+
+        let agent = client.update(cx, |client, cx| client.create(AgentOptions::default(), cx));
+        let chat = cx.new(|cx| Chat::new(agent, cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
-        let quit = cx.on_app_quit(move |this: &mut Self, _| {
-            let _ = this.backend.shutdown();
-            let done = closed.clone();
-            async move {
-                let _ = done.recv().await;
-            }
+        // The client owns the permission queue; the screen shows what is active.
+        let permissions = client.read(cx).permissions();
+        let permissions_observer = cx.observe_in(&permissions, window, |this, _, window, cx| {
+            this.sync_permission(window, cx)
         });
-
-        let task = cx.spawn_in(window, async move |owner, cx| {
-            while let Ok(event) = events.recv().await {
-                let updated = owner.update_in(cx, |this, window, cx| {
-                    this.route_event(event, window, cx);
-                });
-                if updated.is_err() {
-                    return;
-                }
-            }
-            let _ = owner.update_in(cx, |this, window, cx| {
-                this.route_event(
-                    BackendEvent::Connection(ConnectionEvent::Disconnected),
-                    window,
-                    cx,
-                );
-            });
+        let listings = cx.subscribe(&client, |this, _, event: &AgentClientEvent, cx| {
+            this.on_client_event(event, cx)
         });
 
         Self {
-            backend,
-            sessions,
-            permissions,
+            client,
             config,
             chat,
-            providers,
             chat_screen,
             settings: None,
             permission: None,
@@ -95,71 +65,25 @@ impl MainScreen {
             picker: None,
             picker_subscription: None,
             stored: Vec::new(),
-            _updates: task,
-            _quit: quit,
+            _permissions: permissions_observer,
+            _listings: listings,
         }
     }
 
-    fn route_event(&mut self, event: BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Providers own their own sign-in codes and connection state.
-        match &event {
-            BackendEvent::Provider(ProviderEvent::DeviceCode(code)) => {
-                let code = code.clone();
-                self.providers.update(cx, |providers, cx| {
-                    providers.set_device_code(Some(code), cx)
-                });
-                return;
-            }
-            BackendEvent::Connection(ConnectionEvent::Disconnected) => {
-                self.providers
-                    .update(cx, |providers, cx| providers.on_disconnected(cx));
-                // Nothing can be approved over a connection that is gone.
-                self.permissions
-                    .update(cx, |permissions, cx| permissions.clear(cx));
-            }
-            BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
-                self.providers
-                    .update(cx, |providers, cx| providers.on_failed(message.clone(), cx));
-                self.permissions
-                    .update(cx, |permissions, cx| permissions.clear(cx));
-            }
-            _ => {}
-        }
-
-        // Everyone else learns about a session from the shared collection.
-        let notices = self
-            .sessions
-            .update(cx, |sessions, cx| sessions.receive(event, cx));
-        let mut effects = Vec::new();
-        for notice in notices {
-            if let SessionsEvent::Listed(sessions) = &notice {
-                self.store_listing(sessions.clone(), cx);
-                continue;
-            }
-            if let SessionsEvent::ListFailed(message) = &notice {
+    fn on_client_event(&mut self, event: &AgentClientEvent, cx: &mut Context<Self>) {
+        match event {
+            AgentClientEvent::Listed(sessions) => self.store_listing(sessions.clone(), cx),
+            AgentClientEvent::ListFailed(message) => {
                 if let Some(picker) = self.picker.clone() {
                     let message = message.clone();
                     picker.update(cx, |picker, cx| picker.set_error(message, cx));
                 }
-                continue;
             }
-            if let SessionsEvent::Permission(permission) = notice {
-                self.permissions
-                    .update(cx, |permissions, cx| permissions.request(*permission, cx));
-                continue;
-            }
-            effects.extend(self.chat.update(cx, |chat, cx| chat.receive(notice, cx)));
         }
-        self.apply_draft(effects, window, cx);
-        self.sync_permission(window, cx);
     }
 
     /// Keeps the picker in step with the newest listing.
-    fn store_listing(
-        &mut self,
-        stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
-        cx: &mut Context<Self>,
-    ) {
+    fn store_listing(&mut self, stored: Vec<SessionInfo>, cx: &mut Context<Self>) {
         self.stored = stored;
         if let Some(picker) = self.picker.clone() {
             let stored = self.stored.clone();
@@ -167,22 +91,13 @@ impl MainScreen {
         }
     }
 
-    fn apply_draft(
-        &mut self,
-        effects: Vec<ChatEffect>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chat_screen
-            .update(cx, |screen, cx| screen.apply_draft(effects, window, cx));
-    }
-
-    /// Keeps the permission dialog in step with the session's active request.
-    /// Keeps the dialog showing the request that is actually active: a promoted
-    /// request replaces the old dialog instead of reusing it.
+    /// Keeps the permission dialog showing the request that is actually active:
+    /// a promoted request replaces the old dialog instead of reusing it.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self
-            .permissions
+            .client
+            .read(cx)
+            .permissions()
             .read(cx)
             .active()
             .map(|permission| permission.id());
@@ -197,7 +112,8 @@ impl MainScreen {
         if self.permission.is_some() {
             return;
         }
-        let Some(permission) = self.permissions.read(cx).active() else {
+        let permissions = self.client.read(cx).permissions();
+        let Some(permission) = permissions.read(cx).active() else {
             return;
         };
         let description = permission.description();
@@ -247,9 +163,12 @@ impl MainScreen {
         if self.permission_id != Some(request) {
             return;
         }
-        self.permissions.update(cx, |permissions, cx| {
-            permissions.resolve(request, selection, cx)
-        });
+        self.client
+            .read(cx)
+            .permissions()
+            .update(cx, |permissions, cx| {
+                permissions.resolve(request, selection, cx)
+            });
         self.close_permission(window, cx);
         self.show_next_permission(window, cx);
     }
@@ -279,7 +198,7 @@ impl MainScreen {
             }
         });
         self.picker = Some(picker);
-        if let Err(error) = self.sessions.update(cx, |sessions, _| sessions.list()) {
+        if let Err(error) = self.client.update(cx, |client, _| client.list_sessions()) {
             self.chat.update(cx, |chat, cx| chat.show_error(error, cx));
         }
         cx.notify();
@@ -322,7 +241,7 @@ impl MainScreen {
             return;
         }
 
-        let providers = self.providers.clone();
+        let providers = self.client.read(cx).providers();
         let settings = cx.new(|cx| SettingsScreen::new(providers, self.config.clone(), cx));
         let weak = cx.entity().downgrade();
         SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
@@ -333,7 +252,9 @@ impl MainScreen {
                 });
             }
         });
-        self.providers
+        self.client
+            .read(cx)
+            .providers()
             .update(cx, |providers, cx| providers.refresh(cx));
         self.settings = Some(settings);
         cx.notify();
@@ -384,14 +305,13 @@ impl Render for MainScreen {
 #[cfg(test)]
 mod tests {
     use super::MainScreen;
-    use crate::general::acp::{
-        Backend, BackendEvent, BackendEvents, Command, ConnectionEvent, RequestId, SessionEvent,
-        fixtures,
+    use crate::agent::testing::{
+        BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
     };
-    use crate::general::config::Config;
-    use crate::general::session::{Message, SessionState as AppState};
+    use crate::agent::{AgentStatus as AppState, Message, PermissionId};
+    use crate::config::Config;
     use agent_client_protocol::schema::v1::{
-        ContentChunk, SessionId, SessionInfo, SessionNotification, SessionUpdate,
+        ContentChunk, SessionId, SessionNotification, SessionUpdate,
     };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
@@ -401,38 +321,30 @@ mod tests {
     struct Harness {
         handle: AnyWindowHandle,
         app: Entity<MainScreen>,
-        commands: async_channel::Receiver<Command>,
-        events: async_channel::Sender<BackendEvent>,
+        agents: TestClient,
     }
 
     fn open_with(cx: &mut TestAppContext, load: bool) -> Harness {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::general::keys::bind_keys(cx);
+            crate::keys::bind_keys(cx);
         });
-        let (commands_tx, commands) = async_channel::unbounded();
-        let (events, events_rx) = async_channel::unbounded();
-        let (_closed, closed) = async_channel::unbounded();
-        let backend = Backend::from_sender(commands_tx);
-        let backend_events = BackendEvents {
-            events: events_rx,
-            closed,
-        };
+        let agents = TestClient::open(cx);
+        let client = agents.client.clone();
         let (handle, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                     let config = cx.new(|_| {
                         Config::with_path(std::env::temp_dir().join("wings-main-test.json"))
                     });
-                    cx.new(|cx| MainScreen::new(backend, backend_events, config, window, cx))
+                    cx.new(|cx| MainScreen::new(client, config, window, cx))
                 })
             })
             .unwrap();
         let harness = Harness {
             handle,
             app,
-            commands,
-            events,
+            agents,
         };
         if load {
             harness.open_session(SESSION, cx);
@@ -445,33 +357,24 @@ mod tests {
     }
 
     impl Harness {
+        fn chat(&self, cx: &mut TestAppContext) -> Entity<crate::chat::Chat> {
+            cx.update(|cx| self.app.read(cx).chat.clone())
+        }
+
         fn send(&self, event: BackendEvent, cx: &mut TestAppContext) {
-            self.events.send_blocking(event).unwrap();
+            self.agents.feed(event, cx);
             cx.run_until_parked();
         }
 
-        /// Opens a session the way the picker does: ask, then answer the request.
+        /// Loads a stored session the way the picker does: ask, then answer.
         fn open_session(&self, id: &str, cx: &mut TestAppContext) {
-            let request = self.load(id, cx);
-            self.opened(request, id, cx);
-        }
-
-        /// Starts a load and returns the request that will name its answer.
-        fn load(&self, id: &str, cx: &mut TestAppContext) -> RequestId {
-            let sessions = cx.update(|cx| self.app.read(cx).sessions.clone());
-            sessions.update(cx, |sessions, _| {
-                sessions
-                    .load(SessionId::new(id.to_owned()))
-                    .expect("the backend channel is open")
+            let chat = self.chat(cx);
+            chat.update(cx, |chat, cx| {
+                chat.load_conversation(SessionId::new(id.to_owned()), cx)
             });
-            cx.run_until_parked();
-            let request = cx.update(|cx| sessions.read(cx).pending_request());
-            // The command itself is not what this caller is about.
-            let _ = self.commands.try_recv();
-            request
-        }
-
-        fn opened(&self, request: RequestId, id: &str, cx: &mut TestAppContext) {
+            let Command::Load { request, .. } = self.next() else {
+                panic!("expected a load request");
+            };
             self.send(
                 BackendEvent::Session(SessionEvent::Loaded {
                     request,
@@ -483,35 +386,22 @@ mod tests {
         }
 
         fn disconnected(&self, cx: &mut TestAppContext) {
-            self.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+            self.send(
+                BackendEvent::Connection(crate::agent::testing::ConnectionEvent::Disconnected),
+                cx,
+            );
         }
 
         fn next(&self) -> Command {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            loop {
-                if let Ok(command) = self.commands.try_recv() {
-                    return command;
-                }
-                assert!(std::time::Instant::now() < deadline, "no command within 1s");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            self.agents.next()
         }
 
-        /// The create request the window sent, so the test can answer it.
-        fn create_request(&self) -> RequestId {
-            match self.next() {
-                Command::New { request } => request,
-                other => panic!("expected a create request, got {other:?}"),
-            }
+        fn create_request(&self) -> crate::agent::testing::RequestId {
+            self.agents.create_request()
         }
 
         fn state(&self, cx: &mut TestAppContext) -> AppState {
-            cx.update(|cx| {
-                self.app
-                    .read(cx)
-                    .chat
-                    .read_with(cx, |chat, cx| chat.state(cx))
-            })
+            cx.update(|cx| self.app.read(cx).chat.read(cx).state(cx))
         }
 
         fn messages(&self, cx: &mut TestAppContext) -> Vec<Message> {
@@ -524,12 +414,7 @@ mod tests {
         }
 
         fn session_id(&self, cx: &mut TestAppContext) -> Option<SessionId> {
-            cx.update(|cx| {
-                self.app
-                    .read(cx)
-                    .chat
-                    .read_with(cx, |chat, cx| chat.id(cx).cloned())
-            })
+            cx.update(|cx| self.app.read(cx).chat.read_with(cx, |chat, cx| chat.id(cx)))
         }
 
         fn draft(&self, cx: &mut TestAppContext) -> String {
@@ -558,7 +443,7 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::general::keys::OpenSettings), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSettings), cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -581,7 +466,7 @@ mod tests {
         assert!(cx.update(|cx| harness.app.read(cx).settings.is_none()));
         // Opening Models asks Goose for its providers; it never sends a prompt.
         assert!(matches!(harness.next(), Command::Providers(_)));
-        assert!(harness.commands.try_recv().is_err());
+        assert!(harness.agents.commands.try_recv().is_err());
     }
 
     #[gpui_kit::test]
@@ -591,13 +476,13 @@ mod tests {
         let Command::Prompt {
             turn,
             session,
-            text,
+            content,
         } = harness.next()
         else {
             panic!("expected a prompt");
         };
         assert_eq!(session, SESSION);
-        assert_eq!(text, "hello");
+        assert_eq!(crate::agent::testing::prompt_text(&content), "hello");
         let _ = turn;
         assert_eq!(harness.state(cx), AppState::Prompting);
         assert_eq!(harness.draft(cx), "");
@@ -659,10 +544,10 @@ mod tests {
 
         harness.type_and_send(cx, "second");
         cx.update_window(harness.handle, |_, window, cx| {
-            window.dispatch_action(Box::new(crate::general::keys::NewSession), cx);
+            window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
         .unwrap();
-        assert!(harness.commands.try_recv().is_err());
+        assert!(harness.agents.commands.try_recv().is_err());
 
         harness.send(fixtures::finished(SESSION, turn), cx);
         assert_eq!(harness.state(cx), AppState::Idle);
@@ -671,11 +556,14 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        let Command::Prompt { session, text, .. } = harness.next() else {
+        let Command::Prompt {
+            session, content, ..
+        } = harness.next()
+        else {
             panic!("expected a prompt");
         };
         assert_eq!(session, SESSION);
-        assert_eq!(text, "second");
+        assert_eq!(crate::agent::testing::prompt_text(&content), "second");
     }
 
     #[gpui_kit::test]
@@ -703,7 +591,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         reply.assert_selected("allow");
-        assert!(harness.commands.try_recv().is_err());
+        assert!(harness.agents.commands.try_recv().is_err());
         assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
     }
 
@@ -722,7 +610,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         reply.assert_cancelled();
-        assert!(harness.commands.try_recv().is_err());
+        assert!(harness.agents.commands.try_recv().is_err());
         assert_eq!(harness.state(cx), AppState::Prompting);
     }
 
@@ -732,7 +620,7 @@ mod tests {
         let (event, mut reply) = fixtures::permission("other-session");
         harness.send(event, cx);
         reply.assert_cancelled();
-        assert!(harness.commands.try_recv().is_err());
+        assert!(harness.agents.commands.try_recv().is_err());
         assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
     }
 
@@ -770,7 +658,13 @@ mod tests {
         harness.send(history(SESSION, "current answer"), cx);
         assert_eq!(harness.messages(cx).len(), 1);
 
-        let request = harness.load("session-b", cx);
+        let chat = harness.chat(cx);
+        chat.update(cx, |chat, cx| {
+            chat.load_conversation(SessionId::new("session-b"), cx)
+        });
+        let Command::Load { request, .. } = harness.next() else {
+            panic!("expected a load request");
+        };
         harness.send(history("session-b", "stale history"), cx);
         harness.send(
             BackendEvent::Session(SessionEvent::LoadFailed {
@@ -793,10 +687,23 @@ mod tests {
         let harness = open(cx);
         harness.send(history(SESSION, "current answer"), cx);
 
-        let request = harness.load("session-b", cx);
+        let chat = harness.chat(cx);
+        chat.update(cx, |chat, cx| {
+            chat.load_conversation(SessionId::new("session-b"), cx)
+        });
+        let Command::Load { request, .. } = harness.next() else {
+            panic!("expected a load request");
+        };
         harness.send(history("session-b", "loaded history"), cx);
-        assert_eq!(harness.state(cx), AppState::LoadingSession);
-        harness.opened(request, "session-b", cx);
+        assert_eq!(harness.state(cx), AppState::Loading);
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                request,
+                id: SessionId::new("session-b"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
 
         assert_eq!(harness.state(cx), AppState::Idle);
         let messages = harness.messages(cx);
@@ -808,9 +715,9 @@ mod tests {
     #[gpui_kit::test]
     fn a_load_still_needs_an_agent_command(cx: &mut TestAppContext) {
         let harness = open(cx);
-        let sessions = cx.update(|cx| harness.app.read(cx).sessions.clone());
-        sessions.update(cx, |sessions, _| {
-            sessions.load(SessionId::new("session-b")).unwrap()
+        let chat = harness.chat(cx);
+        chat.update(cx, |chat, cx| {
+            chat.load_conversation(SessionId::new("session-b"), cx)
         });
         assert!(matches!(
             harness.next(),
@@ -823,8 +730,8 @@ mod tests {
         let harness = open_with(cx, false);
         cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_eq!(harness.state(cx), AppState::Idle);
-        assert!(harness.commands.try_recv().is_err());
+        assert_eq!(harness.state(cx), AppState::Ready);
+        assert!(harness.agents.commands.try_recv().is_err());
         assert!(harness.session_id(cx).is_none());
     }
 
@@ -835,7 +742,7 @@ mod tests {
 
         // No session yet, so the draft becomes a session request.
         let request = harness.create_request();
-        assert_eq!(harness.state(cx), AppState::CreatingSession);
+        assert_eq!(harness.state(cx), AppState::Creating);
 
         harness.send(
             BackendEvent::Session(SessionEvent::Created {
@@ -850,16 +757,32 @@ mod tests {
         let Command::Prompt {
             turn,
             session,
-            text,
+            content,
         } = harness.next()
         else {
             panic!("expected a prompt");
         };
         assert_eq!(session, SESSION);
-        assert_eq!(text, "hello");
+        assert_eq!(crate::agent::testing::prompt_text(&content), "hello");
         assert_eq!(harness.state(cx), AppState::Prompting);
         harness.send(fixtures::finished(SESSION, turn), cx);
         assert_eq!(harness.state(cx), AppState::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_launch_is_shown_above_the_composer(cx: &mut TestAppContext) {
+        let harness = open_with(cx, false);
+        harness.send(
+            BackendEvent::Connection(ConnectionEvent::Failed("goose is missing".into())),
+            cx,
+        );
+        assert_eq!(harness.state(cx), AppState::Disconnected);
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).chat.read_with(cx, |chat, cx| chat
+                .error(cx)
+                .map(|error| error.message().to_owned()))),
+            Some("goose is missing".to_owned())
+        );
     }
 
     #[gpui_kit::test]
@@ -888,30 +811,26 @@ mod tests {
 
         harness.type_and_send(cx, "again");
         // The session the user was in is loaded again instead of a new one.
-        assert!(matches!(
-            harness.next(),
-            Command::Load { id, .. } if id == SESSION
-        ));
-        let request = cx.update(|cx| harness.app.read(cx).sessions.clone());
-        let request = cx.update(|cx| request.read(cx).pending_request());
-        harness.opened(request, SESSION, cx);
-        let Command::Prompt { session, text, .. } = harness.next() else {
+        let Command::Load { request, id, .. } = harness.next() else {
+            panic!("expected a load request");
+        };
+        assert_eq!(id, SESSION);
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                request,
+                id: SessionId::new(SESSION),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        let Command::Prompt {
+            session, content, ..
+        } = harness.next()
+        else {
             panic!("expected a prompt");
         };
         assert_eq!(session, SESSION);
-        assert_eq!(text, "again");
-    }
-
-    fn listed(request: RequestId) -> BackendEvent {
-        BackendEvent::Session(SessionEvent::Listed {
-            request,
-            sessions: vec![
-                SessionInfo::new(SessionId::new("first"), std::path::PathBuf::from("/wings"))
-                    .title("First chat"),
-                SessionInfo::new(SessionId::new("second"), std::path::PathBuf::from("/wings"))
-                    .title("Second chat"),
-            ],
-        })
+        assert_eq!(crate::agent::testing::prompt_text(&content), "again");
     }
 
     #[gpui_kit::test]
@@ -919,7 +838,7 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -927,21 +846,28 @@ mod tests {
         let Command::List { request } = harness.next() else {
             panic!("expected a listing request");
         };
-        harness.send(listed(request), cx);
+        harness.send(TestClient::listed(request, &["first", "second"]), cx);
 
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("session-second", cx);
         })
         .unwrap();
-        let Command::Load { request, id } = harness.next() else {
+        let Command::Load { request, id, .. } = harness.next() else {
             panic!("expected a load request");
         };
         assert_eq!(id, "second");
         assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
 
         harness.send(history("second", "stored answer"), cx);
-        harness.opened(request, "second", cx);
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                request,
+                id: SessionId::new("second"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
         assert_eq!(harness.state(cx), AppState::Idle);
         assert_eq!(harness.messages(cx)[0].text(), "stored answer");
     }
@@ -954,7 +880,7 @@ mod tests {
 
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -966,7 +892,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
         assert_eq!(harness.state(cx), AppState::Prompting);
-        assert!(harness.commands.try_recv().is_err());
+        assert!(harness.agents.commands.try_recv().is_err());
     }
 
     #[gpui_kit::test]
@@ -1004,14 +930,14 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
             window.render_frame(cx);
         })
         .unwrap();
         let Command::List { request } = harness.next() else {
             panic!("expected a listing request");
         };
-        harness.send(listed(request), cx);
+        harness.send(TestClient::listed(request, &["first", "second"]), cx);
         cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
 
@@ -1028,14 +954,14 @@ mod tests {
 
         // Search narrows the list: "first" leaves one row, Enter opens it.
         cx.update_window(harness.handle, |_, window, cx| {
-            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
             window.render_frame(cx);
         })
         .unwrap();
         let Command::List { request } = harness.next() else {
             panic!("expected a listing request");
         };
-        harness.send(listed(request), cx);
+        harness.send(TestClient::listed(request, &["first", "second"]), cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.input("first", cx);
@@ -1072,8 +998,6 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_dialog_for_a_replaced_request_is_not_answered(cx: &mut TestAppContext) {
-        use crate::general::acp::PermissionId;
-
         let harness = open(cx);
         let (first, mut first_reply) = fixtures::permission(SESSION);
         harness.send(first, cx);
@@ -1101,7 +1025,7 @@ mod tests {
         harness.type_and_send(cx, "keep me");
 
         // The resume request fails: the draft comes back.
-        let Command::Load { request, id } = harness.next() else {
+        let Command::Load { request, id, .. } = harness.next() else {
             panic!("expected a load request");
         };
         assert_eq!(id, SESSION);
@@ -1118,21 +1042,19 @@ mod tests {
         // Starting a new session must not resend the stale prompt.
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_action(Box::new(crate::general::keys::NewSession), cx);
+            window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
         .unwrap();
-        let request = harness.create_request();
-        harness.send(
-            BackendEvent::Session(SessionEvent::Created {
-                request,
-                id: SessionId::new("fresh"),
-                options: Vec::new(),
-            }),
-            cx,
-        );
+        assert_eq!(harness.state(cx), AppState::Ready);
         assert!(
-            harness.commands.try_recv().is_err(),
+            harness.agents.commands.try_recv().is_err(),
             "the stale draft must not be sent into a new session"
         );
+        assert_eq!(
+            harness.draft(cx),
+            "keep me",
+            "the draft stays with its user"
+        );
+        assert!(harness.session_id(cx).is_none());
     }
 }

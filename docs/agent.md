@@ -13,7 +13,7 @@ just run
 
 No server, port or secret key. Wings needs the `goose` binary on `PATH` (the devShell provides it) and a provider
 configured in Goose. A packaged build will point `AcpAgent` at the bundled binary
-instead — see `agent_config()` in `src/general/acp.rs`. Goose keeps its state in
+instead — see `agent_config()` in `src/agent/acp.rs`. Goose keeps its state in
 the platform data directory; a checkout that already has `.wings/goose` keeps
 using it, and `WINGS_GOOSE_ROOT` overrides both.
 

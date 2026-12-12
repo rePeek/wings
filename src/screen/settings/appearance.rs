@@ -1,6 +1,6 @@
 //! Appearance page: theme and base font size, remembered between runs.
 
-use crate::general::config::Config;
+use crate::config::Config;
 use gpui_kit::{
     component::{
         ActiveTheme, ThemeMode,

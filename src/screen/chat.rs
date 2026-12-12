@@ -1,7 +1,8 @@
 use super::message::{self, MessageView};
-use crate::chat::{Chat, ChatEffect};
-use crate::general::session::SessionState;
-use crate::general::session::{ConfigOptionView, ConversationChange, Message, Session};
+use crate::agent::{
+    AgentEvent, AgentState, AgentStatus, ConfigOptionView, ConversationChange, Message,
+};
+use crate::chat::{Chat, ChatEffect, ChatEvent};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
@@ -18,7 +19,7 @@ use std::{collections::HashMap, rc::Rc};
 /// Business state supplied by Chat; presentation is derived here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChatState {
-    pub(crate) state: SessionState,
+    pub(crate) state: AgentStatus,
     pub(crate) has_session: bool,
     pub(crate) error: Option<SharedString>,
     /// The agent's options as last read. Part of the state so a new value
@@ -29,17 +30,18 @@ pub(crate) struct ChatState {
 }
 
 /// Conversation screen: transcript list plus composer. It observes [`Chat`] and
-/// follows the session it shows, so a streamed chunk touches one message view.
+/// follows the agent it shows, so a streamed chunk touches one message view.
 pub(crate) struct ChatScreen {
     chat: Entity<Chat>,
     input: Entity<TextareaState>,
-    session: Option<Entity<Session>>,
+    agent: Option<Entity<AgentState>>,
     messages: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
     state: ChatState,
     _input: Subscription,
     _chat: Subscription,
-    _session: Option<Subscription>,
+    _chat_events: Subscription,
+    _agent: Option<Subscription>,
 }
 
 impl ChatScreen {
@@ -57,14 +59,20 @@ impl ChatScreen {
             }
         });
         let chat_subscription = cx.observe(&chat, |this, _, cx| this.sync_from_chat(cx));
-        Self {
+        // A prompt the agent never received comes back after the fact.
+        let chat_events =
+            cx.subscribe_in(&chat, window, |this, _, event: &ChatEvent, window, cx| {
+                let ChatEvent::RestoreDraft(text) = event;
+                this.restore_draft(text.clone(), window, cx);
+            });
+        let mut screen = Self {
             chat,
             input,
-            session: None,
+            agent: None,
             messages: Rc::new(Vec::new()),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             state: ChatState {
-                state: SessionState::Idle,
+                state: AgentStatus::Ready,
                 has_session: false,
                 error: None,
                 config: Rc::default(),
@@ -72,26 +80,28 @@ impl ChatScreen {
             },
             _input: input_subscription,
             _chat: chat_subscription,
-            _session: None,
-        }
+            _chat_events: chat_events,
+            _agent: None,
+        };
+        // Start in step with the agent the business already holds.
+        screen.sync_from_chat(cx);
+        screen
     }
 
-    /// Keeps the followed session current and the header state fresh. The
-    /// transcript itself is reloaded only when the session changes.
+    /// Keeps the followed agent current and the header state fresh. The
+    /// transcript itself is reloaded only when the agent changes.
     fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
-        let active = self.chat.read(cx).active_session();
-        let switched = active != self.session;
+        let active = self.chat.read(cx).active().state();
+        let switched = Some(&active) != self.agent.as_ref();
         if switched {
-            self._session = active.as_ref().map(|session| {
-                let session = session.clone();
-                cx.subscribe(
-                    &session,
-                    |this, session, change: &ConversationChange, cx| {
-                        this.apply_change(&session, *change, cx)
-                    },
-                )
-            });
-            self.session = active;
+            self._agent = Some(
+                cx.subscribe(&active, |this, state, event: &AgentEvent, cx| {
+                    if let AgentEvent::ConversationChanged(change) = event {
+                        this.apply_change(&state, *change, cx);
+                    }
+                }),
+            );
+            self.agent = Some(active);
         }
         if switched {
             self.reload(cx);
@@ -101,7 +111,9 @@ impl ChatScreen {
             ChatState {
                 state: chat.state(cx),
                 has_session: chat.id(cx).is_some(),
-                error: chat.error(cx).map(Into::into),
+                error: chat
+                    .error(cx)
+                    .map(|error| error.message().to_owned().into()),
                 config: chat.config_options(cx),
                 configuring: chat.configuring(cx),
             }
@@ -112,13 +124,13 @@ impl ChatScreen {
     /// One message changed: touch only that view.
     fn apply_change(
         &mut self,
-        session: &Entity<Session>,
+        agent: &Entity<AgentState>,
         change: ConversationChange,
         cx: &mut Context<Self>,
     ) {
         let index = match change {
             ConversationChange::Appended { index } => {
-                let Some(message) = session.read(cx).message(index).cloned() else {
+                let Some(message) = agent.read(cx).message(index).cloned() else {
                     return;
                 };
                 let scroll = self.scroll.downgrade();
@@ -139,7 +151,7 @@ impl ChatScreen {
                 return;
             }
         };
-        let Some(message) = session.read(cx).message(index).cloned() else {
+        let Some(message) = agent.read(cx).message(index).cloned() else {
             return;
         };
         let Some(view) = self.messages.get(index).cloned() else {
@@ -158,7 +170,7 @@ impl ChatScreen {
         cx.notify();
     }
 
-    /// Replaces the transcript wholesale; used when the shown session changes.
+    /// Replaces the transcript wholesale; used when the shown agent changes.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let messages = self.chat.read(cx).messages(cx);
         self.sync(&messages, cx);
@@ -173,15 +185,15 @@ impl ChatScreen {
 
     fn hint(&self) -> Option<&'static str> {
         match self.state.state {
-            SessionState::CreatingSession => Some("Starting the agent…"),
-            SessionState::LoadingSession => Some("Loading the session…"),
-            SessionState::Prompting => Some("Generating…"),
-            SessionState::Cancelling => Some("Stopping…"),
-            SessionState::Disconnected => Some("Disconnected · press Enter to reconnect"),
-            SessionState::Idle if !self.state.has_session => {
-                Some("Ask anything to start a session")
-            }
-            SessionState::Idle => None,
+            AgentStatus::Ready => Some("Ask anything to start a session"),
+            AgentStatus::Creating => Some("Starting the agent…"),
+            AgentStatus::Loading => Some("Loading the session…"),
+            AgentStatus::Prompting => Some("Generating…"),
+            AgentStatus::Cancelling => Some("Stopping…"),
+            AgentStatus::Disconnected => Some("Disconnected · press Enter to reconnect"),
+            AgentStatus::Configuring => None,
+            AgentStatus::Idle if !self.state.has_session => Some("Ask anything to start a session"),
+            AgentStatus::Idle => None,
         }
     }
 
@@ -325,7 +337,7 @@ impl ChatScreen {
             return div().into_any_element();
         }
         // Changing a setting mid-turn would race the prompt it applies to.
-        let enabled = self.state.state == SessionState::Idle && !self.state.configuring;
+        let enabled = self.state.state == AgentStatus::Idle && !self.state.configuring;
         let muted = cx.theme().muted_foreground;
         let screen = cx.entity();
         div()
@@ -440,28 +452,24 @@ impl Render for ChatScreen {
 #[cfg(test)]
 mod tests {
     use super::{ChatScreen, ChatState};
+    use crate::agent::testing::{TestClient, prompt_text};
+    use crate::agent::{AgentStatus, Message, MessageContent, MessageId, Role};
     use crate::chat::Chat;
-    use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent};
-    use crate::general::permission::Permissions;
-    use crate::general::session::{
-        Message, MessageContent, MessageId, Role, SessionState, Sessions,
-    };
-    use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
     use std::rc::Rc;
 
-    fn chat_entity(cx: &mut TestAppContext) -> Entity<Chat> {
-        let (tx, _rx) = async_channel::unbounded();
-        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
-        let permissions = cx.new(|_| Permissions::new());
-        cx.new(|cx| Chat::new(sessions, permissions, cx))
+    fn chat_entity(cx: &mut TestAppContext) -> (Entity<Chat>, TestClient) {
+        let agents = TestClient::open(cx);
+        let agent = agents.create(cx);
+        let chat = cx.new(|cx| Chat::new(agent, cx));
+        (chat, agents)
     }
 
     #[gpui_kit::test]
     fn session_state_controls_hints_and_submission(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let chat = chat_entity(cx);
+        let (chat, _agents) = chat_entity(cx);
         let (_, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat, window, cx))
@@ -471,11 +479,12 @@ mod tests {
         cx.update(|cx| {
             screen.update(cx, |screen, cx| {
                 for (state, hint) in [
-                    (SessionState::CreatingSession, "Starting the agent…"),
-                    (SessionState::LoadingSession, "Loading the session…"),
-                    (SessionState::Prompting, "Generating…"),
+                    (AgentStatus::Ready, "Ask anything to start a session"),
+                    (AgentStatus::Creating, "Starting the agent…"),
+                    (AgentStatus::Loading, "Loading the session…"),
+                    (AgentStatus::Prompting, "Generating…"),
                     (
-                        SessionState::Disconnected,
+                        AgentStatus::Disconnected,
                         "Disconnected · press Enter to reconnect",
                     ),
                 ] {
@@ -493,7 +502,7 @@ mod tests {
                 }
                 screen.set_state(
                     ChatState {
-                        state: SessionState::Idle,
+                        state: AgentStatus::Idle,
                         has_session: false,
                         error: None,
                         config: Rc::default(),
@@ -504,7 +513,7 @@ mod tests {
                 assert_eq!(screen.hint(), Some("Ask anything to start a session"));
                 screen.set_state(
                     ChatState {
-                        state: SessionState::Idle,
+                        state: AgentStatus::Idle,
                         has_session: true,
                         error: None,
                         config: Rc::default(),
@@ -534,7 +543,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
-        let chat = chat_entity(cx);
+        let (chat, _agents) = chat_entity(cx);
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat, window, cx))
@@ -580,7 +589,7 @@ mod tests {
     #[gpui_kit::test]
     fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let chat = chat_entity(cx);
+        let (chat, _agents) = chat_entity(cx);
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat, window, cx))
@@ -631,34 +640,10 @@ mod tests {
     #[gpui_kit::test]
     fn submitting_sends_through_chat_and_clears_the_accepted_draft(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (tx, commands) = async_channel::unbounded();
-        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
-        let permissions = cx.new(|_| Permissions::new());
-        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions, cx));
-        // A session already exists, so sending emits a Prompt immediately.
-        sessions.update(cx, |sessions, _| {
-            sessions
-                .load(SessionId::new("session"))
-                .expect("the backend channel is open");
-        });
-        let request = sessions.read_with(cx, |sessions, _| sessions.pending_request());
-        // The load command is not what this test is about.
-        let _ = commands.try_recv();
-        let notices = sessions.update(cx, |sessions, cx| {
-            sessions.receive(
-                BackendEvent::Session(SessionEvent::Loaded {
-                    request,
-                    id: SessionId::new("session"),
-                    options: Vec::new(),
-                }),
-                cx,
-            )
-        });
-        chat.update(cx, |chat, cx| {
-            for notice in notices {
-                chat.receive(notice, cx);
-            }
-        });
+        let agents = TestClient::open(cx);
+        // A session already exists, so sending emits a prompt immediately.
+        let agent = agents.open_session("session", cx);
+        let chat = cx.new(|cx| Chat::new(agent, cx));
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat, window, cx))
@@ -671,27 +656,69 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        let Command::Prompt { session, text, .. } = commands.try_recv().unwrap() else {
+        let crate::agent::testing::Command::Prompt {
+            session, content, ..
+        } = agents.next()
+        else {
             panic!("expected a prompt");
         };
         assert_eq!(session, "session");
-        assert_eq!(text, "hello");
-        cx.update(|cx| assert_eq!(screen.read(cx).draft(cx), ""));
+        assert_eq!(prompt_text(&content), "hello");
+        // The screen follows the agent it is showing, not the other way round.
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(screen.read(cx).state.state, AgentStatus::Prompting);
+            assert_eq!(screen.read(cx).draft(cx), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_rejected_prompt_comes_back_to_the_composer(cx: &mut TestAppContext) {
+        use crate::agent::testing::{BackendEvent, SessionEvent};
+
+        cx.update(gpui_kit::init);
+        let agents = TestClient::open(cx);
+        let agent = agents.create(cx);
+        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let (handle, screen) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ChatScreen::new(chat, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("keep me", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        // The first prompt asks for a session; the agent cannot start one.
+        let request = agents.create_request();
+        agents.feed(
+            BackendEvent::Session(SessionEvent::CreateFailed {
+                request,
+                message: "no provider".into(),
+            }),
+            cx,
+        );
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(cx.update(|cx| screen.read(cx).draft(cx)), "keep me");
     }
 }
 
 #[cfg(test)]
 mod config_tests {
+    use super::ChatScreen;
+    use crate::agent::testing::{BackendEvent, SessionEvent, TestClient};
     use crate::chat::Chat;
-    use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent};
-    use crate::general::permission::Permissions;
-    use crate::general::session::Sessions;
     use agent_client_protocol::schema::v1::{
         ConfigOptionUpdate, SessionConfigOption, SessionConfigSelectOption, SessionConfigValueId,
         SessionId, SessionNotification, SessionUpdate,
     };
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+    use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
 
     fn option(current: &str) -> SessionConfigOption {
         SessionConfigOption::select(
@@ -705,63 +732,46 @@ mod config_tests {
         )
     }
 
-    /// A screen with one open session carrying `options`.
+    /// A screen showing an agent whose session was loaded with `options`.
     struct Fixture {
-        sessions: Entity<Sessions>,
+        agents: TestClient,
         chat: Entity<Chat>,
         screen: Entity<super::ChatScreen>,
-        handle: gpui_kit::AnyWindowHandle,
-        commands: async_channel::Receiver<Command>,
+        handle: AnyWindowHandle,
     }
 
     fn fixture(cx: &mut TestAppContext, options: Vec<SessionConfigOption>) -> Fixture {
         cx.update(gpui_kit::init);
-        let (tx, commands) = async_channel::unbounded();
-        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
-        let permissions = cx.new(|_| Permissions::new());
-        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions, cx));
+        let agents = TestClient::open(cx);
+        let agent = agents.request_session("session", cx);
+        let _ = agents.commands.try_recv();
+        let request = agents.pending(cx);
+        agents.feed(
+            BackendEvent::Session(SessionEvent::Loaded {
+                request,
+                id: SessionId::new("session"),
+                options,
+            }),
+            cx,
+        );
+        let chat = cx.new(|cx| Chat::new(agent.clone(), cx));
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| super::ChatScreen::new(chat.clone(), window, cx))
+                cx.new(|cx| ChatScreen::new(chat.clone(), window, cx))
             })
             .unwrap()
-        });
-        sessions.update(cx, |sessions, _| {
-            sessions.load(SessionId::new("session")).unwrap()
-        });
-        let _ = commands.try_recv();
-        let request = cx.update(|cx| sessions.read(cx).pending_request());
-        let notices = sessions.update(cx, |sessions, cx| {
-            sessions.receive(
-                BackendEvent::Session(SessionEvent::Loaded {
-                    request,
-                    id: SessionId::new("session"),
-                    options,
-                }),
-                cx,
-            )
-        });
-        chat.update(cx, |chat, cx| {
-            for notice in notices {
-                chat.receive(notice, cx);
-            }
         });
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         Fixture {
-            sessions,
+            agents,
             chat,
             screen,
             handle,
-            commands,
         }
     }
 
-    fn window_find(
-        handle: &gpui_kit::AnyWindowHandle,
-        cx: &mut TestAppContext,
-        id: &str,
-    ) -> Option<()> {
+    fn window_find(handle: &AnyWindowHandle, cx: &mut TestAppContext, id: &str) -> Option<()> {
         cx.update_window(*handle, |_, window, _| {
             window.try_find(id.to_owned()).map(|_| ())
         })
@@ -769,15 +779,13 @@ mod config_tests {
     }
 
     fn update(fixture: &Fixture, update: SessionUpdate, cx: &mut TestAppContext) {
-        fixture.sessions.update(cx, |sessions, cx| {
-            sessions.receive(
-                BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
-                    SessionId::new("session"),
-                    update,
-                )))),
-                cx,
-            );
-        });
+        fixture.agents.feed(
+            BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                SessionId::new("session"),
+                update,
+            )))),
+            cx,
+        );
         cx.update_window(fixture.handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
     }
@@ -799,11 +807,11 @@ mod config_tests {
             window.press("enter", cx);
         })
         .unwrap();
-        let Command::SetConfigOption {
+        let crate::agent::testing::Command::SetConfigOption {
             session,
             config_id,
             value,
-        } = fixture.commands.try_recv().expect("a config change")
+        } = fixture.agents.commands.try_recv().expect("a config change")
         else {
             panic!("expected a config change");
         };
@@ -842,32 +850,30 @@ mod config_tests {
             chat.set_config_choice("thinking".into(), "low".into(), cx)
         });
         assert!(matches!(
-            fixture.commands.try_recv().unwrap(),
-            Command::SetConfigOption { .. }
+            fixture.agents.commands.try_recv().unwrap(),
+            crate::agent::testing::Command::SetConfigOption { .. }
         ));
 
         // In flight: the prompt is not sent.
         fixture.chat.update(cx, |chat, cx| {
             chat.send("hello".into(), cx);
         });
-        assert!(fixture.commands.try_recv().is_err());
+        assert!(fixture.agents.commands.try_recv().is_err());
 
         // The agent answers, and the prompt goes.
-        fixture.sessions.update(cx, |sessions, cx| {
-            sessions.receive(
-                BackendEvent::Session(SessionEvent::ConfigOptions {
-                    id: SessionId::new("session"),
-                    options: vec![option("low")],
-                }),
-                cx,
-            );
-        });
+        fixture.agents.feed(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("session"),
+                options: vec![option("low")],
+            }),
+            cx,
+        );
         fixture.chat.update(cx, |chat, cx| {
             chat.send("hello".into(), cx);
         });
         assert!(matches!(
-            fixture.commands.try_recv().unwrap(),
-            Command::Prompt { .. }
+            fixture.agents.commands.try_recv().unwrap(),
+            crate::agent::testing::Command::Prompt { .. }
         ));
     }
 }

@@ -5,7 +5,7 @@
 //! which *queue entry* a dialog belongs to. Answering therefore names the
 //! request, and a dialog left over from an earlier request does nothing.
 
-use crate::general::acp::{PendingPermission, PermissionId};
+use super::acp::{PendingPermission, PermissionId};
 use gpui_kit::*;
 use std::collections::VecDeque;
 
@@ -97,8 +97,8 @@ impl Permissions {
 
 #[cfg(test)]
 mod tests {
-    use crate::general::acp::{BackendEvent, PendingPermission, fixtures};
-    use crate::general::permission::Permissions;
+    use super::Permissions;
+    use crate::agent::acp::{BackendEvent, PendingPermission, fixtures};
     use gpui_kit::AppContext;
 
     fn pending(permission: BackendEvent) -> PendingPermission {

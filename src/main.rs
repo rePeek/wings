@@ -1,17 +1,23 @@
+mod agent;
 mod chat;
-mod general;
+mod config;
+mod keys;
 mod screen;
+mod theme;
 
 use gpui_kit::*;
 
 fn main() {
-    let (backend, events) = general::acp::Backend::start();
     // Reads what the window remembered; an unreadable file falls back to defaults.
-    let config = general::config::Config::load();
-    application().with_assets(assets::Assets).run(|cx| {
+    let config = config::Config::load();
+    application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
-        general::theme::init(cx);
-        general::keys::bind_keys(cx);
+        theme::init(cx);
+        keys::bind_keys(cx);
+        // The agent service belongs to the application, not to a window: it
+        // starts and stops once, however many windows show an agent.
+        let (backend, events) = agent::Backend::start();
+        let client = agent::AgentClient::start(backend, events, cx);
         open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -23,7 +29,7 @@ fn main() {
             cx,
             move |window, cx| {
                 let config = cx.new(|_| config);
-                cx.new(|cx| screen::main::MainScreen::new(backend, events, config, window, cx))
+                cx.new(|cx| screen::main::MainScreen::new(client.clone(), config, window, cx))
             },
         )
         .expect("Failed to open Wings window");

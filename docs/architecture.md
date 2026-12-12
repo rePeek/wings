@@ -11,56 +11,79 @@ ECS, web runtime or custom runtime layer is involved.
 
 | Layer | Owns | Must not own |
 | --- | --- | --- |
-| `general/acp.rs` | Agent communication | UI, transcripts, dialogs |
-| `general/session/` | Sessions, transcripts, turn state | Chat-specific behavior |
-| `general/` | Providers, permissions, config, keys, theme | Chat or other business logic |
-| `chat/` | Which session to show, the first prompt, drafts | ACP calls, layout |
-| `screen/` | Drawing, user input | Connections, session lifecycle |
+| `agent/` | The ACP connection, the client, agents, transcripts, permissions, providers | UI, chat-specific behavior |
+| `config.rs`, `keys.rs`, `theme.rs` | Settings, actions, typography | Agent or chat logic |
+| `chat/` | Which agent to show, drafts | ACP calls, layout |
+| `screen/` | Drawing, user input | Connections, agent lifecycle |
 
-- `src/general/acp.rs`: everything ACP. The SDK connection, the Goose launch
+- `src/agent/acp.rs`: everything ACP. The SDK connection, the Goose launch
   configuration (`goose acp`, `GOOSE_PATH_ROOT`), Goose's `_goose/unstable/*`
   provider extensions and the permission reply channel. It exposes one cloneable
-  `Backend` handle, `BackendEvent`s, and the provider and device-code types the
-  rest of the app uses.
-- `src/general/session/mod.rs`: `Sessions`, the collection Wings currently has
-  loaded plus the create/load requests Goose has not answered. A `Session` entity
-  is created only once Goose reports an id, so a session's id is not optional;
-  history streamed during a load is buffered here and committed only if the load
-  succeeds. A create answer is matched by the request that asked for it, so a late
-  reply cannot open a session nobody wanted. Which session is on screen is not
-  decided here.
-- `src/general/session/session.rs`: one confirmed session. It owns the id, the
-  transcript, the turn state, the error line and the agent's session config
-  options. A prompt allocates a turn id and a late result for a replaced turn is
-  ignored. It knows nothing about chats, drafts or scrolling.
-- `src/general/session/conversation.rs`: the transcript. `Conversation` merges
-  streamed `SessionUpdate` chunks into `Message`s made of content blocks, so one
-  answer is one message however its prose, reasoning and tool calls interleave.
-  It hands the screen an `Rc`, so nothing is copied until something changes.
-- `src/general/provider.rs`: `Providers`, the model catalog, defaults, sign-in
-  and API-key flows. Goose persists them; Wings only tracks what it has read.
-- `src/general/permission.rs`: the approval queue. One request is on screen, the
+  `Backend` handle and `BackendEvent`s; nothing above `agent/` names a
+  `RequestId`, a `TurnId` or a `BackendEvent`.
+- `src/agent/client.rs`: `AgentClient`, the service the application starts once,
+  independent of any window. It owns the connection, the agents it has handed
+  out, the create/load requests Goose has not answered, the provider catalog and
+  the permission queue, and it is the only reader of backend events. A `Session`
+  id Goose assigns is an index into the agent that holds it; history streamed
+  during a load is buffered here and committed only if the load succeeds.
+- `src/agent/agent.rs`: `Agent`, the object a business holds, and `AgentState`,
+  the entity behind it. An agent exists before Goose has a session for it
+  (`Ready`), keeps the prompt it has accepted but not delivered, and creates or
+  resumes its own session when asked to prompt. It owns the transcript, the turn
+  state, the error line and the agent's session config options. A prompt
+  allocates a turn id, and a late result for a replaced turn is ignored. It knows
+  nothing about chats, drafts or scrolling.
+- `src/agent/prompt.rs`: `Prompt`, what a business asks for. Content blocks are
+  the ACP ones, so a viewer can send an excerpt, an image or a resource without
+  Wings inventing a second multimodal format.
+- `src/agent/conversation.rs`: the transcript. `Conversation` merges streamed
+  `SessionUpdate` chunks into `Message`s made of content blocks, so one answer is
+  one message however its prose, reasoning and tool calls interleave. It hands
+  the screen an `Rc`, so nothing is copied until something changes.
+- `src/agent/provider.rs`: `Providers`, the model catalog, defaults, sign-in and
+  API-key flows. Goose persists them; Wings only tracks what it has read.
+- `src/agent/permission.rs`: the approval queue. One request is on screen, the
   rest wait, and the ACP payload is its own identity: answering uses the session
   id, tool-call id and reply channel the agent asked with.
-- `src/general/config.rs`: Wings' own settings, appearance only. Goose keeps
+- `src/config.rs`: Wings' own settings, appearance only. Goose keeps
   providers, models, credentials and history. The file lives in the platform data
   directory (`WINGS_DATA_DIR` overrides it), and an unreadable file falls back to
   defaults instead of failing startup.
-- `src/general/keys.rs`, `src/general/theme.rs`: action definitions and
-  bindings; starting typography and light/dark switching.
-- `src/chat/mod.rs`: `Chat`, the chat business object. It holds the `Entity` of
-  the session it is showing, the prompt buffered until a session exists, and the
-  draft effects its screen applies. It owns no transcript and no ACP lifecycle.
-- `src/screen/`: `main.rs` (`MainScreen`: window, overlays, backend events,
-  shutdown), `chat.rs` (`ChatScreen`: virtualized transcript plus composer),
-  `message.rs` (`MessageView`, which folds each block on its own), `permission.rs`,
+- `src/keys.rs`, `src/theme.rs`: action definitions and bindings; starting
+  typography and light/dark switching.
+- `src/chat/mod.rs`: `Chat`, the chat business object. It holds one `Agent`, the
+  agent a picker asked for while it loads, and the draft effects its screen
+  applies. It owns no transcript and no ACP lifecycle.
+- `src/screen/`: `main.rs` (`MainScreen`: window and overlays), `chat.rs`
+  (`ChatScreen`: virtualized transcript plus composer), `message.rs`
+  (`MessageView`, which folds each block on its own), `permission.rs`,
   `picker.rs` (`SessionPicker`: stored sessions and New session) and `settings/`
   (`SettingsScreen` with its Models and Appearance pages).
 
-`screen` does not speak ACP; `general/` imports neither `chat` nor `screen`;
-`chat` selects a session from `Sessions` and never draws. `MainScreen` is the only
-coordinator and the single consumer of `BackendEvent`s: it hands providers,
-sessions and permissions to the entities that own them.
+`screen` does not speak ACP; `agent/` imports neither `chat` nor `screen`;
+`chat` holds an `Agent` and never draws. `MainScreen` decides which overlays are
+open and nothing about the protocol: `AgentClient` is started by `main`, routes
+every backend event to the agent, provider or permission it belongs to, and stops
+the runtime when the application quits.
+
+## Using an agent
+
+A business asks the client for an agent and then only talks to that agent:
+
+```rust
+let agent = client.update(cx, |client, cx| client.create(options, cx));
+agent.prompt(Prompt::text("hello"), cx)?;
+agent.cancel(cx);
+```
+
+The agent owns the session lifecycle, so a caller does not create, resume or
+retry a session, and does not know whether `session/new` or `session/load` runs
+underneath. What a caller must still handle is reported as an `AgentEvent`:
+`ConversationChanged` names the message that changed, `StatusChanged` reports the
+new state, `TurnFinished` ends a turn, and `PromptRejected` returns the prompt
+that never reached the agent together with the error, so the caller keeps
+whatever the user typed.
 
 ## Interface
 
@@ -96,8 +119,6 @@ Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Ctrl+,` settings (`Cmd+,` 
 macOS), `Enter` send, `Shift+Enter` newline, `Escape` dismiss the topmost overlay
 or cancel a running turn. Dismissing an overlay never cancels the turn. In the
 picker, `Up`/`Down` move the highlight and `Enter` opens the session, where the
-search field is one `Tab` away. In the
-picker, `Up`/`Down` move the highlight and `Enter` opens the session, where the
 search field is one `Tab` away.
 
 Starting typography is applied once at startup: 16px prose, 14px interface text
@@ -106,40 +127,47 @@ change mode and prose size, and are remembered for the next run.
 
 ## State
 
-`SessionState` is the single connection/turn state: `Idle`, `Disconnected`,
-`CreatingSession`, `LoadingSession`, `Prompting`, `Cancelling`. Wings opens in
-`Idle` with no agent running; the first message moves to `CreatingSession`. A
-`Session` stores `Idle`, `Prompting`, `Cancelling` or `Disconnected`; the two "not
-created yet" states are reported by `Sessions`, because no session entity exists
-while Goose is still creating or loading one.
+`AgentStatus` is the single connection/turn state of one agent: `Ready`,
+`Creating`, `Loading`, `Idle`, `Configuring`, `Prompting`, `Cancelling`,
+`Disconnected`. `Ready` is the state no earlier version had: the agent object
+exists, Goose has no session for it yet, and the first prompt is what asks for
+one. Wings opens with one `Ready` agent and no agent process.
 
 Cancel is a state, not a notification: `Cancelling` blocks a second Cancel and a
-second prompt, and the session returns to `Idle` only when the agent confirms the
-turn with `Finished`. A failed Cancel reports the error and treats the session as
-disconnected instead of assuming the agent stopped.
+second prompt, and the agent returns to `Idle` only when the agent confirms the
+turn with `Finished`. A failed Cancel reports the error and treats the agent as
+disconnected instead of assuming the agent stopped. A configuration change is
+`Configuring` until the agent's answer arrives, and prompts wait for it.
 
-Screens hold only their own UI state (draft, scroll, fold, expanded provider)
-and act through the business objects they observe: `ChatScreen` observes
-`Chat`, `ModelsScreen` reads `Providers`. `MainScreen` alone answers the agent,
-applies draft effects and closes overlays.
+Screens hold only their own UI state (draft, scroll, fold, expanded provider) and
+act through the business objects they observe: `ChatScreen` observes `Chat`,
+`ModelsScreen` reads `Providers`. `Chat` holds an `Agent`; `MainScreen` decides
+which overlay is open and applies the draft effects the chat reports.
 
-Loads buffer their history: notifications for a session that is still loading
-are collected by `Sessions` and committed when `session/load` succeeds. Every
+The prompt holds its own lifecycle. An agent keeps the prompt it accepted but has
+not delivered, and delivers it when its session arrives. A create or load that
+fails reports `PromptRejected` with the prompt, so the caller puts the text back
+in the composer instead of sending it somewhere else. A prompt that was already
+delivered when the connection dropped is not retried: the agent marks the result
+unknown, because Goose may have run part of the turn.
+
+Loads buffer their history: notifications for a session that is still loading are
+collected by `AgentClient` and committed when `session/load` succeeds. Every
 answer is matched against the request that is outstanding — create and load
-alike — and a reload reuses the existing entity so every owner keeps the same
-handle. On failure the previous session and transcript stay intact.
+alike — and a session id reuses the same agent state, so every owner keeps the
+same handle. On failure the previous session and transcript stay on screen: `Chat`
+shows a picked agent only once its history has arrived.
 
 A dropped connection keeps the session id: the next prompt loads that session
 again rather than starting another one, because the agent may already have run
-part of the lost turn. If the load fails the draft comes back, and `Ctrl+N` opens
-a new session on purpose.
+part of the lost turn. If the load fails the prompt comes back, and `Ctrl+N` opens
+a fresh agent on purpose.
 
-Permissions live in their own queue. `Sessions` accepts a request only for a
-session it still has loaded and declines the rest. Every request has a
+Permissions live in their own queue. `AgentClient` accepts a request only for a
+session an agent still holds and declines the rest. Every request has a
 `PermissionId`, so a dialog that outlived its request cannot answer the one that
 replaced it. Cancelling a turn drops only that session's requests; losing the
 connection drops them all.
-
 ## Transport and lifecycle
 
 Wings starts the agent on demand: the first message (or session operation) makes
@@ -154,9 +182,9 @@ picker: a history query failing says nothing about the connection.
 One background thread runs one Tokio runtime and the ACP client; two channels
 (`Command` inward, `BackendEvent` outward) plus a `closed` signal connect it to
 the GPUI thread, so the UI never awaits the agent. Turns are numbered per
-connection, so a rebuilt session cannot repeat a turn id. A single `Backend` handle is
-cloned to every owner, so more than one session or provider view still shares one
-Goose process. A failed command (a rejected load, an unsupported capability, a `session/new` the
+connection, so a rebuilt agent cannot repeat a turn id. A single `Backend` handle
+is cloned to every agent, so more than one agent or provider view still shares
+one Goose process. A failed command (a rejected load, an unsupported capability, a `session/new` the
 agent cannot satisfy) is reported as a `BackendEvent::Session` failure and keeps
 the connection alive; only a transport failure ends the runtime and reports a
 `ConnectionEvent`.
@@ -165,8 +193,9 @@ Quitting asks the agent to cancel a running turn, sends `Disconnect`, and caps
 the runtime shutdown at two seconds, so a lingering task cannot hang the window;
 the child process is cleaned up with the connection.
 
-The agent path is one function in `general/acp.rs`, which a packaged build points
-at the bundled binary.
+`AgentClient` is created once by `main`, before any window, and stops the runtime
+from an application quit observer. The agent path is one function in
+`agent/acp.rs`, which a packaged build points at the bundled binary.
 
 ## Deliberately absent
 
