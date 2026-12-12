@@ -6,8 +6,9 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
         alert::Alert,
-        button::Button,
+        button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
+        menu::{DropdownMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
     },
     *,
@@ -307,6 +308,59 @@ impl ChatScreen {
         .into_any_element()
     }
 
+    /// One control per config option the agent reported. Nothing is shown when
+    /// the agent offers nothing, so the composer stays a single surface.
+    fn render_config_options(&self, cx: &mut Context<Self>) -> AnyElement {
+        let options = self.chat.read(cx).config_options(cx);
+        if options.is_empty() {
+            return div().into_any_element();
+        }
+        let muted = cx.theme().muted_foreground;
+        let screen = cx.entity();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .children(options.into_iter().map(|option| {
+                let screen = screen.clone();
+                let current = option
+                    .choices
+                    .iter()
+                    .find(|(id, _)| *id == option.current)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| option.current.clone());
+                Button::new(SharedString::from(format!("config-{}", option.id)))
+                    .ghost()
+                    .icon(IconName::ChevronDown)
+                    .label(format!("{} · {current}", option.name))
+                    .text_color(muted)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (value, label) in &option.choices {
+                            let screen = screen.clone();
+                            let config_id = option.id.clone();
+                            let value = value.clone();
+                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                move |_, _, cx| {
+                                    let config_id = config_id.clone();
+                                    let value = value.clone();
+                                    screen.update(cx, |screen, cx| {
+                                        screen.choose_config(config_id, value, cx)
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            }))
+            .into_any_element()
+    }
+
+    fn choose_config(&mut self, config_id: String, value: String, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, cx| chat.set_config_choice(config_id, value, cx));
+    }
+
     /// Composer: one surface, one action slot that sends or stops.
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
@@ -345,6 +399,7 @@ impl ChatScreen {
                 .gap_2()
                 .children(notice.map(|notice| Alert::error("chat-error", notice)))
                 .children(status.map(|status| div().text_sm().text_color(muted).child(status)))
+                .child(self.render_config_options(cx))
                 .child(
                     div()
                         .flex()
@@ -603,5 +658,106 @@ mod tests {
         assert_eq!(session, "session");
         assert_eq!(text, "hello");
         cx.update(|cx| assert_eq!(screen.read(cx).draft(cx), ""));
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use crate::chat::Chat;
+    use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent};
+    use crate::general::permission::Permissions;
+    use crate::general::session::Sessions;
+    use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigValueId, SessionId};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+
+    fn option() -> SessionConfigOption {
+        SessionConfigOption::select(
+            "thinking",
+            "Thinking Effort",
+            SessionConfigValueId::new("medium"),
+            vec![
+                agent_client_protocol::schema::v1::SessionConfigSelectOption::new("low", "Low"),
+                agent_client_protocol::schema::v1::SessionConfigSelectOption::new(
+                    "medium", "Medium",
+                ),
+            ],
+        )
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_shows_the_options_the_agent_reports(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (tx, commands) = async_channel::unbounded();
+        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
+        let permissions = cx.new(|_| Permissions::new());
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions, cx));
+        let (handle, screen) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| super::ChatScreen::new(chat.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        // Nothing to show before a session exists.
+        assert!(window_find(&handle, cx, "config-thinking").is_none());
+
+        sessions.update(cx, |sessions, _| {
+            sessions.load(SessionId::new("session")).unwrap()
+        });
+        let _ = commands.try_recv();
+        let request = cx.update(|cx| sessions.read(cx).pending_request());
+        let notices = sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Loaded {
+                    request,
+                    id: SessionId::new("session"),
+                    options: vec![option()],
+                }),
+                cx,
+            )
+        });
+        chat.update(cx, |chat, cx| {
+            for notice in notices {
+                chat.receive(notice, cx);
+            }
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(window_find(&handle, cx, "config-thinking").is_some());
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("config-thinking", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let Command::SetConfigOption {
+            session,
+            config_id,
+            value,
+        } = commands.try_recv().expect("a config change")
+        else {
+            panic!("expected a config change");
+        };
+        assert_eq!(session, "session");
+        assert_eq!(config_id, "thinking");
+        assert_eq!(
+            value.as_value_id().map(ToString::to_string),
+            Some("low".into())
+        );
+        let _ = screen;
+    }
+
+    fn window_find(
+        handle: &gpui_kit::AnyWindowHandle,
+        cx: &mut TestAppContext,
+        id: &str,
+    ) -> Option<()> {
+        cx.update_window(*handle, |_, window, _| {
+            window.try_find(id.to_owned()).map(|_| ())
+        })
+        .unwrap()
     }
 }

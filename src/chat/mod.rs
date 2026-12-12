@@ -96,6 +96,31 @@ impl Chat {
         }
     }
 
+    /// Model, thinking effort and whatever else the agent offers for this session.
+    pub(crate) fn config_options(
+        &self,
+        cx: &App,
+    ) -> Vec<crate::general::session::ConfigOptionView> {
+        self.active
+            .as_ref()
+            .map(|session| session.read(cx).config_option_views())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_config_choice(
+        &mut self,
+        config_id: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.active.clone() {
+            session.update(cx, |session, cx| {
+                session.set_config_choice(config_id, value, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(session) = self.active.clone() {
             session.update(cx, |session, cx| session.show_error(message, cx));

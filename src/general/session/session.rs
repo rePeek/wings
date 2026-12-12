@@ -8,8 +8,8 @@ use super::conversation::{Conversation, ConversationChange};
 use crate::general::acp::{Backend, TurnId};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    PromptResponse, SessionConfigOption, SessionConfigOptionValue, SessionId, SessionUpdate,
-    StopReason,
+    PromptResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionId, SessionUpdate, StopReason,
 };
 use gpui_kit::{Context, EventEmitter};
 
@@ -142,18 +142,6 @@ impl Session {
         cx.notify();
     }
 
-    /// Model, thinking effort and anything else the agent offers for this session.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no session picker yet; a later screen reads the options"
-        )
-    )]
-    pub(crate) fn config_options(&self) -> &[SessionConfigOption] {
-        &self.config_options
-    }
-
     pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.error = Some(message);
         cx.notify();
@@ -170,13 +158,6 @@ impl Session {
 
     /// Asks the agent to change one option. The answer arrives as an update, so
     /// the displayed options are never set optimistically.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no session picker yet; a later screen sets the options"
-        )
-    )]
     pub(crate) fn set_config_option(
         &mut self,
         config_id: String,
@@ -250,5 +231,83 @@ impl Session {
         self.active_turn = None;
         self.state = SessionState::Disconnected;
         cx.notify();
+    }
+}
+
+/// One configuration option as the interface shows it: a name, the value in
+/// effect, and the choices the agent offers. Boolean options become two choices,
+/// so the composer needs a single kind of control.
+pub(crate) struct ConfigOptionView {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) current: String,
+    pub(crate) choices: Vec<(String, String)>,
+}
+
+impl Session {
+    pub(crate) fn config_option_views(&self) -> Vec<ConfigOptionView> {
+        self.config_options
+            .iter()
+            .map(|option| {
+                let (current, choices) = match &option.kind {
+                    SessionConfigKind::Select(select) => (
+                        select.current_value.to_string(),
+                        select_options(&select.options),
+                    ),
+                    SessionConfigKind::Boolean(boolean) => {
+                        let current = boolean.current_value;
+                        (
+                            current.to_string(),
+                            vec![
+                                ("true".to_owned(), "On".to_owned()),
+                                ("false".to_owned(), "Off".to_owned()),
+                            ],
+                        )
+                    }
+                    _ => (String::new(), Vec::new()),
+                };
+                ConfigOptionView {
+                    id: option.id.to_string(),
+                    name: option.name.clone(),
+                    current,
+                    choices,
+                }
+            })
+            .collect()
+    }
+
+    /// Chooses a value by its id; a boolean value arrives as "true"/"false".
+    pub(crate) fn set_config_choice(
+        &mut self,
+        config_id: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let option = self
+            .config_options
+            .iter()
+            .find(|option| option.id.to_string() == config_id);
+        let value = match option.map(|option| &option.kind) {
+            Some(SessionConfigKind::Boolean(_)) => {
+                SessionConfigOptionValue::boolean(value == "true")
+            }
+            _ => SessionConfigOptionValue::value_id(value.clone()),
+        };
+        self.set_config_option(config_id, value, cx)
+    }
+}
+
+fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(options) => options
+            .iter()
+            .map(|option| (option.value.to_string(), option.name.clone()))
+            .collect(),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .map(|option| (option.value.to_string(), option.name.clone()))
+            .collect(),
+        _ => Vec::new(),
     }
 }

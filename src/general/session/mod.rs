@@ -17,6 +17,7 @@ pub(crate) use conversation::MessageId;
 pub(crate) use conversation::{
     Conversation, ConversationChange, Message, MessageContent, Role, ToolCard,
 };
+pub(crate) use session::ConfigOptionView;
 pub(crate) use session::{Session, SessionState};
 
 use crate::general::acp::{
@@ -471,7 +472,7 @@ mod tests {
         let (sessions, commands) = open(cx);
         opened(&sessions, &commands, "one", cx);
         let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
-        assert!(cx.update(|cx| session.read(cx).config_options().is_empty()));
+        assert!(cx.update(|cx| session.read(cx).config_option_views().is_empty()));
 
         sessions.update(cx, |sessions, cx| {
             sessions.receive(
@@ -482,12 +483,15 @@ mod tests {
                 cx,
             );
         });
-        assert_eq!(cx.update(|cx| session.read(cx).config_options().len()), 1);
+        assert_eq!(
+            cx.update(|cx| session.read(cx).config_option_views().len()),
+            1
+        );
         // The response to a change replaces the list as well.
         session.update(cx, |session, cx| {
             session.set_config_options(Vec::new(), cx);
         });
-        assert!(cx.update(|cx| session.read(cx).config_options().is_empty()));
+        assert!(cx.update(|cx| session.read(cx).config_option_views().is_empty()));
     }
 
     #[gpui_kit::test]
