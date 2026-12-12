@@ -99,7 +99,7 @@ impl ModelsScreen {
                 })),
             );
         }
-        page
+        page.group(refresh_group(self.providers.clone(), busy))
     }
 
     fn defaults_item(&self, cx: &mut Context<Self>) -> SettingItem {
@@ -453,6 +453,29 @@ impl ModelsScreen {
         })
         .keywords(keywords)
     }
+}
+
+/// Goose owns the catalog, so a manual refresh is the only way to see a change
+/// made outside Wings without reopening Settings.
+fn refresh_group(providers: Entity<Providers>, busy: bool) -> SettingGroup {
+    SettingGroup::new().item(SettingItem::render(move |_, _, _| {
+        let providers = providers.clone();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child("Provider list")
+            .child(
+                Button::new("providers-refresh")
+                    .ghost()
+                    .label("Refresh")
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        providers.update(cx, |providers, cx| providers.refresh(cx));
+                    }),
+            )
+    }))
 }
 
 #[cfg(test)]

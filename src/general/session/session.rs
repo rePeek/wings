@@ -7,7 +7,10 @@
 use super::conversation::Conversation;
 use crate::general::acp::{Backend, TurnId};
 use agent_client_protocol::Error;
-use agent_client_protocol::schema::v1::{PromptResponse, SessionId, SessionUpdate, StopReason};
+use agent_client_protocol::schema::v1::{
+    PromptResponse, SessionConfigOption, SessionConfigOptionValue, SessionId, SessionUpdate,
+    StopReason,
+};
 use gpui_kit::Context;
 
 /// Connection and turn state, as the interface reports it.
@@ -42,6 +45,7 @@ pub(crate) struct Session {
     error: Option<String>,
     active_turn: Option<TurnId>,
     turns: u64,
+    config_options: Vec<SessionConfigOption>,
 }
 
 impl Session {
@@ -58,6 +62,7 @@ impl Session {
             error: None,
             active_turn: None,
             turns: 0,
+            config_options: Vec::new(),
         }
     }
 
@@ -108,7 +113,63 @@ impl Session {
     }
 
     pub(crate) fn apply(&mut self, update: SessionUpdate, cx: &mut Context<Self>) {
+        // The agent's own view of its options wins, so the screen never drifts.
+        if let SessionUpdate::ConfigOptionUpdate(update) = &update {
+            self.config_options = update.config_options.clone();
+        }
         self.conversation.apply(update);
+        cx.notify();
+    }
+
+    /// Model, thinking effort and anything else the agent offers for this session.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no session picker yet; a later screen reads the options"
+        )
+    )]
+    pub(crate) fn config_options(&self) -> &[SessionConfigOption] {
+        &self.config_options
+    }
+
+    pub(crate) fn set_config_options(
+        &mut self,
+        options: Vec<SessionConfigOption>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config_options = options;
+        cx.notify();
+    }
+
+    /// Asks the agent to change one option. The answer arrives as an update, so
+    /// the displayed options are never set optimistically.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no session picker yet; a later screen sets the options"
+        )
+    )]
+    pub(crate) fn set_config_option(
+        &mut self,
+        config_id: String,
+        value: SessionConfigOptionValue,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(error) = self
+            .backend
+            .set_config_option(self.id.clone(), config_id, value)
+        {
+            self.error = Some(error);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn config_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message);
         cx.notify();
     }
 

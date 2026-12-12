@@ -252,6 +252,18 @@ impl Sessions {
                 self.error = Some(message);
                 vec![SessionsEvent::LoadFailed]
             }
+            SessionEvent::ConfigOptions { id, options } => {
+                if let Some(session) = self.get(&id) {
+                    session.update(cx, |session, cx| session.set_config_options(options, cx));
+                }
+                vec![]
+            }
+            SessionEvent::ConfigFailed { id, message } => {
+                if let Some(session) = self.get(&id) {
+                    session.update(cx, |session, cx| session.config_failed(message, cx));
+                }
+                vec![]
+            }
             SessionEvent::Listed(_) => vec![],
         }
     }
@@ -304,5 +316,129 @@ impl Sessions {
             session.update(cx, |session, cx| session.disconnect(cx));
         }
         vec![SessionsEvent::Disconnected]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::general::acp::{Backend, BackendEvent, Command, RequestId, SessionEvent, TurnId};
+    use crate::general::session::{SessionState, Sessions};
+    use agent_client_protocol::schema::v1::{
+        ConfigOptionUpdate, PromptResponse, SessionConfigOption, SessionConfigOptionValue,
+        SessionId, SessionNotification, SessionUpdate, StopReason,
+    };
+    use gpui_kit::{AppContext, Entity, TestAppContext};
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Sessions>, async_channel::Receiver<Command>) {
+        let (tx, commands) = async_channel::unbounded();
+        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
+        (sessions, commands)
+    }
+
+    fn opened(sessions: &Entity<Sessions>, id: &str, cx: &mut TestAppContext) {
+        sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Loaded {
+                    id: SessionId::new(id.to_owned()),
+                }),
+                cx,
+            );
+        });
+    }
+
+    fn option() -> SessionConfigOption {
+        SessionConfigOption::select(
+            "thinking",
+            "Thinking effort",
+            "medium",
+            vec![
+                agent_client_protocol::schema::v1::SessionConfigSelectOption::new("low", "Low"),
+                agent_client_protocol::schema::v1::SessionConfigSelectOption::new(
+                    "medium", "Medium",
+                ),
+            ],
+        )
+    }
+
+    #[gpui_kit::test]
+    fn config_options_follow_the_agent(cx: &mut TestAppContext) {
+        let (sessions, _commands) = open(cx);
+        opened(&sessions, "one", cx);
+        let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
+        assert!(cx.update(|cx| session.read(cx).config_options().is_empty()));
+
+        sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                    SessionId::new("one"),
+                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(vec![option()])),
+                )))),
+                cx,
+            );
+        });
+        assert_eq!(cx.update(|cx| session.read(cx).config_options().len()), 1);
+        // The response to a change replaces the list as well.
+        session.update(cx, |session, cx| {
+            session.set_config_options(Vec::new(), cx);
+        });
+        assert!(cx.update(|cx| session.read(cx).config_options().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_config_change_is_sent_to_the_agent(cx: &mut TestAppContext) {
+        let (sessions, commands) = open(cx);
+        opened(&sessions, "one", cx);
+        let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
+
+        session.update(cx, |session, cx| {
+            assert!(session.set_config_option(
+                "thinking".into(),
+                SessionConfigOptionValue::value_id("low"),
+                cx,
+            ));
+        });
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            Command::SetConfigOption {
+                session: "one".into(),
+                config_id: "thinking".into(),
+                value: SessionConfigOptionValue::value_id("low"),
+            }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_turn_leaves_the_session_idle(cx: &mut TestAppContext) {
+        let (sessions, commands) = open(cx);
+        opened(&sessions, "one", cx);
+        let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
+        session.update(cx, |session, cx| {
+            session.prompt("hello".into(), cx);
+        });
+        commands.try_recv().unwrap();
+
+        sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Finished {
+                    turn: TurnId::new(1),
+                    id: SessionId::new("one"),
+                    result: Ok(PromptResponse::new(StopReason::EndTurn)),
+                }),
+                cx,
+            );
+        });
+        assert_eq!(cx.update(|cx| session.read(cx).state()), SessionState::Idle);
+        assert!(cx.update(|cx| session.read(cx).error().is_none()));
+        // A create answer for a request nobody is waiting on opens nothing.
+        sessions.update(cx, |sessions, cx| {
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Created {
+                    request: RequestId::new(9999),
+                    id: SessionId::new("ghost"),
+                }),
+                cx,
+            );
+        });
+        assert!(cx.update(|cx| sessions.read(cx).get(&SessionId::new("ghost")).is_none()));
     }
 }

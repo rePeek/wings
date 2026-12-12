@@ -190,6 +190,16 @@ pub(crate) enum SessionEvent {
         id: SessionId,
         message: String,
     },
+    /// The agent reported its configuration options (model, thinking effort, …).
+    ConfigOptions {
+        id: SessionId,
+        options: Vec<SessionConfigOption>,
+    },
+    /// A configuration change was rejected; the options on screen stay as before.
+    ConfigFailed {
+        id: SessionId,
+        message: String,
+    },
     Listed(
         #[expect(
             dead_code,
@@ -233,6 +243,11 @@ pub(crate) enum Command {
         session: String,
         text: String,
     },
+    SetConfigOption {
+        session: String,
+        config_id: String,
+        value: SessionConfigOptionValue,
+    },
     Cancel(String),
     Providers(ProviderRequest),
     Disconnect,
@@ -263,6 +278,18 @@ impl PartialEq for Command {
                     text: d,
                 },
             ) => at == bt && a == c && b == d,
+            (
+                Self::SetConfigOption {
+                    session: a,
+                    config_id: ac,
+                    value: av,
+                },
+                Self::SetConfigOption {
+                    session: b,
+                    config_id: bc,
+                    value: bv,
+                },
+            ) => a == b && ac == bc && av == bv,
             (Self::Cancel(a), Self::Cancel(b)) => a == b,
             (Self::Disconnect, Self::Disconnect) => true,
             _ => false,
@@ -339,6 +366,21 @@ impl Backend {
                 turn,
                 session: id.to_string(),
                 text,
+            })
+            .map_err(|_| "Goose is not running".to_owned())
+    }
+
+    pub(crate) fn set_config_option(
+        &self,
+        id: SessionId,
+        config_id: String,
+        value: SessionConfigOptionValue,
+    ) -> BackendResult<()> {
+        self.commands
+            .send_blocking(Command::SetConfigOption {
+                session: id.to_string(),
+                config_id,
+                value,
             })
             .map_err(|_| "Goose is not running".to_owned())
     }
@@ -713,6 +755,33 @@ async fn dispatch(
                         result,
                     }))
                     .await;
+            });
+            true
+        }
+        Command::SetConfigOption {
+            session,
+            config_id,
+            value,
+        } => {
+            let request = SetSessionConfigOptionRequest::new(
+                SessionId::new(session.clone()),
+                SessionConfigId::new(config_id),
+                value,
+            );
+            let future = connection.send_request(request);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let event = match future.block_task().await {
+                    Ok(response) => SessionEvent::ConfigOptions {
+                        id: SessionId::new(session),
+                        options: response.config_options,
+                    },
+                    Err(error) => SessionEvent::ConfigFailed {
+                        id: SessionId::new(session),
+                        message: error.to_string(),
+                    },
+                };
+                let _ = tx.send(BackendEvent::Session(event)).await;
             });
             true
         }
