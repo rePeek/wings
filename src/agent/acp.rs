@@ -1417,4 +1417,123 @@ mod integration_tests {
             .expect("the runtime should stop")
             .ok();
     }
+
+    /// The path a business uses: `ModelConfig` from `model.json` → provider in
+    /// `session/new`'s `_meta` → model through the session's own config option →
+    /// prompt. Skipped when no `model.json` names a provider and a model.
+    #[tokio::test]
+    #[ignore = "spawns goose acp; requires model.json (or GOOSE_PROVIDER/GOOSE_MODEL)"]
+    async fn goose_starts_a_session_on_the_configured_model() {
+        let model = crate::agent::ModelConfig::load();
+        let (Some(provider), Some(wanted)) = (model.provider(), model.model()) else {
+            println!("skipped: model.json names no provider and model");
+            return;
+        };
+        let (provider, wanted) = (provider.to_owned(), wanted.to_owned());
+
+        let (backend, events) = Backend::start();
+        backend
+            .new_session(
+                RequestId::new(1),
+                std::env::current_dir().unwrap(),
+                Some(provider.clone()),
+            )
+            .unwrap();
+        let (id, options) = loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
+                .await
+                .expect("the agent should answer session/new")
+                .expect("the event channel should stay open");
+            match event {
+                BackendEvent::Session(SessionEvent::Created { id, options, .. }) => {
+                    break (id, options);
+                }
+                BackendEvent::Session(SessionEvent::CreateFailed { message, .. }) => {
+                    panic!("session/new with provider '{provider}' failed: {message}")
+                }
+                BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
+                    panic!("the agent did not start: {message}")
+                }
+                _ => {}
+            }
+        };
+
+        let provided = options
+            .iter()
+            .find(|option| option.id.to_string() == "provider")
+            .map(|option| format!("{:?}", option.kind));
+        assert!(
+            provided
+                .as_deref()
+                .is_some_and(|kind| kind.contains(&provider)),
+            "the session should report provider '{provider}': {provided:?}"
+        );
+
+        backend
+            .set_config_option(
+                id.clone(),
+                "model".to_owned(),
+                agent_client_protocol::schema::v1::SessionConfigOptionValue::value_id(
+                    wanted.clone(),
+                ),
+            )
+            .unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
+                .await
+                .expect("the agent should answer the model change")
+                .expect("the event channel should stay open");
+            match event {
+                BackendEvent::Session(SessionEvent::ConfigOptions { options, .. }) => {
+                    let current = options
+                        .iter()
+                        .find(|option| option.id.to_string() == "model")
+                        .map(|option| format!("{:?}", option.kind));
+                    assert!(
+                        current
+                            .as_deref()
+                            .is_some_and(|kind| kind.contains(&wanted)),
+                        "the session should switch to model '{wanted}': {current:?}"
+                    );
+                    break;
+                }
+                BackendEvent::Session(SessionEvent::ConfigFailed { message, .. }) => {
+                    panic!("the agent refused model '{wanted}': {message}")
+                }
+                _ => {}
+            }
+        }
+
+        backend
+            .prompt(
+                id.clone(),
+                TurnId::next(),
+                vec!["Reply with the single word: pong".into()],
+            )
+            .unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(120), events.events.recv())
+                .await
+                .expect("the turn should finish")
+                .expect("the event channel should stay open");
+            match event {
+                BackendEvent::Session(SessionEvent::Finished { result, .. }) => {
+                    result.expect("the turn should succeed");
+                    break;
+                }
+                BackendEvent::Permission(permission) => {
+                    permission.select(Some("allow_once"));
+                }
+                BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
+                    panic!("the connection failed: {message}")
+                }
+                _ => {}
+            }
+        }
+        backend.shutdown().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
+            .await
+            .expect("the runtime should stop")
+            .ok();
+    }
 }
