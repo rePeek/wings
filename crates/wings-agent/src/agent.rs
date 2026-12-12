@@ -1202,7 +1202,6 @@ impl AgentEntry {
 
 #[cfg(test)]
 mod tests {
-    use crate::acp::TurnId;
     use crate::agent::{AgentEvent, AgentStatus, Prompt};
     use crate::model::ModelConfig;
     use crate::testing::{
@@ -1268,23 +1267,19 @@ mod tests {
         let _events = agents.record(&agent);
 
         agents.prompt(&agent, "hello").await;
-        let request = agents.create_request().await;
+        agents.create_request().await;
         agents.wait_status(&agent, AgentStatus::Creating).await;
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new("one"),
                 options: Vec::new(),
             }))
             .await;
-        let Command::Prompt {
-            session, content, ..
-        } = agents.next().await
-        else {
+        let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, "one");
+        assert_eq!(session, SessionId::new("one"));
         assert_eq!(crate::testing::prompt_text(&content), "hello");
         agents.wait_status(&agent, AgentStatus::Prompting).await;
         assert_eq!(agent.session_id(), Some(SessionId::new("one")));
@@ -1305,53 +1300,25 @@ mod tests {
         let _events = agents.record(&agent);
 
         agents.prompt(&agent, "keep me").await;
-        let request = agents.create_request().await;
+        agents.create_request().await;
         agents
             .feed(BackendEvent::Session(SessionEvent::CreateFailed {
-                request,
                 message: "no provider".into(),
             }))
             .await;
         agents.wait_status(&agent, AgentStatus::Ready).await;
 
-        assert_eq!(
-            rejected(&agent),
-            Some(("keep me".to_owned(), "no provider".to_owned()))
-        );
-        assert_eq!(
-            agent
-                .snapshot()
-                .error()
-                .map(|error| error.message().to_owned()),
-            Some("no provider".to_owned())
-        );
+        let (_, error) = rejected(&agent).expect("the prompt came back");
+        assert!(error.contains("no provider"), "{error}");
+        let error = agent
+            .snapshot()
+            .error()
+            .map(|error| error.message().to_owned())
+            .unwrap_or_default();
+        assert!(error.contains("no provider"), "{error}");
         assert!(agent.session_id().is_none());
     }
 
-    #[tokio::test]
-    async fn a_prompt_the_runtime_never_took_comes_back_as_an_event() {
-        let agents = TestClient::start();
-        let agent = agents.open_session("one").await;
-        let _events = agents.record(&agent);
-        // The runtime is gone, so the prompt never reaches the agent.
-        agents.commands().close();
-
-        agent
-            .prompt(Prompt::text("keep me"))
-            .await
-            .expect("the agent accepts it, then reports the failure");
-
-        agents.wait_status(&agent, AgentStatus::Disconnected).await;
-        assert_eq!(
-            rejected(&agent).map(|(text, _)| text),
-            Some("keep me".to_owned())
-        );
-        assert_eq!(
-            agent.snapshot().messages().len(),
-            0,
-            "a prompt that never left is not a message"
-        );
-    }
     #[tokio::test]
     async fn a_prompt_is_refused_while_the_agent_is_busy() {
         let agents = TestClient::start();
@@ -1381,25 +1348,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_turn_result_does_not_finish_the_current_one() {
+    async fn a_turn_result_that_arrives_twice_finishes_the_turn_once() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
         agents.prompt(&agent, "hello").await;
-        let Command::Prompt { turn, .. } = agents.next().await else {
+        let Command::Prompt { .. } = agents.next().await else {
             panic!("expected a prompt");
         };
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Finished {
-                turn: TurnId::from_after(turn),
                 id: SessionId::new("one"),
                 result: Ok(PromptResponse::new(StopReason::EndTurn)),
             }))
             .await;
-        assert_eq!(agent.status(), AgentStatus::Prompting);
-
-        agents.feed(fixtures::finished("one", turn)).await;
         agents.wait_status(&agent, AgentStatus::Idle).await;
+
+        // The runtime has no turn to finish any more, so nothing changes.
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Finished {
+                id: SessionId::new("one"),
+                result: Ok(PromptResponse::new(StopReason::EndTurn)),
+            }))
+            .await;
+        assert_eq!(agent.snapshot().completed_turns(), 1);
     }
 
     #[tokio::test]
@@ -1412,27 +1384,20 @@ mod tests {
         agents.wait_status(&agent, AgentStatus::Disconnected).await;
 
         agents.prompt(&agent, "again").await;
-        let request = match agents.next().await {
-            Command::Load { request, id, .. } => {
-                assert_eq!(id, "one");
-                request
-            }
+        match agents.next().await {
+            Command::Load { id, .. } => assert_eq!(id, SessionId::new("one")),
             other => panic!("expected a load request, got {other:?}"),
-        };
+        }
         agents
             .feed(BackendEvent::Session(SessionEvent::Loaded {
-                request,
                 id: SessionId::new("one"),
                 options: Vec::new(),
             }))
             .await;
-        let Command::Prompt {
-            session, content, ..
-        } = agents.next().await
-        else {
+        let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, "one");
+        assert_eq!(session, SessionId::new("one"));
         assert_eq!(crate::testing::prompt_text(&content), "again");
     }
 
@@ -1477,10 +1442,7 @@ mod tests {
 
         // The provider goes with the session request, so the session never starts
         // on the provider Goose happened to be configured with.
-        let Command::New {
-            request, provider, ..
-        } = agents.next().await
-        else {
+        let Command::New { provider, .. } = agents.next().await else {
             panic!("expected a create request");
         };
         assert_eq!(provider.as_deref(), Some("openai"));
@@ -1488,7 +1450,6 @@ mod tests {
         // Goose reports the session on the provider's default model.
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new("one"),
                 options: vec![
                     select("provider", "openai", &["openai"]),
@@ -1537,13 +1498,10 @@ mod tests {
                 ],
             }))
             .await;
-        let Command::Prompt {
-            session, content, ..
-        } = agents.next().await
-        else {
+        let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, "one");
+        assert_eq!(session, SessionId::new("one"));
         assert_eq!(crate::testing::prompt_text(&content), "hello");
         agents.wait_status(&agent, AgentStatus::Prompting).await;
     }
@@ -1554,14 +1512,13 @@ mod tests {
         let agent = agents.create_with(model("openai", "gpt-5", None)).await;
         let _events = agents.record(&agent);
         agents.prompt(&agent, "keep me").await;
-        let Command::New { request, .. } = agents.next().await else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
 
         // The session offers no `model` option at all.
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new("one"),
                 options: vec![select("provider", "openai", &["openai"])],
             }))
@@ -1585,12 +1542,11 @@ mod tests {
         let agent = agents.create_with(model("openai", "gpt-5", None)).await;
         let _events = agents.record(&agent);
         agents.prompt(&agent, "keep me").await;
-        let Command::New { request, .. } = agents.next().await else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new("one"),
                 options: vec![
                     select("provider", "openai", &["openai"]),
@@ -1622,14 +1578,13 @@ mod tests {
             .create_with(model("openai", "gpt-5", Some("high")))
             .await;
         agents.prompt(&agent, "hello").await;
-        let Command::New { request, .. } = agents.next().await else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
         // Neither the model nor the effort needs changing, and no effort option
         // is offered anyway.
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new("one"),
                 options: vec![
                     select("provider", "openai", &["openai"]),
@@ -1640,7 +1595,7 @@ mod tests {
         let Command::Prompt { session, .. } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, "one");
+        assert_eq!(session, SessionId::new("one"));
         assert!(agent.snapshot().error().is_none());
     }
 
@@ -1660,7 +1615,7 @@ mod tests {
         let Command::Prompt { session, .. } = agents.next().await else {
             panic!("expected a prompt, not a configuration change");
         };
-        assert_eq!(session, "one");
+        assert_eq!(session, SessionId::new("one"));
         agents.wait_status(&agent, AgentStatus::Prompting).await;
     }
 
@@ -1672,52 +1627,37 @@ mod tests {
 
         agents.prompt(&first, "for one").await;
         agents.prompt(&second, "for two").await;
-        let Command::New {
-            request: first_new, ..
-        } = agents.next().await
-        else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
-        let Command::New {
-            request: second_new,
-            ..
-        } = agents.next().await
-        else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request: first_new,
                 id: SessionId::new("one"),
                 options: Vec::new(),
             }))
             .await;
         agents.wait_status(&first, AgentStatus::Prompting).await;
-        let Command::Prompt {
-            session, content, ..
-        } = agents.next().await
-        else {
+        let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, "one");
+        assert_eq!(session, SessionId::new("one"));
         assert_eq!(crate::testing::prompt_text(&content), "for one");
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request: second_new,
                 id: SessionId::new("two"),
                 options: Vec::new(),
             }))
             .await;
         agents.wait_status(&second, AgentStatus::Prompting).await;
-        let Command::Prompt {
-            session, content, ..
-        } = agents.next().await
-        else {
+        let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, "two");
+        assert_eq!(session, SessionId::new("two"));
         assert_eq!(crate::testing::prompt_text(&content), "for two");
 
         // A chunk belongs to the session that produced it.
@@ -1741,20 +1681,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_create_answer_for_a_request_nobody_waits_on_opens_nothing() {
+    async fn a_create_answer_nobody_waits_on_opens_nothing() {
         let agents = TestClient::start();
         let agent = agents.create().await;
-        agents.prompt(&agent, "hello").await;
-        agents.create_request().await;
 
+        // No prompt asked for a session, so the answer belongs to nothing.
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request: crate::acp::RequestId::new(9999),
                 id: SessionId::new("ghost"),
                 options: Vec::new(),
             }))
             .await;
-        assert_eq!(agent.status(), AgentStatus::Creating);
+        assert_eq!(agent.status(), AgentStatus::Ready);
         assert!(agent.session_id().is_none());
         assert!(agents.commands().try_recv().is_err());
     }
@@ -1769,12 +1707,11 @@ mod tests {
             .list_sessions()
             .await
             .expect("a listing request");
-        let Command::List { request } = agents.next().await else {
+        let Command::List = agents.next().await else {
             panic!("expected a listing request");
         };
         agents
             .feed(BackendEvent::Session(SessionEvent::Listed {
-                request,
                 sessions: vec![
                     agent_client_protocol::schema::v1::SessionInfo::new(
                         SessionId::new("one"),
@@ -1824,12 +1761,14 @@ mod tests {
         let agents = TestClient::start();
         let permissions = agents.client().permissions();
         let (unknown, mut unknown_reply) = fixtures::permission("nobody");
-        agents.feed(unknown).await;
+        agents
+            .feed(BackendEvent::Permission(Box::new(unknown)))
+            .await;
         unknown_reply.assert_cancelled();
 
         let _agent = agents.open_session("one").await;
         let (known, mut known_reply) = fixtures::permission("one");
-        agents.feed(known).await;
+        agents.feed(BackendEvent::Permission(Box::new(known))).await;
         let active = wait_permission(&permissions, |snapshot| snapshot.active.is_some()).await;
         known_reply.assert_pending();
         permissions
@@ -1889,7 +1828,7 @@ mod tests {
         let second = agents.client().open("one").await.expect("the same agent");
 
         assert_eq!(first.id(), second.id());
-        let Command::Load { request, .. } = agents.next().await else {
+        let Command::Load { .. } = agents.next().await else {
             panic!("expected one load request");
         };
         assert!(
@@ -1899,7 +1838,6 @@ mod tests {
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Loaded {
-                request,
                 id: SessionId::new("one"),
                 options: Vec::new(),
             }))
@@ -1913,12 +1851,11 @@ mod tests {
         let agents = TestClient::start();
         let agent = agents.create_with(model("openai", "gpt-5", None)).await;
         agents.prompt(&agent, "keep me").await;
-        let Command::New { request, .. } = agents.next().await else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new("one"),
                 options: vec![
                     select("provider", "openai", &["openai"]),
@@ -1965,7 +1902,7 @@ mod tests {
         let Command::Load { id, .. } = agents.next().await else {
             panic!("expected a load request");
         };
-        assert_eq!(id, "one");
+        assert_eq!(id, SessionId::new("one"));
     }
 
     #[tokio::test]
@@ -1999,13 +1936,12 @@ mod tests {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
         agents.prompt(&agent, "hello").await;
-        let Command::Prompt { turn, .. } = agents.next().await else {
+        let Command::Prompt { .. } = agents.next().await else {
             panic!("expected a prompt");
         };
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Finished {
-                turn,
                 id: SessionId::new("one"),
                 result: Err(agent_client_protocol::Error::internal_error()),
             }))

@@ -31,17 +31,18 @@ compile error rather than a review question.
 | `src/chat/` | Which agent to show, the model a new conversation starts on, drafts | ACP calls, layout |
 | `src/screen/` | Drawing, user input | Connections, agent lifecycle |
 
-- `crates/wings-agent/src/acp.rs`: everything ACP. The SDK connection, the Goose
-  launch configuration (`goose acp`, `GOOSE_PATH_ROOT` given by the caller),
-  Goose's `_goose/unstable/*` provider extensions and the permission reply
-  channel. Nothing above the crate names a `RequestId`, a `TurnId` or a
-  `BackendEvent` except the crate's own tests.
+- `crates/wings-agent/src/acp.rs`: everything ACP. One live `Connection` — the
+  SDK's `ConnectionTo<Agent>` plus the task that owns `goose acp` — the launch
+  configuration, Goose's `_goose/unstable/*` provider extensions and the
+  permission request type. The runtime sends requests through the connection
+  directly; there is no second command loop between them. Nothing above this
+  module names a protocol method.
 - `crates/wings-agent/src/client.rs`: `AgentClient`, the service an application
-  starts once. It owns one thread and one Tokio runtime — shared with the ACP
-  connection — and runs an actor there: the agents it has created, the requests
-  Goose has not answered, the provider catalog and the permission queue. Every
-  agent state is advanced on that task and published as a snapshot, so a caller
-  never locks one.
+  starts once, and the actor behind it. It owns one thread, one Tokio runtime and
+  one command channel: the business one. The connection is opened the first time
+  something needs the agent and re-opened after a drop; requests are issued from
+  the actor and their results come back tagged with the agent or session they
+  belong to, so the protocol's own request ids never leave the connection.
 - `crates/wings-agent/src/agent.rs`: `Agent`, a cloneable handle with no state of
   its own, and `AgentState`, owned by the runtime. An agent exists before Goose
   has a session for it (`Ready`), holds the `ModelConfig` it was created with,
@@ -287,32 +288,39 @@ connection drops them all.
 ## Transport and lifecycle
 
 Wings starts the agent on demand: the first message (or session operation) makes
-`AcpAgent` launch `goose acp` and speak ACP over the child's stdin/stdout pipes.
-Until then no process exists. The SDK owns launch, pipes, stderr capture and exit
-cleanup, so Wings has no transport, process manager or credentials of its own;
-there is no server, port or secret key.
+the runtime open a `Connection`, which launches `goose acp` and speaks ACP over
+the child's stdin/stdout pipes. Until then no process exists. The SDK owns launch,
+pipes, stderr capture and exit cleanup, so Wings has no transport, process
+manager or credentials of its own; there is no server, port or secret key.
 
-A listing failure comes back as a `SessionEvent::ListFailed` and is shown in the
+A listing failure is reported as `ClientEvent::ListFailed` and shown in the
 picker: a history query failing says nothing about the connection.
 
-One background thread runs one Tokio runtime and the ACP client; two channels
-(`Command` inward, `BackendEvent` outward) plus a `closed` signal connect it to
-the GPUI thread, so the UI never awaits the agent. Turns are numbered per
-connection, so a rebuilt agent cannot repeat a turn id. A single `Backend` handle
-is cloned to every agent, so more than one agent or provider view still shares
-one Goose process. A failed command (a rejected load, an unsupported capability, a `session/new` the
-agent cannot satisfy) is reported as a `BackendEvent::Session` failure and keeps
-the connection alive; only a transport failure ends the runtime and reports a
-`ConnectionEvent`.
+One background thread runs one Tokio runtime, the connection and the actor. The
+window talks to it over one command channel and reads snapshots and events; the
+actor talks to the agent over the SDK's `ConnectionTo<Agent>`. Requests are
+spawned, never awaited in the actor, so a permission dialog, a cancel or a second
+agent keeps being served while a turn runs. Each result comes back tagged with
+the agent or session it belongs to; the protocol's request ids stay inside the
+connection.
 
-Quitting asks the agent to cancel a running turn, sends `Disconnect`, and caps
+Nothing waits inside an SDK handler. The permission handler forwards the request
+and returns, and the wait for a person happens on a task of its own — a handler
+that waited would hold up every message behind it. The same rule is why a prompt
+is spawned as a request rather than awaited on the actor.
+
+A failed request (a rejected load, an unsupported capability, a `session/new` the
+agent cannot satisfy) is reported to the agent that asked for it and keeps the
+connection alive; only a transport failure ends the connection, and the runtime
+then marks every agent disconnected, hands back any prompt that never left, and
+opens a new connection the next time something needs one.
+
+Quitting asks the agent to cancel a running turn, stops the connection and caps
 the runtime shutdown at two seconds, so a lingering task cannot hang the window;
 the child process is cleaned up with the connection.
 
 `AgentClient` is created once by `main`, before any window, and stops the runtime
-from an application quit observer. The agent path is one function in
-`wings-agent`'s `acp.rs`, which a packaged build points at the bundled binary.
-
+from an application quit observer.
 ## Deliberately absent
 
 Workspace management, conversation tree, branches, agent pool, multiple concurrent
@@ -354,3 +362,14 @@ cleans it up on failure, but it does not expose a "history finished" boundary or
 a drain. Committing a transcript only when the load succeeds, and keeping history
 out of the next prompt's output, needs our own buffer; the protocol routing is the
 part the SDK does well, and the part that is one notification channel here.
+
+The crate is no longer a protocol client of its own. The second command system is
+gone: there is no `Backend`, no `Command` enum, no `dispatch`, no `RequestId`
+table of pending creates and loads, and no `SessionEvent` vocabulary for the SDK's
+replies. A connection is a `ConnectionTo<Agent>` plus the task that owns it; the
+runtime sends `NewSessionRequest`, `LoadSessionRequest`, `PromptRequest`,
+`SetSessionConfigOptionRequest`, `CancelNotification` and `CloseSessionRequest`
+itself, and reads the typed responses. Results it cannot wait for are tagged with
+the agent or session they belong to, which is the only correlation the crate
+needs. The provider extension methods and the permission queue stayed, because
+neither is protocol plumbing.

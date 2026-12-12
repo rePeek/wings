@@ -499,23 +499,21 @@ mod tests {
             });
         }
 
-        fn load(&self, id: &str, cx: &mut TestAppContext) -> wings_agent::testing::RequestId {
+        fn load(&self, id: &str, cx: &mut TestAppContext) {
             let chat = cx.update(|cx| self.app.read(cx).chat.clone());
             chat.update(cx, |chat, cx| chat.load_conversation(id.to_owned(), cx));
             self.wait(cx, |cx| {
                 cx.update(|cx| self.app.read(cx).chat.read(cx).state()) == AgentStatus::Loading
             });
-            let Command::Load { request, .. } = self.agents.next_blocking() else {
+            let Command::Load { .. } = self.agents.next_blocking() else {
                 panic!("expected a load request");
             };
-            request
         }
 
         fn open_session(&self, id: &str, cx: &mut TestAppContext) {
-            let request = self.load(id, cx);
+            self.load(id, cx);
             self.send(
                 BackendEvent::Session(SessionEvent::Loaded {
-                    request,
                     id: SessionId::new(id.to_owned()),
                     options: Vec::new(),
                 }),
@@ -556,25 +554,21 @@ mod tests {
         harness.type_and_send(cx, "hello");
         harness.wait_for_status(cx, AgentStatus::Creating);
 
-        let Command::New { request, .. } = harness.next(cx) else {
+        let Command::New { .. } = harness.next(cx) else {
             panic!("expected a create request");
         };
         harness.send(
             BackendEvent::Session(SessionEvent::Created {
-                request,
                 id: SessionId::new(SESSION),
                 options: Vec::new(),
             }),
             cx,
         );
         harness.wait_for_status(cx, AgentStatus::Prompting);
-        let Command::Prompt {
-            session, content, ..
-        } = harness.next(cx)
-        else {
+        let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, SESSION);
+        assert_eq!(session, SessionId::new(SESSION));
         assert_eq!(prompt_text(&content), "hello");
         assert_eq!(harness.draft(cx), "");
     }
@@ -584,12 +578,11 @@ mod tests {
         let harness = open(cx);
         harness.type_and_send(cx, "keep me");
         harness.wait_for_status(cx, AgentStatus::Creating);
-        let Command::New { request, .. } = harness.next(cx) else {
+        let Command::New { .. } = harness.next(cx) else {
             panic!("expected a create request");
         };
         harness.send(
             BackendEvent::Session(SessionEvent::CreateFailed {
-                request,
                 message: "no provider".into(),
             }),
             cx,
@@ -608,26 +601,22 @@ mod tests {
 
         harness.type_and_send(cx, "again");
         harness.wait_for_status(cx, AgentStatus::Loading);
-        let Command::Load { request, id, .. } = harness.next(cx) else {
+        let Command::Load { id, .. } = harness.next(cx) else {
             panic!("expected a load request");
         };
-        assert_eq!(id, SESSION);
+        assert_eq!(id, SessionId::new(SESSION));
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
-                request,
                 id: SessionId::new(SESSION),
                 options: Vec::new(),
             }),
             cx,
         );
         harness.wait_for_status(cx, AgentStatus::Prompting);
-        let Command::Prompt {
-            session, content, ..
-        } = harness.next(cx)
-        else {
+        let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, SESSION);
+        assert_eq!(session, SessionId::new(SESSION));
         assert_eq!(prompt_text(&content), "again");
     }
 
@@ -639,13 +628,12 @@ mod tests {
         harness.wait_for_status(cx, AgentStatus::Disconnected);
         harness.type_and_send(cx, "keep me");
 
-        let Command::Load { request, id, .. } = harness.next(cx) else {
+        let Command::Load { id, .. } = harness.next(cx) else {
             panic!("expected a load request");
         };
-        assert_eq!(id, SESSION);
+        assert_eq!(id, SessionId::new(SESSION));
         harness.send(
             BackendEvent::Session(SessionEvent::LoadFailed {
-                request,
                 id: SessionId::new(SESSION),
                 message: "reload failed".into(),
             }),
@@ -673,7 +661,7 @@ mod tests {
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "first");
         harness.wait_for_status(cx, AgentStatus::Prompting);
-        let Command::Prompt { turn, .. } = harness.next(cx) else {
+        let Command::Prompt { .. } = harness.next(cx) else {
             panic!("expected a prompt");
         };
 
@@ -686,7 +674,6 @@ mod tests {
 
         harness.send(
             BackendEvent::Session(SessionEvent::Finished {
-                turn,
                 id: SessionId::new(SESSION),
                 result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
                     agent_client_protocol::schema::v1::StopReason::EndTurn,
@@ -701,13 +688,10 @@ mod tests {
         })
         .unwrap();
         harness.wait_for_status(cx, AgentStatus::Prompting);
-        let Command::Prompt {
-            session, content, ..
-        } = harness.next(cx)
-        else {
+        let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, SESSION);
+        assert_eq!(session, SessionId::new(SESSION));
         assert_eq!(prompt_text(&content), "second");
     }
 
@@ -730,8 +714,8 @@ mod tests {
     fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (event, mut reply) = wings_agent::testing::fixtures::permission(SESSION);
-        harness.send(event, cx);
+        let (permission, mut reply) = wings_agent::testing::fixtures::permission(SESSION);
+        harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("permission-allow", cx);
@@ -748,8 +732,8 @@ mod tests {
     fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (event, mut reply) = wings_agent::testing::fixtures::permission("other-session");
-        harness.send(event, cx);
+        let (permission, mut reply) = wings_agent::testing::fixtures::permission("other-session");
+        harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
         assert!(harness.agents.commands().try_recv().is_err());
         assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
@@ -762,11 +746,10 @@ mod tests {
         harness.send(history(SESSION, "current answer"), cx);
         harness.wait_messages(cx, 1);
 
-        let request = harness.load("session-b", cx);
+        harness.load("session-b", cx);
         harness.send(history("session-b", "stale history"), cx);
         harness.send(
             BackendEvent::Session(SessionEvent::LoadFailed {
-                request,
                 id: SessionId::new("session-b"),
                 message: "load failed".into(),
             }),
@@ -785,11 +768,10 @@ mod tests {
         harness.open_session(SESSION, cx);
         harness.send(history(SESSION, "current answer"), cx);
 
-        let request = harness.load("session-b", cx);
+        harness.load("session-b", cx);
         harness.send(history("session-b", "loaded history"), cx);
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
-                request,
                 id: SessionId::new("session-b"),
                 options: Vec::new(),
             }),
@@ -823,7 +805,7 @@ mod tests {
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).picker.is_some())
         });
-        assert!(matches!(harness.next(cx), Command::List { .. }));
+        assert!(matches!(harness.next(cx), Command::List));
 
         cx.update_window(harness.handle, |_, window, cx| {
             window.press("escape", cx);

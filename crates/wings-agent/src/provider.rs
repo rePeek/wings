@@ -8,7 +8,8 @@
 //! whole connection between this catalog and an agent: they produce a
 //! [`ModelConfig`], and the catalog stays unaware of how many agents exist.
 
-use crate::acp::{Backend, ConfigKey, Defaults, DeviceCode, Provider, ProviderAction};
+use crate::acp::{ConfigKey, Defaults, DeviceCode, Provider, ProviderAction, ProviderSetup};
+use crate::client::ClientCommand;
 use crate::model::ModelConfig;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -115,16 +116,16 @@ impl State {
 /// async; the result is published to everyone watching the snapshot.
 #[derive(Clone)]
 pub struct Providers {
-    backend: Backend,
+    commands: async_channel::Sender<ClientCommand>,
     state: Arc<Mutex<State>>,
     snapshot: Arc<watch::Sender<ProvidersSnapshot>>,
 }
 
 impl Providers {
-    pub(crate) fn new(backend: Backend) -> Self {
+    pub(crate) fn new(commands: async_channel::Sender<ClientCommand>) -> Self {
         let (snapshot, _) = watch::channel(ProvidersSnapshot::default());
         Self {
-            backend,
+            commands,
             state: Arc::default(),
             snapshot: Arc::new(snapshot),
         }
@@ -230,7 +231,7 @@ impl Providers {
         }
         self.publish();
 
-        let result = self.backend.providers(action).await;
+        let result = self.ask(action).await;
 
         {
             let mut state = self.lock();
@@ -245,6 +246,18 @@ impl Providers {
             }
         }
         self.publish();
+    }
+
+    /// Asks the agent thread to run one provider flow; it owns the connection.
+    async fn ask(&self, action: ProviderAction) -> Result<ProviderSetup, String> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ClientCommand::Providers { action, reply })
+            .await
+            .map_err(|_| "the agent runtime is gone".to_owned())?;
+        answer
+            .await
+            .map_err(|_| "the agent runtime is gone".to_owned())?
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -316,7 +329,8 @@ mod tests {
         Defaults, ModelConfig, Provider, Providers, editable_keys, needs_sign_in, uses_api_key,
         visible_in_models,
     };
-    use crate::acp::{Backend, Command, DeviceCode};
+    use crate::acp::DeviceCode;
+    use crate::client::ClientCommand;
 
     #[test]
     fn provider_entries_become_provider_views() {
@@ -438,9 +452,9 @@ mod tests {
         .unwrap()
     }
 
-    fn providers() -> (Providers, async_channel::Receiver<Command>) {
+    fn providers() -> (Providers, async_channel::Receiver<ClientCommand>) {
         let (commands, requests) = async_channel::unbounded();
-        (Providers::new(Backend::from_sender(commands)), requests)
+        (Providers::new(commands), requests)
     }
 
     #[test]
@@ -487,9 +501,10 @@ mod tests {
         tokio::select! {
             _ = &mut sign_in => panic!("sign-in should wait for the answer"),
             command = requests.recv() => {
-                let Command::Providers(request) = command.unwrap() else {
+                let ClientCommand::Providers { action, reply } = command.unwrap() else {
                     panic!("expected a provider request")
                 };
+                let _ = action;
                 providers.on_device_code(DeviceCode {
                     provider: "copilot".into(),
                     code: "ABCD".into(),
@@ -499,10 +514,9 @@ mod tests {
                 providers.remove("copilot".into()).await;
                 assert!(providers.snapshot().device_code().is_some());
                 assert!(requests.try_recv().is_err(), "requests are serialized");
-                request
-                    .reply
-                    .send_blocking(Err("Authentication failed".into()))
-                    .unwrap();
+                reply
+                    .send(Err("Authentication failed".into()))
+                    .expect("the flow is waiting");
             }
         }
         sign_in.await;

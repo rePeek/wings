@@ -570,11 +570,10 @@ mod tests {
         });
         // The prompt goes out from a task; let the window run it.
         cx.run_until_parked();
-        let request = agents.create_request_blocking();
+        agents.create_request_blocking();
         feed(
             &agents,
             wings_agent::testing::SessionEvent::Created {
-                request,
                 id: session.clone(),
                 options: Vec::new(),
             },

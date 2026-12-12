@@ -89,3 +89,51 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
 
     client.shutdown().await.expect("the runtime stops");
 }
+
+/// Listing is the other half of a session picker: it must come back from Goose
+/// as `SessionInfo`, and resuming one of those sessions must work.
+#[tokio::test]
+#[ignore = "spawns goose acp; lists and resumes stored sessions"]
+async fn the_client_lists_and_resumes_stored_sessions() {
+    let client = AgentClient::start_with(Launch {
+        goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
+        working_dir: std::env::current_dir().ok(),
+    })
+    .expect("the client starts");
+    let mut events = client.subscribe();
+
+    client.list_sessions().await.expect("a listing request");
+    let sessions = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(60), events.recv())
+            .await
+            .expect("a listing answer")
+            .expect("the client is alive");
+        if let wings_agent::ClientEvent::Listed(sessions) = event {
+            break sessions;
+        }
+    };
+    println!("sessions: {}", sessions.len());
+
+    for session in sessions.iter().take(1) {
+        let agent = client
+            .open(session.session_id.to_string())
+            .await
+            .expect("an agent for a stored session");
+        let mut watch = agent.watch();
+        while watch.borrow().status() != AgentStatus::Idle {
+            if tokio::time::timeout(std::time::Duration::from_secs(60), watch.changed())
+                .await
+                .is_err()
+            {
+                panic!("the session never loaded");
+            }
+        }
+        assert_eq!(
+            agent.snapshot().session_id(),
+            Some(&session.session_id),
+            "the loaded session is the one that was asked for"
+        );
+    }
+
+    client.shutdown().await.expect("the runtime stops");
+}
