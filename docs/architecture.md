@@ -379,3 +379,24 @@ invariant is what lets the actor's loop be a loop instead of a queue: publish th
 state, send the one request, and what that request causes is the next transition.
 The old `Vec<Action>` and its merge could express a sequence no transition ever
 produced.
+
+### Message order and connection generations
+
+Notifications and responses travel through **one** channel per connection, and
+the response side is filled by the SDK's ordered callback
+(`on_receiving_result`), not by a task that awaits `block_task`. ACP orders a
+turn's last chunk before the response that ends it, and the SDK lets a callback
+run before it dispatches anything behind the response; two channels and a
+`select!` would have thrown that order away, so a transcript could still be
+missing its last chunk when `TurnFinished` arrived.
+
+Requests are handed to the SDK **on the runtime task**, before anything the same
+transition causes next, and only the wait for the answer happens elsewhere. A
+`tokio::spawn` that also sent the request would make "accepted" mean "a task was
+created", and a cancel could overtake the prompt it was meant to stop.
+
+Each connection owns its channel. When a connection is replaced, its channel is
+dropped, so a late outcome from the old one — a failed model change, a turn that
+ended after the drop — cannot touch the agent state the new connection is
+building. No request ids and no generation numbers are needed: the channel *is*
+the generation.

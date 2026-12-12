@@ -7,8 +7,9 @@
 
 pub use crate::acp::{Defaults, ProviderAction, ProviderSetup};
 
-use crate::acp::{Connection, Notice, PendingPermission};
+use crate::acp::{Connection, PendingPermission};
 use crate::agent::{Agent, AgentEvent, AgentSnapshot, AgentStatus};
+use crate::client::Mail;
 use crate::client::{AgentClient, AgentRuntime, ClientCommand};
 use crate::model::ModelConfig;
 use crate::permission::PermissionQueue;
@@ -43,6 +44,12 @@ enum Reply {
     Listed(Vec<SessionInfo>),
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
+    /// A prompt the agent answers after streaming these chunks, so a test can
+    /// exercise the order between a turn's chunks and its response.
+    PromptStream {
+        chunks: Vec<String>,
+        result: Result<PromptResponse, Error>,
+    },
     /// The agent refused the request; the message reaches the caller.
     Failed(String),
 }
@@ -178,7 +185,7 @@ impl TestClient {
             let answers = answers.clone();
             let tasks = fake_task.clone();
             let spawned = handle.clone();
-            Arc::new(move |notices| {
+            Arc::new(move |mail| {
                 let calls = calls.clone();
                 let answers = answers.clone();
                 let tasks = tasks.clone();
@@ -189,7 +196,7 @@ impl TestClient {
                         let _ = serve(agent_side, calls, answers).await;
                     });
                     tasks.lock().expect("fake task").push(fake);
-                    Connection::open_with(client_side, notices).await
+                    Connection::open_with(client_side, mail).await
                 })
             })
         };
@@ -278,7 +285,7 @@ impl TestClient {
                     .client
                     .commands_for_tests()
                     .send(ClientCommand::TestNotice {
-                        notice: Notice::Permission(permission),
+                        mail: Mail::Permission(permission),
                         reply,
                     })
                     .await;
@@ -286,6 +293,19 @@ impl TestClient {
             }
             BackendEvent::Session(event) => self.feed_session(event).await,
         }
+    }
+
+    /// Answers the pending prompt after streaming `chunks`, the way an agent that
+    /// writes before it finishes does. The protocol orders the two, so the runtime
+    /// must see the chunks first.
+    pub fn stream_then_finish(&self, chunks: &[&str], result: Result<PromptResponse, Error>) {
+        self.answer(
+            Kind::Prompt,
+            Reply::PromptStream {
+                chunks: chunks.iter().map(|&chunk| chunk.to_owned()).collect(),
+                result,
+            },
+        );
     }
 
     /// The blocking form of [`Self::feed`], for tests without an executor.
@@ -301,7 +321,7 @@ impl TestClient {
                     .client
                     .commands_for_tests()
                     .send(ClientCommand::TestNotice {
-                        notice: Notice::Session(notification),
+                        mail: Mail::Session(notification),
                         reply,
                     })
                     .await;
@@ -601,12 +621,34 @@ async fn serve(
         .on_receive_request(
             async move |request: PromptRequest, responder, cx| {
                 let reply = slot(&prompt_answers, Kind::Prompt);
+                let session = request.session_id.clone();
                 let _ = prompt_calls.try_send(Command::Prompt {
                     session: request.session_id,
                     content: request.prompt,
                 });
+                let connection = cx.clone();
                 cx.spawn(async move {
                     match reply.await {
+                        // A scripted stream: the chunks go out first, and the
+                        // response that ends the turn follows them on the wire.
+                        Ok(Reply::PromptStream { chunks, result }) => {
+                            for chunk in chunks {
+                                let notification = SessionNotification::new(
+                                    session.clone(),
+                                    agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
+                                        agent_client_protocol::schema::v1::ContentChunk::new(
+                                            chunk.into(),
+                                        ),
+                                    ),
+                                );
+                                connection.send_notification(notification)
+                                    .map_err(Error::into_internal_error)?;
+                            }
+                            match result {
+                                Ok(response) => responder.respond(response),
+                                Err(error) => responder.respond_with_error(error),
+                            }
+                        }
                         Ok(Reply::Prompt(Ok(response))) => responder
                             .respond(response)
                             .map_err(Error::into_internal_error),

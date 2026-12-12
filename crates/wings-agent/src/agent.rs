@@ -116,6 +116,7 @@ pub enum TurnOutcome {
     Completed,
     /// The agent confirmed it stopped, so the last message may be a partial answer.
     Cancelled,
+    /// The agent reported that the turn failed.
     Failed(AgentError),
 }
 
@@ -1957,6 +1958,44 @@ mod tests {
             snapshot
                 .outcome()
                 .is_some_and(|outcome| outcome.is_failure())
+        );
+    }
+
+    /// A turn's chunks are streamed before the response that ends it, because
+    /// they arrive through the same channel and the SDK orders the response
+    /// behind them. A transcript must be complete when the turn is reported
+    /// finished, or a reader sees a truncated answer.
+    #[tokio::test]
+    async fn a_turns_chunks_arrive_before_the_response_that_ends_it() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        let events = agents.record(&agent);
+        agents.prompt(&agent, "hello").await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+
+        agents.stream_then_finish(
+            &["first ", "answer"],
+            Ok(PromptResponse::new(StopReason::EndTurn)),
+        );
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+
+        let messages = agent.snapshot().messages();
+        assert_eq!(
+            messages.last().map(|message| message.text()),
+            Some("first answer".to_owned())
+        );
+        let events = events.lock().expect("events");
+        let transcript = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::TranscriptChanged(_)))
+            .expect("the chunks were reported");
+        let finished = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::TurnFinished(_)))
+            .expect("the turn was reported");
+        assert!(
+            transcript < finished,
+            "the answer is in the transcript before the turn ends"
         );
     }
 }

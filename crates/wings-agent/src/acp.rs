@@ -5,6 +5,7 @@
 //! runtime receives a [`Connection`] and sends ACP requests through it directly;
 //! nothing above this module names a `_goose/unstable/*` method.
 
+use crate::client::Mail;
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, BoxFuture, Client, ConnectionTo, JsonRpcRequest,
@@ -426,16 +427,6 @@ struct DefaultsSaveRequest {
 // One live connection.
 // ---------------------------------------------------------------------------
 
-/// What the agent pushed at us while we were not waiting for a response.
-pub(crate) enum Notice {
-    /// Streamed content, or history while a session is being loaded.
-    Session(Box<SessionNotification>),
-    /// The agent wants a person to approve something.
-    Permission(Box<PendingPermission>),
-    /// Goose's provider sign-in code.
-    DeviceCode(DeviceCode),
-}
-
 /// One live ACP connection, kept alive by the task that serves it.
 ///
 /// The connection is a `ConnectionTo<Agent>` plus the task that owns the
@@ -453,32 +444,32 @@ impl Connection {
     /// Starts `goose acp` and waits until it answers `initialize`.
     pub(crate) async fn open(
         goose_root: Option<std::path::PathBuf>,
-        notices: async_channel::Sender<Notice>,
+        mail: async_channel::Sender<Mail>,
     ) -> Result<Self, String> {
-        Self::open_with(AcpAgent::new(agent_config(goose_root.as_deref())), notices).await
+        Self::open_with(AcpAgent::new(agent_config(goose_root.as_deref())), mail).await
     }
 
     /// The same over any transport: a test supplies an in-process counterpart.
     pub(crate) async fn open_with(
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
-        notices: async_channel::Sender<Notice>,
+        mail: async_channel::Sender<Mail>,
     ) -> Result<Self, String> {
         let (ready, mut ready_rx) = oneshot::channel();
         let (stop, stop_rx) = oneshot::channel::<()>();
 
-        let session_notices = notices.clone();
-        let permission_notices = notices.clone();
-        let device_notices = notices;
+        let session_mail = mail.clone();
+        let permission_mail = mail.clone();
+        let device_mail = mail;
 
         let mut task = tokio::spawn(async move {
             Client
                 .builder()
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        session_notices
-                            .send(Notice::Session(Box::new(notification)))
-                            .await
-                            .map_err(Error::into_internal_error)
+                        // Never waits: a handler that did would hold up the dispatch
+                        // of everything behind it, responses included.
+                        let _ = session_mail.try_send(Mail::Session(Box::new(notification)));
+                        Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
                 )
@@ -489,7 +480,7 @@ impl Connection {
                             && let Ok(code) =
                                 serde_json::from_value::<DeviceCode>(notification.params)
                         {
-                            let _ = device_notices.send(Notice::DeviceCode(code)).await;
+                            let _ = device_mail.try_send(Mail::DeviceCode(code));
                         }
                         Ok(())
                     },
@@ -498,14 +489,13 @@ impl Connection {
                 .on_receive_request(
                     async move |request: RequestPermissionRequest, responder, _cx| {
                         let (reply, response) = oneshot::channel();
-                        permission_notices
-                            .send(Notice::Permission(Box::new(PendingPermission {
+                        let _ = permission_mail.try_send(Mail::Permission(Box::new(
+                            PendingPermission {
                                 id: PermissionId::next(),
                                 request,
                                 reply,
-                            })))
-                            .await
-                            .map_err(Error::into_internal_error)?;
+                            },
+                        )));
                         // Waiting for a person must not hold up protocol dispatch,
                         // so the wait happens outside the dispatch loop.
                         tokio::spawn(async move {
