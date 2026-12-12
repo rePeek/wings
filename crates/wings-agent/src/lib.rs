@@ -24,10 +24,10 @@ mod transcript;
 
 pub use acp::{ConfigKey, Defaults, DeviceCode, Launch, PermissionId, Provider};
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus,
-    ConfigOptionView, TurnOutcome,
+    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus, PromptRejection,
+    TurnOutcome,
 };
-pub use client::{AgentClient, ClientEvent, ClientEventReceiver, SessionSummary};
+pub use client::{AgentClient, ClientEvent, ClientEventReceiver};
 pub use model::ModelConfig;
 pub use permission::{PermissionSnapshot, PermissionView, Permissions};
 pub use prompt::Prompt;
@@ -35,13 +35,17 @@ pub use provider::{
     Providers, ProvidersSnapshot, RequestState, editable_keys, needs_sign_in, uses_api_key,
     visible_in_models,
 };
-pub use transcript::{Message, MessageContent, MessageId, Role, ToolCard, TranscriptChange};
+pub use transcript::{Message, MessageContent, MessageId, Role, TranscriptChange};
 
 /// A client over channels instead of a Goose process, for tests in this crate
 /// and for an application's own tests (enable the `testing` feature).
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-/// The ACP content and tool types a transcript can contain, so a view can name
-/// them without depending on the protocol crate itself.
-pub use agent_client_protocol::schema::v1::{ContentBlock, ToolCallId, ToolCallStatus, ToolKind};
+/// The ACP data types a business or a view needs to name, re-exported so neither
+/// has to depend on the protocol crate itself.
+pub use agent_client_protocol::schema::v1::{
+    ContentBlock, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionInfo, ToolCall,
+    ToolCallId, ToolCallStatus, ToolKind,
+};

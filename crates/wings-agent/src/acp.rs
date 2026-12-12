@@ -1003,8 +1003,8 @@ impl PendingPermission {
         self.id
     }
 
-    pub(crate) fn session(&self) -> &str {
-        self.request.session_id.0.as_ref()
+    pub(crate) fn session(&self) -> &SessionId {
+        &self.request.session_id
     }
 
     /// Human-readable description of what the agent wants to do.

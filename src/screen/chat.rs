@@ -1,4 +1,5 @@
 use super::message::{self, MessageView};
+use crate::chat::ConfigOption;
 use crate::chat::{Chat, ChatEffect, ChatEvent};
 use gpui_kit::{
     component::{
@@ -13,7 +14,7 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::rc::Rc;
-use wings_agent::{AgentStatus, ConfigOptionView, Message, TranscriptChange};
+use wings_agent::{AgentStatus, Message, TranscriptChange};
 
 /// Business state supplied by Chat; presentation is derived here.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,7 +24,7 @@ pub(crate) struct ChatState {
     pub(crate) error: Option<SharedString>,
     /// The agent's options as last read. Part of the state so a new value
     /// repaints the composer even when nothing else changed.
-    pub(crate) config: Rc<Vec<ConfigOptionView>>,
+    pub(crate) config: Rc<Vec<ConfigOption>>,
     /// A config change is on its way; the composer waits for it.
     pub(crate) configuring: bool,
 }

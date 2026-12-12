@@ -27,7 +27,7 @@ use crate::transcript::{Message, Role, Transcript, TranscriptChange};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
     ContentBlock, PromptResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionUpdate, StopReason,
+    SessionId, SessionUpdate, StopReason,
 };
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -156,9 +156,9 @@ pub enum AgentEvent {
 pub struct AgentSnapshot {
     model: ModelConfig,
     status: AgentStatus,
-    session_id: Option<String>,
+    session_id: Option<SessionId>,
     transcript: Transcript,
-    config_options: Arc<Vec<ConfigOptionView>>,
+    config_options: Arc<Vec<SessionConfigOption>>,
     error: Option<AgentError>,
     rejection: Option<PromptRejection>,
     /// Counts rejections, so a reader can tell a new one from the same one.
@@ -193,8 +193,8 @@ impl AgentSnapshot {
         self.status
     }
 
-    pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
     }
 
     /// The transcript as it stands. Shared with the runtime, so a viewer that
@@ -208,7 +208,7 @@ impl AgentSnapshot {
         self.transcript.message(index)
     }
 
-    pub fn config_options(&self) -> Arc<Vec<ConfigOptionView>> {
+    pub fn config_options(&self) -> Arc<Vec<SessionConfigOption>> {
         self.config_options.clone()
     }
 
@@ -287,7 +287,7 @@ impl Agent {
         self.snapshot.borrow().status
     }
 
-    pub fn session_id(&self) -> Option<String> {
+    pub fn session_id(&self) -> Option<SessionId> {
         self.snapshot.borrow().session_id.clone()
     }
 
@@ -427,20 +427,20 @@ pub(crate) enum Action {
         provider: Option<String>,
     },
     LoadSession {
-        session: String,
+        session: SessionId,
     },
     Prompt {
-        session: String,
+        session: SessionId,
         turn: TurnId,
         content: Vec<ContentBlock>,
     },
     SetConfigOption {
-        session: String,
+        session: SessionId,
         config_id: String,
         value: SessionConfigOptionValue,
     },
     Cancel {
-        session: String,
+        session: SessionId,
     },
 }
 
@@ -528,7 +528,7 @@ pub(crate) struct AgentState {
     /// What the agent reports it is running on. Informative: the reported options
     /// are the truth, and this is their shape.
     model: ModelConfig,
-    session_id: Option<String>,
+    session_id: Option<SessionId>,
     transcript: Transcript,
     status: AgentStatus,
     active_turn: Option<TurnId>,
@@ -536,9 +536,8 @@ pub(crate) struct AgentState {
     pending_prompt: Option<Prompt>,
     /// The model configuration steps still to apply before this agent may prompt.
     pending_config: Vec<Step>,
-    config_options: Vec<SessionConfigOption>,
-    /// The screen's shape of the options, rebuilt only when they change.
-    config_views: Arc<Vec<ConfigOptionView>>,
+    /// What the agent reports it offers, shared with readers of the snapshot.
+    config_options: Arc<Vec<SessionConfigOption>>,
     error: Option<AgentError>,
     /// Set when the model this agent was created on could not be applied. Later
     /// prompts are refused rather than run on a model nobody asked for.
@@ -565,8 +564,7 @@ impl AgentState {
             active_turn: None,
             pending_prompt: None,
             pending_config: Vec::new(),
-            config_options: Vec::new(),
-            config_views: Arc::default(),
+            config_options: Arc::default(),
             error: None,
             model_refused: None,
             in_flight_prompt: None,
@@ -589,11 +587,11 @@ impl AgentState {
         self.id
     }
 
-    pub(crate) fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    pub(crate) fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
     }
 
-    pub(crate) fn set_session_id(&mut self, id: String) {
+    pub(crate) fn set_session_id(&mut self, id: SessionId) {
         self.session_id = Some(id);
     }
 
@@ -603,7 +601,7 @@ impl AgentState {
             status: self.status,
             session_id: self.session_id.clone(),
             transcript: self.transcript.clone(),
-            config_options: self.config_views.clone(),
+            config_options: self.config_options.clone(),
             error: self.error.clone(),
             rejection: self.rejection.clone(),
             rejections: self.rejections,
@@ -648,7 +646,7 @@ impl AgentState {
     /// must not run on another model — and goes out once Goose accepts it.
     pub(crate) fn bind(
         &mut self,
-        id: String,
+        id: SessionId,
         config_options: Vec<SessionConfigOption>,
     ) -> Transition {
         let mut transition = Transition::default();
@@ -668,7 +666,7 @@ impl AgentState {
     /// agent that lost its connection re-applies the model it was created on.
     pub(crate) fn restore(
         &mut self,
-        id: String,
+        id: SessionId,
         transcript: Transcript,
         config_options: Vec<SessionConfigOption>,
     ) -> Transition {
@@ -703,8 +701,8 @@ impl AgentState {
                 transition.merge(self.flush());
                 return transition;
             };
-            let current = self.current_choice(step.id);
-            if current == Some(step.value.as_str()) {
+            let current = self.current(step.id);
+            if current.as_deref() == Some(step.value.as_str()) {
                 self.pending_config.remove(0);
                 continue;
             }
@@ -737,19 +735,24 @@ impl AgentState {
     }
 
     /// The value a reported option is currently set to, by option id.
-    fn current_choice(&self, id: &str) -> Option<&str> {
-        self.config_views
+    fn current(&self, id: &str) -> Option<String> {
+        let option = self
+            .config_options
             .iter()
-            .find(|option| option.id == id)
-            .map(|option| option.current.as_str())
+            .find(|&option| option.id.to_string() == id)?;
+        Some(match &option.kind {
+            SessionConfigKind::Select(select) => select.current_value.to_string(),
+            SessionConfigKind::Boolean(boolean) => boolean.current_value.to_string(),
+            _ => String::new(),
+        })
     }
 
     /// Whether the reported options say the caller's model is in effect. An
     /// effort the agent does not offer is not part of it.
     fn applied(&self) -> bool {
-        steps(&self.requested)
-            .iter()
-            .all(|step| !step.required || self.current_choice(step.id) == Some(step.value.as_str()))
+        steps(&self.requested).iter().all(|step| {
+            !step.required || self.current(step.id).as_deref() == Some(step.value.as_str())
+        })
     }
 
     /// A configuration answer arrived: the step it answered is checked against
@@ -765,8 +768,10 @@ impl AgentState {
             return transition;
         };
         self.pending_config.remove(0);
-        if self.current_choice(step.id) != Some(step.value.as_str()) {
-            let reported = self.current_choice(step.id).unwrap_or("nothing").to_owned();
+        if self.current(step.id).as_deref() != Some(step.value.as_str()) {
+            let reported = self
+                .current(step.id)
+                .unwrap_or_else(|| "nothing".to_owned());
             let error = AgentError::new(format!(
                 "the agent reports {} '{reported}' after being asked for '{}'",
                 step.id, step.value
@@ -822,7 +827,7 @@ impl AgentState {
         let option = self
             .config_options
             .iter()
-            .find(|option| option.id.to_string() == config_id);
+            .find(|&option| option.id.to_string() == config_id);
         let boolean = matches!(
             option.map(|option| &option.kind),
             Some(SessionConfigKind::Boolean(_))
@@ -1003,7 +1008,7 @@ impl AgentState {
     }
 
     /// Records the prompt as active and returns the step that sends it.
-    fn deliver(&mut self, session: String, prompt: Prompt) -> Transition {
+    fn deliver(&mut self, session: SessionId, prompt: Prompt) -> Transition {
         let turn = TurnId::next();
         self.active_turn = Some(turn);
         self.error = None;
@@ -1101,21 +1106,20 @@ impl AgentState {
 
     /// Keeps the options and the composer's shape of them together.
     fn replace_options(&mut self, options: Vec<SessionConfigOption>) {
-        self.config_options = options;
-        self.config_views = Arc::new(views(&self.config_options));
+        self.config_options = Arc::new(options);
     }
 
     /// Keeps the reported model in step with the options, and clears a refusal
     /// once the agent reports the model the caller asked for.
     fn sync_model(&mut self) {
-        if let Some(provider) = self.current_choice("provider") {
-            self.model.provider_id = provider.to_owned();
+        if let Some(provider) = self.current("provider") {
+            self.model.provider_id = provider;
         }
-        if let Some(model) = self.current_choice("model") {
-            self.model.model_id = model.to_owned();
+        if let Some(model) = self.current("model") {
+            self.model.model_id = model;
         }
-        if let Some(effort) = self.current_choice("thinking_effort") {
-            self.model.thinking_effort = Some(effort.to_owned());
+        if let Some(effort) = self.current("thinking_effort") {
+            self.model.thinking_effort = Some(effort);
         }
         if self.model_refused.is_some() && self.applied() {
             self.model_refused = None;
@@ -1196,69 +1200,10 @@ impl AgentEntry {
     }
 }
 
-/// One configuration option as the interface shows it: a name, the value in
-/// effect, and the choices the agent offers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfigOptionView {
-    pub id: String,
-    pub name: String,
-    pub current: String,
-    pub choices: Vec<(String, String)>,
-}
-
-/// What a composer needs to draw each option. Boolean options become two
-/// choices, so a screen needs one kind of control rather than one per ACP shape.
-fn views(config_options: &[SessionConfigOption]) -> Vec<ConfigOptionView> {
-    config_options
-        .iter()
-        .map(|option| {
-            let (current, choices) = match &option.kind {
-                SessionConfigKind::Select(select) => (
-                    select.current_value.to_string(),
-                    select_options(&select.options),
-                ),
-                SessionConfigKind::Boolean(boolean) => {
-                    let current = boolean.current_value;
-                    (
-                        current.to_string(),
-                        vec![
-                            ("true".to_owned(), "On".to_owned()),
-                            ("false".to_owned(), "Off".to_owned()),
-                        ],
-                    )
-                }
-                _ => (String::new(), Vec::new()),
-            };
-            ConfigOptionView {
-                id: option.id.to_string(),
-                name: option.name.clone(),
-                current,
-                choices,
-            }
-        })
-        .collect()
-}
-
-fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {
-    match options {
-        SessionConfigSelectOptions::Ungrouped(options) => options
-            .iter()
-            .map(|option| (option.value.to_string(), option.name.clone()))
-            .collect(),
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|group| group.options.iter())
-            .map(|option| (option.value.to_string(), option.name.clone()))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::acp::TurnId;
     use crate::agent::{AgentEvent, AgentStatus, Prompt};
-    use crate::client::SessionSummary;
     use crate::model::ModelConfig;
     use crate::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
@@ -1342,7 +1287,7 @@ mod tests {
         assert_eq!(session, "one");
         assert_eq!(crate::testing::prompt_text(&content), "hello");
         agents.wait_status(&agent, AgentStatus::Prompting).await;
-        assert_eq!(agent.session_id().as_deref(), Some("one"));
+        assert_eq!(agent.session_id(), Some(SessionId::new("one")));
         assert_eq!(agent.snapshot().messages().len(), 1);
         assert!(
             _events
@@ -1845,10 +1790,13 @@ mod tests {
             .expect("the client is alive");
         assert_eq!(
             event,
-            crate::ClientEvent::Listed(vec![SessionSummary {
-                id: "one".into(),
-                title: Some("First chat".into())
-            }])
+            crate::ClientEvent::Listed(vec![
+                agent_client_protocol::schema::v1::SessionInfo::new(
+                    SessionId::new("one"),
+                    std::path::PathBuf::from("/"),
+                )
+                .title("First chat")
+            ])
         );
     }
 

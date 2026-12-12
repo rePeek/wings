@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
 use wings_agent::{
-    AgentClient, ClientEvent, ModelConfig, PermissionId, PermissionSnapshot, SessionSummary,
+    AgentClient, ClientEvent, ModelConfig, PermissionId, PermissionSnapshot, SessionInfo,
 };
 
 /// Root of the application: assembles the chat and owns the overlay lifecycles.
@@ -26,7 +26,7 @@ pub(crate) struct MainScreen {
     permission_subscription: Option<Subscription>,
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
-    stored: Vec<SessionSummary>,
+    stored: Vec<SessionInfo>,
     permissions: PermissionSnapshot,
     _permissions: Task<()>,
     _listings: Task<()>,
@@ -132,7 +132,7 @@ impl MainScreen {
     }
 
     /// Keeps the picker in step with the newest listing.
-    fn store_listing(&mut self, stored: Vec<SessionSummary>, cx: &mut Context<Self>) {
+    fn store_listing(&mut self, stored: Vec<SessionInfo>, cx: &mut Context<Self>) {
         self.stored = stored;
         if let Some(picker) = self.picker.clone() {
             let stored = self.stored.clone();
@@ -454,7 +454,14 @@ mod tests {
 
         fn session_id(&self, cx: &mut TestAppContext) -> Option<String> {
             self.wait(cx, |_| true);
-            cx.update(|cx| self.app.read(cx).chat.read(cx).id())
+            cx.update(|cx| {
+                self.app
+                    .read(cx)
+                    .chat
+                    .read(cx)
+                    .id()
+                    .map(|id| id.to_string())
+            })
         }
 
         fn draft(&self, cx: &mut TestAppContext) -> String {

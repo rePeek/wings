@@ -10,8 +10,9 @@ use gpui_kit::*;
 use std::rc::Rc;
 use std::sync::Arc;
 use wings_agent::{
-    Agent, AgentClient, AgentError, AgentEvent, AgentSnapshot, AgentStatus, ConfigOptionView,
-    Message, ModelConfig, Prompt, TranscriptChange,
+    Agent, AgentClient, AgentError, AgentEvent, AgentSnapshot, AgentStatus, Message, ModelConfig,
+    Prompt, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
+    TranscriptChange,
 };
 
 /// Draft changes the screen applies after accepting or failing a prompt.
@@ -187,8 +188,8 @@ impl Chat {
     }
 
     /// Model, thinking effort and whatever else the agent offers for this session.
-    pub(crate) fn config_options(&self) -> Rc<Vec<ConfigOptionView>> {
-        Rc::new(self.snapshot.config_options().as_ref().clone())
+    pub(crate) fn config_options(&self) -> Rc<Vec<ConfigOption>> {
+        Rc::new(options(&self.snapshot.config_options()))
     }
 
     pub(crate) fn set_config_choice(
@@ -232,8 +233,8 @@ impl Chat {
         self.snapshot.status()
     }
 
-    pub(crate) fn id(&self) -> Option<String> {
-        self.snapshot.session_id().map(str::to_owned)
+    pub(crate) fn id(&self) -> Option<SessionId> {
+        self.snapshot.session_id().cloned()
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
@@ -251,12 +252,7 @@ impl Chat {
     /// choices when it reports them, otherwise the model Wings started with.
     fn next_model(&self) -> ModelConfig {
         let choice = |id: &str| {
-            self.snapshot
-                .config_options()
-                .iter()
-                .find(|option| option.id == id)
-                .map(|option| option.current.clone())
-                .filter(|current| !current.is_empty())
+            current(&self.snapshot.config_options(), id).filter(|current| !current.is_empty())
         };
         ModelConfig {
             provider_id: choice("provider").unwrap_or_else(|| self.model.provider_id.clone()),
@@ -336,4 +332,66 @@ impl Chat {
             }
         })
     }
+}
+
+/// One configuration option as the composer shows it: a name, the value in
+/// effect, and the choices the agent offers. This is presentation, so it lives
+/// with the composer rather than with the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigOption {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) current: String,
+    pub(crate) choices: Vec<(String, String)>,
+}
+
+/// Boolean options become two choices, so the composer needs one kind of control
+/// rather than one per ACP shape.
+fn options(config_options: &[SessionConfigOption]) -> Vec<ConfigOption> {
+    config_options
+        .iter()
+        .map(|option| {
+            let choices = match &option.kind {
+                SessionConfigKind::Select(select) => select_options(&select.options),
+                SessionConfigKind::Boolean(_) => vec![
+                    ("true".to_owned(), "On".to_owned()),
+                    ("false".to_owned(), "Off".to_owned()),
+                ],
+                _ => Vec::new(),
+            };
+            ConfigOption {
+                id: option.id.to_string(),
+                name: option.name.clone(),
+                current: current(config_options, &option.id.to_string()).unwrap_or_default(),
+                choices,
+            }
+        })
+        .collect()
+}
+
+fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(options) => options
+            .iter()
+            .map(|option| (option.value.to_string(), option.name.clone()))
+            .collect(),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .map(|option| (option.value.to_string(), option.name.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The value an option is currently set to, by option id.
+fn current(config_options: &[SessionConfigOption], id: &str) -> Option<String> {
+    let option = config_options
+        .iter()
+        .find(|option| option.id.to_string() == id)?;
+    Some(match &option.kind {
+        SessionConfigKind::Select(select) => select.current_value.to_string(),
+        SessionConfigKind::Boolean(boolean) => boolean.current_value.to_string(),
+        _ => String::new(),
+    })
 }

@@ -10,7 +10,9 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashMap;
-use wings_agent::{Message, MessageContent, Role as MessageRole, ToolCard};
+use wings_agent::{
+    ContentBlock, Message, MessageContent, Role as MessageRole, ToolCall, ToolCallStatus,
+};
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
@@ -60,18 +62,28 @@ fn label(content: &MessageContent) -> Option<String> {
     match content {
         MessageContent::Text(_) => None,
         MessageContent::Thinking(_) => Some("Thinking".into()),
-        MessageContent::Image { mime_type } => Some(format!("Image · {mime_type}")),
-        MessageContent::Audio { mime_type } => Some(format!("Audio · {mime_type}")),
-        MessageContent::Resource { title, uri } => Some(match title {
-            Some(title) => format!("Resource · {title}"),
-            None => format!("Resource · {uri}"),
-        }),
-        MessageContent::Tool(tool) if tool.failed() => {
-            Some(format!("Tool · {} · failed", tool.name))
+        MessageContent::Tool(tool) if tool.status == ToolCallStatus::Failed => {
+            Some(format!("Tool · {} · failed", tool.title))
         }
-        MessageContent::Tool(tool) => Some(format!("Tool · {}", tool.name)),
+        MessageContent::Tool(tool) => Some(format!("Tool · {}", tool.title)),
+        MessageContent::Content(block) => Some(block_label(block)),
         MessageContent::Stopped { replied: true } => Some("Stopped".into()),
         MessageContent::Stopped { replied: false } => Some("Stopped before replying".into()),
+    }
+}
+
+/// What kind of block this is, for content the transcript keeps whole.
+fn block_label(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text(_) => "Text".into(),
+        ContentBlock::Image(image) => format!("Image · {}", image.mime_type),
+        ContentBlock::Audio(audio) => format!("Audio · {}", audio.mime_type),
+        ContentBlock::ResourceLink(link) => match link.name.is_empty() {
+            true => format!("Resource · {}", link.uri),
+            false => format!("Resource · {}", link.name),
+        },
+        ContentBlock::Resource(_) => "Resource · embedded".into(),
+        _ => "Content".into(),
     }
 }
 
@@ -85,20 +97,26 @@ fn is_foldable(content: &MessageContent) -> bool {
 fn markdown(content: &MessageContent) -> String {
     match content {
         MessageContent::Text(text) | MessageContent::Thinking(text) => text.clone(),
-        MessageContent::Image { .. }
-        | MessageContent::Audio { .. }
-        | MessageContent::Resource { .. } => String::new(),
         MessageContent::Tool(tool) => tool_markdown(tool),
+        MessageContent::Content(block) => content_markdown(block),
         MessageContent::Stopped { .. } => String::new(),
     }
 }
 
-fn tool_markdown(tool: &ToolCard) -> String {
+/// Content Wings does not render inline still says what it is.
+fn content_markdown(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text(text) => text.text.clone(),
+        other => format!("_{}_", block_label(other)),
+    }
+}
+
+fn tool_markdown(tool: &ToolCall) -> String {
     let mut parts = Vec::new();
-    if let Some(input) = &tool.input {
+    if let Some(input) = &tool.raw_input {
         parts.push(format!("```json\n{}\n```", pretty(input)));
     }
-    if let Some(output) = &tool.output {
+    if let Some(output) = &tool.raw_output {
         parts.push(format!("```json\n{}\n```", pretty(output)));
     }
     parts.join("\n\n")
@@ -115,7 +133,7 @@ impl Render for MessageView {
         let mut blocks: Vec<AnyElement> = Vec::with_capacity(self.message.content.len());
         for (ix, content) in self.message.content.iter().enumerate() {
             let heading = label(content);
-            let failed = matches!(content, MessageContent::Tool(tool) if tool.failed());
+            let failed = matches!(content, MessageContent::Tool(tool) if tool.status == ToolCallStatus::Failed);
             let block_id = SharedString::from(format!("{}-{ix}", self.message.id));
             let prose = |block_id: &SharedString| {
                 TextView::markdown(block_id.clone(), markdown(content))

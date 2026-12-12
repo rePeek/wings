@@ -19,7 +19,7 @@ use crate::permission::{PermissionQueue, Permissions};
 use crate::prompt::Prompt;
 use crate::provider::Providers;
 use crate::transcript::Transcript;
-use agent_client_protocol::schema::v1::{SessionId, SessionNotification};
+use agent_client_protocol::schema::v1::{SessionId, SessionInfo, SessionNotification};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -27,19 +27,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 
-/// A stored session as a picker shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub id: String,
-    pub title: Option<String>,
-}
-
 /// What the client reports about the application's sessions rather than about
 /// one agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientEvent {
     /// The sessions Goose has stored.
-    Listed(Vec<SessionSummary>),
+    Listed(Vec<SessionInfo>),
     /// A listing failed. The connection is unaffected.
     ListFailed(String),
 }
@@ -69,7 +62,7 @@ pub(crate) enum ClientCommand {
         reply: oneshot::Sender<Result<Agent, AgentError>>,
     },
     Open {
-        session: String,
+        session: SessionId,
         reply: oneshot::Sender<Result<Agent, AgentError>>,
     },
     Prompt {
@@ -287,7 +280,7 @@ impl AgentClient {
         self.inner
             .commands
             .send(ClientCommand::Open {
-                session: session.into(),
+                session: SessionId::new(session.into()),
                 reply,
             })
             .await
@@ -341,7 +334,7 @@ struct PendingRequest {
 
 enum PendingKind {
     New,
-    Load(String),
+    Load(SessionId),
 }
 
 impl PendingKind {
@@ -349,7 +342,7 @@ impl PendingKind {
         matches!(self, Self::New)
     }
 
-    fn is_loading(&self, id: &str) -> bool {
+    fn is_loading(&self, id: &SessionId) -> bool {
         matches!(self, Self::Load(loading) if loading == id)
     }
 }
@@ -366,13 +359,13 @@ pub(crate) struct AgentRuntime {
     agents: HashMap<AgentId, AgentEntry>,
     /// Goose's session id for each live agent. An index, not a second copy of the
     /// agent state: at most one agent exists per stored session.
-    sessions: HashMap<String, AgentId>,
+    sessions: HashMap<SessionId, AgentId>,
     /// Sessions whose history is being loaded. A second request for the same one
     /// joins the first instead of loading it twice.
-    loading: HashMap<String, AgentId>,
+    loading: HashMap<SessionId, AgentId>,
     /// Where each stored session works, so resuming one uses its own directory
     /// rather than whatever the application happens to be in now.
-    dirs: HashMap<String, PathBuf>,
+    dirs: HashMap<SessionId, PathBuf>,
     pending: HashMap<RequestId, PendingRequest>,
     /// The listing request whose answer is still wanted.
     listing: Option<RequestId>,
@@ -446,7 +439,7 @@ impl AgentRuntime {
                     let _ = reply.send(Err(AgentError::new("the agent is gone")));
                     return true;
                 };
-                let session = entry.state.session_id().map(str::to_owned);
+                let session = entry.state.session_id().cloned();
                 match entry.state.cancel() {
                     Ok(transition) => {
                         if let Some(session) = session {
@@ -518,7 +511,7 @@ impl AgentRuntime {
     ///
     /// At most one agent exists per session: asking twice while the history is
     /// still loading returns the agent that is already loading it.
-    async fn open(&mut self, session: String) -> Result<Agent, AgentError> {
+    async fn open(&mut self, session: SessionId) -> Result<Agent, AgentError> {
         if let Some(agent) = self.sessions.get(&session).copied() {
             if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
                 // A session that lost its connection is loaded again so it can
@@ -560,7 +553,7 @@ impl AgentRuntime {
         };
         self.loading.retain(|_, loading| *loading != agent);
         self.pending.retain(|_, pending| pending.agent != agent);
-        let session = entry.state.session_id().map(str::to_owned);
+        let session = entry.state.session_id().cloned();
         let Some(session) = session else {
             return;
         };
@@ -572,7 +565,7 @@ impl AgentRuntime {
         self.queue.cancel_for_session(&session);
         // Closing is best effort: an agent that cannot close sessions simply
         // forgets this one.
-        let _ = self.backend.close_session(SessionId::new(session)).await;
+        let _ = self.backend.close_session(session).await;
     }
 
     /// Asks Goose for its stored sessions.
@@ -591,7 +584,7 @@ impl AgentRuntime {
             BackendEvent::Session(event) => self.receive_session(event).await,
             BackendEvent::Permission(permission) => {
                 let permission = *permission;
-                let session = permission.session().to_owned();
+                let session = permission.session().clone();
                 if self.sessions.contains_key(&session) || self.loading.contains_key(&session) {
                     self.queue.request(permission);
                 } else {
@@ -621,11 +614,10 @@ impl AgentRuntime {
                 let Some(pending) = self.take_pending(request, |kind| kind.is_new()) else {
                     return;
                 };
-                let session = id.to_string();
-                self.sessions.insert(session.clone(), pending.agent);
-                self.dirs.insert(session.clone(), self.working_dir.clone());
+                self.sessions.insert(id.clone(), pending.agent);
+                self.dirs.insert(id.clone(), self.working_dir.clone());
                 let transition = match self.agents.get_mut(&pending.agent) {
-                    Some(entry) => entry.state.bind(session, options),
+                    Some(entry) => entry.state.bind(id, options),
                     None => return,
                 };
                 self.advance(pending.agent, transition).await;
@@ -635,24 +627,22 @@ impl AgentRuntime {
                 id,
                 options,
             } => {
-                let session = id.to_string();
-                let Some(pending) = self.take_pending(request, |kind| kind.is_loading(&session))
-                else {
+                let Some(pending) = self.take_pending(request, |kind| kind.is_loading(&id)) else {
                     return;
                 };
-                if self.loading.get(&session) == Some(&pending.agent) {
-                    self.loading.remove(&session);
+                if self.loading.get(&id) == Some(&pending.agent) {
+                    self.loading.remove(&id);
                 }
-                self.sessions.insert(session.clone(), pending.agent);
+                self.sessions.insert(id.clone(), pending.agent);
                 let transition = match self.agents.get_mut(&pending.agent) {
-                    Some(entry) => entry.state.restore(session, pending.transcript, options),
+                    Some(entry) => entry.state.restore(id, pending.transcript, options),
                     None => return,
                 };
                 self.advance(pending.agent, transition).await;
             }
             SessionEvent::Update(notification) => self.apply(*notification).await,
             SessionEvent::Finished { turn, id, result } => {
-                if let Some(agent) = self.sessions.get(&id.to_string()).copied() {
+                if let Some(agent) = self.sessions.get(&id).copied() {
                     let transition = match self.agents.get_mut(&agent) {
                         Some(entry) => entry.state.finish(turn, result),
                         None => return,
@@ -668,8 +658,7 @@ impl AgentRuntime {
                 id,
                 message,
             } => {
-                let session = id.to_string();
-                self.abandon(request, |kind| kind.is_loading(&session), message);
+                self.abandon(request, |kind| kind.is_loading(&id), message);
             }
             SessionEvent::ListFailed { request, message } => {
                 if self.listing != Some(request) {
@@ -683,23 +672,16 @@ impl AgentRuntime {
                     return;
                 }
                 self.listing = None;
-                let listed = sessions
-                    .into_iter()
-                    .map(|session| {
-                        // Remember where each stored session works, so resuming
-                        // it later does not use the current directory instead.
-                        self.dirs
-                            .insert(session.session_id.to_string(), session.cwd);
-                        SessionSummary {
-                            id: session.session_id.to_string(),
-                            title: session.title,
-                        }
-                    })
-                    .collect();
-                let _ = self.events.send(ClientEvent::Listed(listed));
+                for session in &sessions {
+                    // Remember where each stored session works, so resuming it
+                    // later does not use the current directory instead.
+                    self.dirs
+                        .insert(session.session_id.clone(), session.cwd.clone());
+                }
+                let _ = self.events.send(ClientEvent::Listed(sessions));
             }
             SessionEvent::ConfigOptions { id, options } => {
-                if let Some(agent) = self.sessions.get(&id.to_string()).copied() {
+                if let Some(agent) = self.sessions.get(&id).copied() {
                     let transition = match self.agents.get_mut(&agent) {
                         Some(entry) => entry.state.set_config_options(options),
                         None => return,
@@ -708,7 +690,7 @@ impl AgentRuntime {
                 }
             }
             SessionEvent::ConfigFailed { id, message } => {
-                if let Some(agent) = self.sessions.get(&id.to_string()).copied() {
+                if let Some(agent) = self.sessions.get(&id).copied() {
                     let transition = match self.agents.get_mut(&agent) {
                         Some(entry) => entry.state.config_failed(message),
                         None => return,
@@ -722,7 +704,7 @@ impl AgentRuntime {
     /// Collects history for a session that is still loading; the current
     /// transcript keeps rendering until the load succeeds.
     async fn apply(&mut self, notification: SessionNotification) {
-        let session = notification.session_id.to_string();
+        let session = notification.session_id.clone();
         if let Some(pending) = self
             .pending
             .values_mut()
@@ -849,7 +831,7 @@ impl AgentRuntime {
                 );
                 let sent = self
                     .backend
-                    .load_session(request, SessionId::new(session.clone()), dir)
+                    .load_session(request, session.clone(), dir)
                     .await;
                 match sent {
                     Ok(()) => Ok(()),
@@ -866,7 +848,7 @@ impl AgentRuntime {
             } => {
                 let sent = self
                     .backend
-                    .prompt(SessionId::new(session.clone()), *turn, content.clone())
+                    .prompt(session.clone(), *turn, content.clone())
                     .await;
                 sent.map_err(AgentError::new)
             }
@@ -877,16 +859,12 @@ impl AgentRuntime {
             } => {
                 let sent = self
                     .backend
-                    .set_config_option(
-                        SessionId::new(session.clone()),
-                        config_id.clone(),
-                        value.clone(),
-                    )
+                    .set_config_option(session.clone(), config_id.clone(), value.clone())
                     .await;
                 sent.map_err(AgentError::new)
             }
             Action::Cancel { session } => {
-                let sent = self.backend.cancel(SessionId::new(session.clone())).await;
+                let sent = self.backend.cancel(session.clone()).await;
                 sent.map_err(AgentError::new)
             }
         }

@@ -24,7 +24,7 @@ pub struct PermissionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionView {
     pub id: PermissionId,
-    pub session: String,
+    pub session: agent_client_protocol::schema::v1::SessionId,
     pub description: String,
     /// Option id and label pairs, in the order the agent offered them.
     pub options: Vec<(String, String)>,
@@ -125,7 +125,10 @@ impl PermissionQueue {
     }
 
     /// Drops the requests belonging to one session, answering them as cancelled.
-    pub(crate) fn cancel_for_session(&mut self, session: &str) {
+    pub(crate) fn cancel_for_session(
+        &mut self,
+        session: &agent_client_protocol::schema::v1::SessionId,
+    ) {
         let mut kept = VecDeque::new();
         while let Some(permission) = self.pending.pop_front() {
             if permission.session() == session {
@@ -164,7 +167,7 @@ impl PermissionQueue {
     fn publish(&self) {
         let active = self.active.as_ref().map(|permission| PermissionView {
             id: permission.id(),
-            session: permission.session().to_owned(),
+            session: permission.session().clone(),
             description: permission.description(),
             options: permission.options(),
         });

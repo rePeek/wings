@@ -323,3 +323,34 @@ here either: the crate releases and closes, and the history stays Goose's to
 remove.
 
 See [agent.md](agent.md) for startup, limitations and validation.
+
+## Using the ACP SDK
+
+The crate is a business layer over the official SDK, not a second protocol
+client. Where ACP already has the type, the crate uses it:
+
+- `SessionId` names a session everywhere — the agent's state, the `sessions` and
+  `loading` indexes, the directory table, the permission queue.
+- `SessionInfo` is what a listing returns, unmodified: the picker sees the same
+  title, working directory and update time Goose reported.
+- `SessionConfigOption` is the one configuration representation. The composer's
+  shape of it (a name, the value in effect, `On`/`Off` for a boolean) is built in
+  `src/chat`, where a UI belongs.
+- A `ToolCall` is recorded as the agent sent it, and a `ToolCallUpdate` is merged
+  into it; any other `ContentBlock` is kept whole instead of being reduced to a
+  MIME type. `ToolCard` and the per-kind variants are gone.
+
+Two SDK decisions are recorded here because they will be asked again:
+
+**`ActiveSession` is not used.** Its `send_prompt` takes text only and keeps just
+the stop reason, and its dynamic message routing sits *behind* the global
+`on_receive_notification` handler this crate registers to route every session's
+notifications. Adopting it would cost multimodal prompts, full `PromptResponse`s,
+and the global router. `ConnectionTo` gives everything the crate needs without
+those losses.
+
+**History replay stays ours.** `RestoreSessionBuilder` installs routing and
+cleans it up on failure, but it does not expose a "history finished" boundary or
+a drain. Committing a transcript only when the load succeeds, and keeping history
+out of the next prompt's output, needs our own buffer; the protocol routing is the
+part the SDK does well, and the part that is one notification channel here.

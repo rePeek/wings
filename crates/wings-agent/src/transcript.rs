@@ -12,7 +12,7 @@
 //! only when a viewer still holds the previous buffer — which is exactly when a
 //! copy is needed for that viewer's changed message to be seen.
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
+use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate, ToolCall};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,18 +70,12 @@ impl Message {
 pub enum MessageContent {
     Text(String),
     Thinking(String),
-    Tool(ToolCard),
-    /// Non-text content stays identifiable instead of a debug dump.
-    Image {
-        mime_type: String,
-    },
-    Audio {
-        mime_type: String,
-    },
-    Resource {
-        uri: String,
-        title: Option<String>,
-    },
+    /// The agent's own tool call, as it reported it. Updates are merged into it
+    /// instead of into a second card type of our own.
+    Tool(Box<ToolCall>),
+    /// Any other content block, kept whole: nothing a viewer might want is
+    /// reduced to a MIME type or a summary.
+    Content(Box<ContentBlock>),
     /// The turn stopped early; `replied` says whether anything was answered.
     Stopped {
         replied: bool,
@@ -108,24 +102,6 @@ pub enum TranscriptChange {
 enum Block {
     Text,
     Thinking,
-}
-
-/// What a tool call is doing, kept as the agent reported it instead of a bool.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolCard {
-    pub tool_call_id: agent_client_protocol::schema::v1::ToolCallId,
-    pub name: String,
-    pub kind: Option<agent_client_protocol::schema::v1::ToolKind>,
-    pub status: agent_client_protocol::schema::v1::ToolCallStatus,
-    /// Arguments and result stay structured; the screen decides how to show them.
-    pub input: Option<serde_json::Value>,
-    pub output: Option<serde_json::Value>,
-}
-
-impl ToolCard {
-    pub fn failed(&self) -> bool {
-        self.status == agent_client_protocol::schema::v1::ToolCallStatus::Failed
-    }
 }
 
 #[derive(Clone, Default)]
@@ -181,14 +157,8 @@ impl Transcript {
             }
             SessionUpdate::ToolCall(call) => {
                 let (index, opened) = self.blocks(Role::Assistant);
-                self.last_blocks().push(MessageContent::Tool(ToolCard {
-                    tool_call_id: call.tool_call_id,
-                    name: call.title,
-                    kind: Some(call.kind),
-                    status: call.status,
-                    input: call.raw_input,
-                    output: call.raw_output,
-                }));
+                self.last_blocks()
+                    .push(MessageContent::Tool(Box::new(call)));
                 vec![if opened {
                     TranscriptChange::Appended { index }
                 } else {
@@ -206,19 +176,19 @@ impl Transcript {
                         continue;
                     };
                     if let Some(title) = call.fields.title.clone() {
-                        tool.name = title;
+                        tool.title = title;
                     }
                     if let Some(input) = call.fields.raw_input.clone() {
-                        tool.input = Some(input);
+                        tool.raw_input = Some(input);
                     }
                     if let Some(output) = call.fields.raw_output.clone() {
-                        tool.output = Some(output);
+                        tool.raw_output = Some(output);
                     }
                     if let Some(status) = call.fields.status {
                         tool.status = status;
                     }
                     if let Some(kind) = call.fields.kind {
-                        tool.kind = Some(kind);
+                        tool.kind = kind;
                     }
                     return vec![TranscriptChange::Updated { index }];
                 }
@@ -313,27 +283,12 @@ impl Transcript {
     }
 }
 
-/// One content block as the transcript shows it. Content Wings cannot draw
-/// keeps its kind instead of being dropped silently into a debug dump.
+/// One content block as the transcript shows it. Every block the agent sends is
+/// kept whole, so a viewer can draw what it understands and name the rest.
 fn display(content: ContentBlock) -> Option<MessageContent> {
     match content {
         ContentBlock::Text(text) => Some(MessageContent::Text(text.text)),
-        ContentBlock::Image(image) => Some(MessageContent::Image {
-            mime_type: image.mime_type,
-        }),
-        ContentBlock::Audio(audio) => Some(MessageContent::Audio {
-            mime_type: audio.mime_type,
-        }),
-        ContentBlock::ResourceLink(link) => Some(MessageContent::Resource {
-            uri: link.uri,
-            title: Some(link.name).filter(|name| !name.is_empty()),
-        }),
-        // Embedded contents carry their payload, not a URI; name the kind.
-        ContentBlock::Resource(_) => Some(MessageContent::Resource {
-            uri: "embedded resource".to_owned(),
-            title: None,
-        }),
-        _ => None,
+        other => Some(MessageContent::Content(Box::new(other))),
     }
 }
 
@@ -423,14 +378,15 @@ mod tool_identity_tests {
                 .title("Read failed"),
         )));
         let second = second.shared();
-        assert!(matches!(
-            &second[0].content[0],
-            MessageContent::Tool(tool) if tool.failed() && tool.name == "Read failed"
-        ));
-        assert!(matches!(
-            &first.shared()[0].content[0],
-            MessageContent::Tool(tool) if !tool.failed()
-        ));
+        let MessageContent::Tool(tool) = &second[0].content[0] else {
+            panic!("expected a tool call");
+        };
+        assert_eq!(tool.status, ToolCallStatus::Failed);
+        assert_eq!(tool.title, "Read failed");
+        let MessageContent::Tool(first) = &first.shared()[0].content[0] else {
+            panic!("expected a tool call");
+        };
+        assert_ne!(first.status, ToolCallStatus::Failed);
     }
 }
 
@@ -466,7 +422,7 @@ mod change_tests {
 
 #[cfg(test)]
 mod structured_tests {
-    use super::{MessageContent, ToolCard, Transcript};
+    use super::{MessageContent, Transcript};
     use agent_client_protocol::schema::v1::{
         ContentBlock, ImageContent, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate,
         ToolCallUpdateFields, ToolKind,
@@ -489,27 +445,26 @@ mod structured_tests {
 
         let messages = conversation.shared();
         let MessageContent::Tool(tool) = &messages[0].content[0] else {
-            panic!("expected a tool card");
+            panic!("expected a tool call");
         };
         assert_eq!(tool.status, ToolCallStatus::Failed);
-        assert_eq!(tool.kind, Some(ToolKind::Read));
-        assert_eq!(tool.input.as_ref().unwrap()["path"], "src/main.rs");
-        assert_eq!(tool.output.as_ref().unwrap()["error"], "no such file");
-        let _ = tool as &ToolCard;
+        assert_eq!(tool.kind, ToolKind::Read);
+        assert_eq!(tool.raw_input.as_ref().unwrap()["path"], "src/main.rs");
+        assert_eq!(tool.raw_output.as_ref().unwrap()["error"], "no such file");
     }
 
     #[test]
-    fn an_image_block_stays_identifiable() {
+    fn content_the_screen_cannot_draw_is_kept_whole() {
         let mut conversation = Transcript::new();
+        let image = ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png"));
+        let expected = image.clone();
         conversation.apply(SessionUpdate::AgentMessageChunk(
-            agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::Image(
-                ImageContent::new("iVBORw0KGgo=", "image/png"),
-            )),
+            agent_client_protocol::schema::v1::ContentChunk::new(image),
         ));
         let messages = conversation.shared();
         assert!(matches!(
             &messages[0].content[0],
-            MessageContent::Image { mime_type } if mime_type == "image/png"
+            MessageContent::Content(block) if **block == expected
         ));
     }
 }
