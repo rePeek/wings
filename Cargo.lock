@@ -8855,8 +8855,19 @@ name = "wings"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
- "async-channel",
  "gpui-kit",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wings-agent",
+]
+
+[[package]]
+name = "wings-agent"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "async-channel",
  "serde",
  "serde_json",
  "tokio",

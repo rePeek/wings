@@ -95,3 +95,21 @@ they print `skipped` instead of failing.
 
 Still needing manual validation: permission interoperability against a real
 tool call, cancel during a live turn, and an agent crash mid-turn.
+
+## The agent crate
+
+Everything the agent does lives in `crates/wings-agent`, which has no GPUI
+dependency: the ACP connection, the client actor, the agents, the provider
+catalog, the permission queue and the transcript. Wings depends on it, never the
+other way around, and Cargo enforces that.
+
+The same crate can be used without a window:
+
+```sh
+GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
+    cargo run -p wings-agent --example chat -- "hello"
+```
+
+`cargo test -p wings-agent` needs no UI either. The tests that spawn the real
+agent are ignored like the application's; they are run with `GOOSE_PATH_ROOT`
+(and `GOOSE_PROVIDER`/`GOOSE_MODEL` for the model path), as documented above.

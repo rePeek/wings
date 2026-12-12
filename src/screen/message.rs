@@ -1,4 +1,3 @@
-use crate::agent::{Message, MessageContent, Role, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,
@@ -11,6 +10,7 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashMap;
+use wings_agent::{Message, MessageContent, Role as MessageRole, ToolCard};
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
@@ -158,7 +158,7 @@ impl Render for MessageView {
         }
 
         let body = div().flex().flex_col().gap_2().children(blocks);
-        let message = if self.message.role == Role::User {
+        let message = if self.message.role == MessageRole::User {
             Bubble::new()
                 .content(BubbleContent::new().child(body))
                 .into_any_element()

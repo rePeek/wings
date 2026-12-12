@@ -1,5 +1,4 @@
 use crate::keys::{PickerDown, PickerOpen, PickerUp};
-use agent_client_protocol::schema::v1::SessionInfo;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
@@ -9,10 +8,11 @@ use gpui_kit::{
     },
     *,
 };
+use wings_agent::SessionSummary;
 
 /// Reports which stored session to open, or that a new one is wanted.
 pub(crate) struct SessionPicker {
-    sessions: Vec<SessionInfo>,
+    sessions: Vec<SessionSummary>,
     error: Option<String>,
     search: Entity<InputState>,
     query: String,
@@ -33,7 +33,7 @@ impl EventEmitter<PickerEvent> for SessionPicker {}
 
 impl SessionPicker {
     pub(crate) fn new(
-        sessions: Vec<SessionInfo>,
+        sessions: Vec<SessionSummary>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -64,7 +64,7 @@ impl SessionPicker {
     }
 
     /// A later listing replaces what the dialog shows without reopening it.
-    pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionInfo>, cx: &mut Context<Self>) {
+    pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionSummary>, cx: &mut Context<Self>) {
         self.sessions = sessions;
         self.error = None;
         self.selected = self.selected.min(self.matches().len().saturating_sub(1));
@@ -79,14 +79,14 @@ impl SessionPicker {
 
     /// Filters what the agent listed. ACP has no query parameter, so this narrows
     /// what is here rather than asking for matches.
-    fn matches(&self) -> Vec<&SessionInfo> {
+    fn matches(&self) -> Vec<&SessionSummary> {
         let query = self.query.trim().to_lowercase();
         self.sessions
             .iter()
             .filter(|session| {
                 query.is_empty()
                     || label(session).to_lowercase().contains(&query)
-                    || session.session_id.to_string().contains(&query)
+                    || session.id.contains(&query)
             })
             .collect()
     }
@@ -104,7 +104,7 @@ impl SessionPicker {
     fn open_selected(&mut self, cx: &mut Context<Self>) {
         let matches = self.matches();
         if let Some(session) = matches.get(self.selected) {
-            let id = session.session_id.to_string();
+            let id = session.id.clone();
             cx.emit(PickerEvent::Open(id));
         }
     }
@@ -114,17 +114,12 @@ impl SessionPicker {
     }
 }
 
-fn label(session: &SessionInfo) -> String {
-    let id = session.session_id.to_string();
-    let title = session
+fn label(session: &SessionSummary) -> String {
+    session
         .title
         .clone()
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| id.clone());
-    match &session.updated_at {
-        Some(updated) if !updated.is_empty() => format!("{title}  ·  {updated}"),
-        _ => title,
-    }
+        .unwrap_or_else(|| session.id.clone())
 }
 
 impl Render for SessionPicker {
@@ -135,7 +130,7 @@ impl Render for SessionPicker {
         let matches: Vec<_> = self
             .matches()
             .into_iter()
-            .map(|session| (session.session_id.to_string(), label(session)))
+            .map(|session| (session.id.clone(), label(session)))
             .collect();
         let selected = self.selected;
         let mut rows = div().flex().flex_col().gap_1();

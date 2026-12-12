@@ -6,8 +6,8 @@
 //!
 //! Messages are the unit of identity; blocks are the unit of folding.
 //!
-//! `Conversation` holds `Rc<Vec<Message>>` so handing the transcript to a screen is
-//! free. That is not a promise that mutation is free: `Rc::make_mut` copies the
+//! `Conversation` holds `Arc<Vec<Message>>` so handing the transcript to a screen is
+//! free. That is not a promise that mutation is free: `Arc::make_mut` copies the
 //! whole vector (and every message in it) whenever another strong reference is
 //! alive. The screen only holds a snapshot for the duration of a reload, so the
 //! count is one on the streaming path. A long-lived holder — a viewer keeping a
@@ -15,7 +15,7 @@
 //! and that is the point where this needs an incremental API instead.
 
 use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Ids stay unique across conversations so switching sessions cannot resurrect
@@ -27,11 +27,10 @@ fn next_message_id() -> MessageId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct MessageId(u64);
+pub struct MessageId(u64);
 
 impl MessageId {
-    #[cfg(test)]
-    pub(crate) fn new(value: u64) -> Self {
+    pub fn new(value: u64) -> Self {
         Self(value)
     }
 }
@@ -43,23 +42,22 @@ impl std::fmt::Display for MessageId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     User,
     Assistant,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Message {
-    pub(crate) id: MessageId,
-    pub(crate) role: Role,
-    pub(crate) content: Vec<MessageContent>,
+pub struct Message {
+    pub id: MessageId,
+    pub role: Role,
+    pub content: Vec<MessageContent>,
 }
 
 impl Message {
     /// Everything this message says as prose; reasoning and tool calls are not
     /// part of it.
-    #[cfg(test)]
-    pub(crate) fn text(&self) -> String {
+    pub fn text(&self) -> String {
         self.content
             .iter()
             .filter_map(|content| match content {
@@ -71,7 +69,7 @@ impl Message {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum MessageContent {
+pub enum MessageContent {
     Text(String),
     Thinking(String),
     Tool(ToolCard),
@@ -95,7 +93,7 @@ pub(crate) enum MessageContent {
 /// What changed in a transcript, so the screen can touch one message instead of
 /// walking all of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ConversationChange {
+pub enum ConversationChange {
     Appended {
         index: usize,
     },
@@ -115,47 +113,47 @@ enum Block {
 
 /// What a tool call is doing, kept as the agent reported it instead of a bool.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ToolCard {
-    pub(crate) tool_call_id: agent_client_protocol::schema::v1::ToolCallId,
-    pub(crate) name: String,
-    pub(crate) kind: Option<agent_client_protocol::schema::v1::ToolKind>,
-    pub(crate) status: agent_client_protocol::schema::v1::ToolCallStatus,
+pub struct ToolCard {
+    pub tool_call_id: agent_client_protocol::schema::v1::ToolCallId,
+    pub name: String,
+    pub kind: Option<agent_client_protocol::schema::v1::ToolKind>,
+    pub status: agent_client_protocol::schema::v1::ToolCallStatus,
     /// Arguments and result stay structured; the screen decides how to show them.
-    pub(crate) input: Option<serde_json::Value>,
-    pub(crate) output: Option<serde_json::Value>,
+    pub input: Option<serde_json::Value>,
+    pub output: Option<serde_json::Value>,
 }
 
 impl ToolCard {
-    pub(crate) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.status == agent_client_protocol::schema::v1::ToolCallStatus::Failed
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Conversation {
-    messages: Rc<Vec<Message>>,
+#[derive(Clone, Default)]
+pub struct Conversation {
+    messages: Arc<Vec<Message>>,
 }
 
 impl Conversation {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// The transcript as it currently stands. Cheap: the screen and the session
     /// share one buffer until something changes.
-    pub(crate) fn shared(&self) -> Rc<Vec<Message>> {
+    pub fn shared(&self) -> Arc<Vec<Message>> {
         self.messages.clone()
     }
 
     /// Records what the business sent, with the blocks it sent them as.
-    pub(crate) fn push_user_prompt(&mut self, content: &[ContentBlock]) -> ConversationChange {
+    pub fn push_user_prompt(&mut self, content: &[ContentBlock]) -> ConversationChange {
         let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
         if blocks.is_empty() {
             // A prompt the screen cannot draw still gets a row, so the turn
             // has a message the answer can follow.
             blocks.push(MessageContent::Text(String::new()));
         }
-        let messages = Rc::make_mut(&mut self.messages);
+        let messages = Arc::make_mut(&mut self.messages);
         messages.push(Message {
             id: next_message_id(),
             role: Role::User,
@@ -166,12 +164,12 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn push_stopped(&mut self, replied: bool) -> ConversationChange {
+    pub fn push_stopped(&mut self, replied: bool) -> ConversationChange {
         self.push_message(Role::Assistant, MessageContent::Stopped { replied })
     }
 
     /// Applies one agent update and reports what it touched.
-    pub(crate) fn apply(&mut self, update: SessionUpdate) -> Vec<ConversationChange> {
+    pub fn apply(&mut self, update: SessionUpdate) -> Vec<ConversationChange> {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 self.append(Role::Assistant, Block::Text, chunk.content)
@@ -199,7 +197,7 @@ impl Conversation {
                 }]
             }
             SessionUpdate::ToolCallUpdate(call) => {
-                let messages = Rc::make_mut(&mut self.messages);
+                let messages = Arc::make_mut(&mut self.messages);
                 for (index, message) in messages.iter_mut().enumerate() {
                     let Some(MessageContent::Tool(tool)) =
                         message.content.iter_mut().find(|content| {
@@ -232,7 +230,7 @@ impl Conversation {
     }
 
     fn push_message(&mut self, role: Role, content: MessageContent) -> ConversationChange {
-        let messages = Rc::make_mut(&mut self.messages);
+        let messages = Arc::make_mut(&mut self.messages);
         messages.push(Message {
             id: next_message_id(),
             role,
@@ -247,7 +245,7 @@ impl Conversation {
     /// one belongs to the other role. Returns the message index and whether it
     /// is new, which is exactly what the screen needs to know.
     fn blocks(&mut self, role: Role) -> (usize, bool) {
-        let messages = Rc::make_mut(&mut self.messages);
+        let messages = Arc::make_mut(&mut self.messages);
         let opened = messages.last().map(|message| message.role) != Some(role);
         if opened {
             messages.push(Message {
@@ -261,7 +259,7 @@ impl Conversation {
 
     /// The blocks of the last message, without opening one.
     fn last_blocks(&mut self) -> &mut Vec<MessageContent> {
-        &mut Rc::make_mut(&mut self.messages)
+        &mut Arc::make_mut(&mut self.messages)
             .last_mut()
             .expect("a message was just ensured")
             .content
@@ -321,7 +319,7 @@ impl Conversation {
     }
 
     /// The message at `index`, for a screen that only updates what changed.
-    pub(crate) fn message(&self, index: usize) -> Option<&Message> {
+    pub fn message(&self, index: usize) -> Option<&Message> {
         self.messages.get(index)
     }
 }
@@ -540,5 +538,13 @@ mod first_block_tests {
             conversation.apply(SessionUpdate::ToolCall(ToolCall::new("read", "Read"))),
             [ConversationChange::Appended { index: 1 }]
         );
+    }
+}
+
+impl std::fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conversation")
+            .field("messages", &self.messages.len())
+            .finish()
     }
 }

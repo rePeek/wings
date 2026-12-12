@@ -7,97 +7,122 @@ its interaction state and the presentation of the conversation. GPUI Kit 0.12
 supplies the UI, the official ACP SDK 2.2.0 supplies the protocol. No Rig, Bevy
 ECS, web runtime or custom runtime layer is involved.
 
+## Workspace
+
+```
+wings/
+├── Cargo.toml            the application
+├── crates/wings-agent/   the agent capability, with no UI dependency
+└── src/                  windows, chat, settings
+```
+
+`wings-agent` does not depend on GPUI, on the window, or on Wings' data
+directory. The application depends on it, not the other way around. That boundary
+is enforced by Cargo, so an accidental `use gpui_kit` in the agent crate is a
+compile error rather than a review question.
+
 ## Layers
 
 | Layer | Owns | Must not own |
 | --- | --- | --- |
-| `agent/` | The ACP connection, the client, agents, transcripts, permissions, providers | UI, chat-specific behavior |
-| `config.rs`, `keys.rs`, `theme.rs` | Settings, actions, typography | Agent or chat logic |
-| `chat/` | Which agent to show, drafts | ACP calls, layout |
-| `screen/` | Drawing, user input | Connections, agent lifecycle |
+| `wings-agent` (`crates/`) | The ACP connection, the client, agents, transcripts, permissions, providers, the model value | UI, windows, an application's data directory |
+| `src/follow.rs` | Waiting for the agent runtime off the window thread | Agent state |
+| `src/config.rs`, `keys.rs`, `theme.rs` | Settings, actions, typography, `model.json` | Agent or chat logic |
+| `src/chat/` | Which agent to show, the model a new conversation starts on, drafts | ACP calls, layout |
+| `src/screen/` | Drawing, user input | Connections, agent lifecycle |
 
-- `src/agent/acp.rs`: everything ACP. The SDK connection, the Goose launch
-  configuration (`goose acp`, `GOOSE_PATH_ROOT`), Goose's `_goose/unstable/*`
-  provider extensions and the permission reply channel. It exposes one cloneable
-  `Backend` handle and `BackendEvent`s; nothing above `agent/` names a
-  `RequestId`, a `TurnId` or a `BackendEvent`.
-- `src/agent/model.rs`: `ModelConfig` — a provider id, a model id and an optional
-  thinking effort, and nothing else. It holds no connection, entity, credential
-  or execution state, so it can be cloned, stored and passed around. It is the one
-  value `Providers` and `Agent` share, and neither side knows the other exists.
-  `model.json` in the data directory is Wings' own answer to what a new
-  conversation should run on; without one the choice belongs to Goose.
-- `src/agent/client.rs`: `AgentClient`, the service the application starts once,
-  independent of any window. It owns the connection, the working directory it
-  gives new sessions, the agents it has created, the create/load requests Goose
-  has not answered, the provider catalog and the permission queue, and it is the
-  only reader of backend events. A `Session` id Goose assigns is an index into the
-  agent that holds it; history streamed during a load is buffered here and
-  committed only if the load succeeds. It assembles; it decides nothing about a
-  model.
-- `src/agent/agent.rs`: `Agent`, the object a business holds, and `AgentState`,
-  the entity behind it. An agent exists before Goose has a session for it
-  (`Ready`), holds the `ModelConfig` it was created with, keeps the prompt it has
-  accepted but not delivered, and creates or resumes its own session when asked to
-  prompt. It applies its model to a new session before the first prompt, and
-  reports a model it could not apply instead of running on another one. It owns
-  the transcript, the turn state, the error line and the session config options. A
-  prompt allocates a turn id, and a late result for a replaced turn is ignored. It
-  knows nothing about chats, drafts or scrolling.
-- `src/agent/prompt.rs`: `Prompt`, what a business asks for. Content blocks are
-  the ACP ones, so a viewer can send an excerpt, an image or a resource without
-  Wings inventing a second multimodal format.
-- `src/agent/conversation.rs`: the transcript. `Conversation` merges streamed
-  `SessionUpdate` chunks into `Message`s made of content blocks, so one answer is
-  one message however its prose, reasoning and tool calls interleave. It hands
-  the screen an `Rc`, so nothing is copied until something changes.
-- `src/agent/provider.rs`: `Providers`, the model catalog, defaults, sign-in and
-  API-key flows. Goose persists them; Wings only tracks what it has read.
-  `model_config()` and `default_model_config()` are the whole connection between
-  this catalog and an agent: they produce a `ModelConfig`, and `Providers` stays
-  unaware of how many agents exist.
-- `src/agent/permission.rs`: the approval queue. One request is on screen, the
-  rest wait, and the ACP payload is its own identity: answering uses the session
-  id, tool-call id and reply channel the agent asked with.
-- `src/config.rs`: Wings' own settings, appearance only. Goose keeps
-  providers, models, credentials and history. The file lives in the platform data
-  directory (`WINGS_DATA_DIR` overrides it), and an unreadable file falls back to
-  defaults instead of failing startup.
+- `crates/wings-agent/src/acp.rs`: everything ACP. The SDK connection, the Goose
+  launch configuration (`goose acp`, `GOOSE_PATH_ROOT` given by the caller),
+  Goose's `_goose/unstable/*` provider extensions and the permission reply
+  channel. Nothing above the crate names a `RequestId`, a `TurnId` or a
+  `BackendEvent` except the crate's own tests.
+- `crates/wings-agent/src/client.rs`: `AgentClient`, the service an application
+  starts once. It owns one thread and one Tokio runtime — shared with the ACP
+  connection — and runs an actor there: the agents it has created, the requests
+  Goose has not answered, the provider catalog and the permission queue. Every
+  agent state is advanced on that task and published as a snapshot, so a caller
+  never locks one.
+- `crates/wings-agent/src/agent.rs`: `Agent`, a cloneable handle with no state of
+  its own, and `AgentState`, owned by the runtime. An agent exists before Goose
+  has a session for it (`Ready`), holds the `ModelConfig` it was created with,
+  keeps the prompt it has accepted but not delivered, and creates or resumes its
+  own session when asked to prompt. It applies its model to a new session before
+  the first prompt, and reports a model it could not apply instead of running on
+  another one. Callers read `snapshot()` / `status()` and follow `subscribe()`.
+- `crates/wings-agent/src/model.rs`: `ModelConfig` — a provider id, a model id and
+  an optional thinking effort. It is the one value a provider and an agent share;
+  where an application stores its default is that application's business.
+- `crates/wings-agent/src/prompt.rs`: `Prompt`, what a business asks for. Content
+  blocks are the ACP ones, so a viewer can send an excerpt, an image or a resource
+  without a second multimodal format.
+- `crates/wings-agent/src/conversation.rs`: the transcript. `Conversation` merges
+  streamed chunks into `Message`s of content blocks and hands them out as an
+  `Arc`, so one answer is one message however its prose, reasoning and tool calls
+  interleave.
+- `crates/wings-agent/src/provider.rs`: the model catalog, defaults, sign-in and
+  API-key flows. `model_config()` and `default_model_config()` are the whole
+  connection between the catalog and an agent: they produce a value, and the
+  catalog stays unaware of how many agents exist.
+- `crates/wings-agent/src/permission.rs`: the approval queue and its handle. One
+  request is on screen, the rest wait, and answering names the request it belongs
+  to so a stale dialog cannot answer a newer one.
+- `src/model.rs`: reads `model.json` from Wings' data directory and turns it into
+  the crate's `ModelConfig`; a missing file means Goose decides.
+- `src/follow.rs`: waits on the agent runtime's channels from a background task,
+  because GPUI expects its own tasks to be woken on the window thread.
+- `src/config.rs`: Wings' own settings, appearance only. The file lives in the
+  platform data directory (`WINGS_DATA_DIR` overrides it), and an unreadable file
+  falls back to defaults instead of failing startup.
 - `src/keys.rs`, `src/theme.rs`: action definitions and bindings; starting
   typography and light/dark switching.
-- `src/chat/mod.rs`: `Chat`, the chat business object. It holds one `Agent`, the
-  `ModelConfig` the next conversation starts on, the agent a picker asked for
-  while it loads, and the draft effects its screen applies. It owns no transcript
-  and no ACP lifecycle.
+- `src/chat/mod.rs`: `Chat`, the chat business object. It holds an `Agent`, a copy
+  of its snapshot, the model a new conversation starts on, and the draft effects
+  its screen applies. It owns no transcript and no session lifecycle.
 - `src/screen/`: `main.rs` (`MainScreen`: window and overlays), `chat.rs`
   (`ChatScreen`: virtualized transcript plus composer), `message.rs`
   (`MessageView`, which folds each block on its own), `permission.rs`,
   `picker.rs` (`SessionPicker`: stored sessions and New session) and `settings/`
   (`SettingsScreen` with its Models and Appearance pages).
 
-`screen` does not speak ACP; `agent/` imports neither `chat` nor `screen`;
+`screen` does not speak ACP, and `wings-agent` imports neither Wings nor GPUI;
 `chat` holds an `Agent` and never draws. `MainScreen` decides which overlays are
-open and nothing about the protocol: `AgentClient` is started by `main`, routes
-every backend event to the agent, provider or permission it belongs to, and stops
-the runtime when the application quits.
-
+open and nothing about the protocol: the client is started by `main`, routes every
+backend event to the agent, provider or permission it belongs to, and stops the
+runtime when the application quits.
 ## Using an agent
 
-A business takes a `ModelConfig` — from `Providers`, from `model.json`, or from a
-choice the person made — and asks the client for an agent:
+Nothing in this section touches GPUI. A program starts one client, takes a
+`ModelConfig` — from the provider catalog, from `model.json`, or from a choice
+the person made — and asks for an agent:
 
 ```rust
-let config = providers.read(cx).default_model_config()?;
-let agent = client.update(cx, |client, cx| client.create(config, cx));
-agent.prompt(Prompt::text("hello"), cx)?;
-agent.cancel(cx);
+let client = AgentClient::start_with(Launch::default())?;
+let model = client.providers().default_model_config()?;
+let agent = client.create(model).await?;
+
+let mut events = agent.subscribe();
+agent.prompt(Prompt::text("hello")).await?;
+while let Some(event) = events.recv().await {
+    if event == AgentEvent::TurnFinished {
+        break;
+    }
+}
+client.shutdown().await?;
+```
+
+`crates/wings-agent/examples/chat.rs` is exactly that program, and runs against a
+real Goose:
+
+```sh
+GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
+    cargo run -p wings-agent --example chat -- "hello"
 ```
 
 `Providers` and `Agent` never hold each other: a provider entry produces a
-`ModelConfig`, an agent consumes one, and both use the same `Backend`. Two agents
-can run on two providers and models over one connection, each with its own session
-and context, and refreshing the catalog or changing a default affects neither of
-them.
+`ModelConfig`, an agent consumes one, and both use the same ACP connection. Two
+agents can run on two providers and models over one connection, each with its own
+session and context, and refreshing the catalog or changing a default affects
+neither of them.
 
 The agent owns the session lifecycle, so a caller does not create, resume or retry
 a session, and does not know whether `session/new` or `session/load` runs
@@ -108,12 +133,24 @@ first prompt go out. A model that cannot be applied is reported: the prompt come
 back and later prompts are refused rather than run on another model. An effort the
 agent does not offer is simply not set.
 
-What a caller must still handle is reported as an `AgentEvent`:
-`ConversationChanged` names the message that changed, `StatusChanged` reports the
-new state, `TurnFinished` ends a turn, and `PromptRejected` returns the prompt
-that never reached the agent together with the error, so the caller keeps
-whatever the user typed. Opening a stored session takes no model: it runs on what
-Goose saved with that session.
+A caller reads `snapshot()` for the state (or awaits `watch()`), and follows
+`subscribe()` for what happened: `ConversationChanged` names the message that
+changed, `StatusChanged` reports the new state, `TurnFinished` ends a turn, and
+`PromptRejected` returns the prompt that never reached the agent together with the
+error, so the caller keeps whatever the user typed. Opening a stored session takes
+no model: it runs on what Goose saved with that session.
+
+## GPUI on top
+
+The application bridges the two without letting either into the other:
+
+- `AgentClient::block_on` runs one call on the agent runtime for a caller without
+  an executor (start-up, a dialog answer).
+- `src/follow.rs` waits on the runtime's channels inside `cx.background_spawn`,
+  because GPUI expects a window's tasks to be woken on the window thread.
+- `Chat` keeps a copy of the agent snapshot, turns `PromptRejected` into a draft
+  effect, and lets `ChatScreen` diff the transcript by message id.
+
 ## Interface
 
 The window holds one viewer and nothing else: no menu bar, title chrome, status
@@ -169,9 +206,12 @@ disconnected instead of assuming the agent stopped. A configuration change is
 `Configuring` until the agent's answer arrives, and prompts wait for it.
 
 Screens hold only their own UI state (draft, scroll, fold, expanded provider) and
-act through the business objects they observe: `ChatScreen` observes `Chat`,
-`ModelsScreen` reads `Providers`. `Chat` holds an `Agent`; `MainScreen` decides
-which overlay is open and applies the draft effects the chat reports.
+act through the handles they observe: `ChatScreen` observes `Chat`, `ModelsScreen`
+reads the provider snapshot, `MainScreen` shows the permission view the client
+publishes. `Chat` holds an `Agent` and a copy of its snapshot; `MainScreen` decides
+which overlay is open and applies the draft effects the chat reports. The agent
+runtime and the window are two threads with channels between them, never shared
+state.
 
 The prompt holds its own lifecycle. An agent keeps the prompt it accepted but has
 not delivered, and delivers it when its session arrives. A create or load that
@@ -225,7 +265,7 @@ the child process is cleaned up with the connection.
 
 `AgentClient` is created once by `main`, before any window, and stops the runtime
 from an application quit observer. The agent path is one function in
-`agent/acp.rs`, which a packaged build points at the bundled binary.
+`wings-agent`'s `acp.rs`, which a packaged build points at the bundled binary.
 
 ## Deliberately absent
 

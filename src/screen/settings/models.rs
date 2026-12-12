@@ -1,9 +1,6 @@
 //! Models page of the Settings screen. Goose owns providers, credentials and
 //! sign-in; this page only lists them and asks [`Providers`] to run actions.
 
-use crate::agent::ConfigKey;
-use crate::agent::Provider;
-use crate::agent::{Providers, editable_keys, needs_sign_in, uses_api_key, visible_in_models};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
@@ -15,24 +12,53 @@ use gpui_kit::{
     },
     *,
 };
+use wings_agent::{
+    ConfigKey, Provider, Providers, ProvidersSnapshot, editable_keys, needs_sign_in, uses_api_key,
+    visible_in_models,
+};
 
 /// Provider list plus the transient UI state of this page.
 pub(crate) struct ModelsScreen {
-    providers: Entity<Providers>,
+    providers: Providers,
+    /// What the catalog looked like when it last changed.
+    snapshot: ProvidersSnapshot,
     expanded: Option<String>,
+    _watch: Task<()>,
 }
 
 impl ModelsScreen {
-    pub(crate) fn new(providers: Entity<Providers>) -> Self {
+    pub(crate) fn new(providers: Providers, cx: &mut Context<Self>) -> Self {
+        let snapshot = providers.snapshot();
+        let screen = cx.weak_entity();
+        let mut watch = providers.subscribe();
+        let watch_task = cx.spawn(async move |_, cx| {
+            loop {
+                let Some((receiver, snapshot)) =
+                    cx.background_spawn(crate::follow::next_value(watch)).await
+                else {
+                    return;
+                };
+                watch = receiver;
+                let Some(screen) = screen.upgrade() else {
+                    return;
+                };
+                screen.update(cx, |screen, cx| {
+                    screen.snapshot = snapshot;
+                    cx.notify();
+                });
+            }
+        });
         Self {
             providers,
+            snapshot,
             expanded: None,
+            _watch: watch_task,
         }
     }
 
     pub(crate) fn page(&self, cx: &mut Context<Self>) -> SettingPage {
         let (entries, error, busy) = {
-            let providers = self.providers.read(cx);
+            let providers = &self.snapshot;
             let mut entries: Vec<_> = providers
                 .providers()
                 .iter()
@@ -101,8 +127,8 @@ impl ModelsScreen {
         page.group(refresh_group(self.providers.clone(), busy))
     }
 
-    fn defaults_item(&self, cx: &mut Context<Self>) -> SettingItem {
-        let providers = self.providers.read(cx);
+    fn defaults_item(&self, _cx: &mut Context<Self>) -> SettingItem {
+        let providers = &self.snapshot;
         let mut entries: Vec<&Provider> = providers
             .providers()
             .iter()
@@ -144,28 +170,31 @@ impl ModelsScreen {
                     .map(|m| (m.id.clone(), (p.id.clone(), Some(m.id.clone())))),
             );
         }
-        let providers_entity = self.providers.clone();
+        let providers_handle = self.providers.clone();
         let busy = providers.is_busy();
         SettingItem::render(move |_, _, cx| {
             let picker =
                 |id: &'static str,
                  label: String,
                  options: Vec<(String, (String, Option<String>))>| {
-                    let providers_entity = providers_entity.clone();
+                    let providers = providers_handle.clone();
                     Button::new(id)
                         .label(label)
                         .icon(IconName::ChevronDown)
                         .disabled(busy || options.is_empty())
                         .dropdown_menu(move |mut menu, _, _| {
                             for (label, (provider, model)) in &options {
-                                let providers_entity = providers_entity.clone();
+                                let providers = providers.clone();
                                 let provider = provider.clone();
                                 let model = model.clone();
                                 menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
                                     move |_, _, cx| {
-                                        providers_entity.update(cx, |state, cx| {
-                                            state.set_default(provider.clone(), model.clone(), cx);
-                                        });
+                                        let providers = providers.clone();
+                                        let (provider, model) = (provider.clone(), model.clone());
+                                        cx.spawn(async move |_| {
+                                            providers.set_default(provider, model).await;
+                                        })
+                                        .detach();
                                     },
                                 ));
                             }
@@ -212,8 +241,8 @@ impl ModelsScreen {
         .keywords(["Default Model", "Provider", "Model"])
     }
 
-    fn subscription_item(&self, provider: Provider, cx: &mut Context<Self>) -> SettingItem {
-        let providers = self.providers.read(cx);
+    fn subscription_item(&self, provider: Provider, _cx: &mut Context<Self>) -> SettingItem {
+        let providers = &self.snapshot;
         let loading = providers.is_busy();
         let waiting = providers.is_authenticating(&provider.id);
         let code = providers
@@ -221,11 +250,11 @@ impl ModelsScreen {
             .cloned()
             .filter(|code| code.provider == provider.id);
         let keywords = [provider.id.clone(), provider.name.clone()];
-        let providers_entity = self.providers.clone();
+        let providers_handle = self.providers.clone();
         SettingItem::render(move |_, _, cx| {
             let id = provider.id.clone();
-            let providers_entity = providers_entity.clone();
-            let remove_state = providers_entity.clone();
+            let providers = providers_handle.clone();
+            let remove_providers = providers.clone();
             let mut actions = div().flex().items_center().gap_2().child(
                 Button::new(SharedString::from(format!("provider-sign-in-{id}")))
                     .label(if waiting {
@@ -237,11 +266,14 @@ impl ModelsScreen {
                     })
                     .disabled(loading)
                     .on_click(move |_, _, cx| {
-                        providers_entity.update(cx, |state, cx| state.sign_in(id.clone(), cx));
+                        let providers = providers.clone();
+                        let id = id.clone();
+                        cx.spawn(async move |_| providers.sign_in(id).await)
+                            .detach();
                     }),
             );
             if provider.configured {
-                let state = remove_state;
+                let providers = remove_providers;
                 let id = provider.id.clone();
                 actions = actions.child(
                     Button::new(SharedString::from(format!("provider-remove-{id}")))
@@ -249,7 +281,9 @@ impl ModelsScreen {
                         .label("Remove")
                         .disabled(loading)
                         .on_click(move |_, _, cx| {
-                            state.update(cx, |state, cx| state.remove(id.clone(), cx));
+                            let providers = providers.clone();
+                            let id = id.clone();
+                            cx.spawn(async move |_| providers.remove(id).await).detach();
                         }),
                 );
             }
@@ -302,7 +336,7 @@ impl ModelsScreen {
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> SettingItem {
-        let providers = self.providers.read(cx);
+        let providers = &self.snapshot;
         let id = provider.id.clone();
         let keywords = [provider.id.clone(), provider.name.clone()];
         let title = provider.name.clone();
@@ -316,7 +350,7 @@ impl ModelsScreen {
             "Not configured".to_owned()
         };
         let screen = cx.entity();
-        let providers_entity = self.providers.clone();
+        let providers_handle = self.providers.clone();
 
         SettingItem::render(move |_, window, cx| {
             let mut body = div()
@@ -411,7 +445,7 @@ impl ModelsScreen {
 
             let mut actions = div().flex().items_center().gap_2();
             if !keys.is_empty() {
-                let state = providers_entity.clone();
+                let providers = providers_handle.clone();
                 let id = id.clone();
                 actions = actions.child(
                     Button::new(SharedString::from(format!("provider-save-{id}")))
@@ -429,12 +463,14 @@ impl ModelsScreen {
                                 return;
                             }
                             let provider = id.clone();
-                            state.update(cx, |state, cx| state.save(provider, fields, cx));
+                            let providers = providers.clone();
+                            cx.spawn(async move |_| providers.save(provider, fields).await)
+                                .detach();
                         }),
                 );
             }
             if configured {
-                let state = providers_entity.clone();
+                let providers = providers_handle.clone();
                 let id = id.clone();
                 actions = actions.child(
                     Button::new(SharedString::from(format!("provider-remove-{id}")))
@@ -442,8 +478,10 @@ impl ModelsScreen {
                         .label("Remove")
                         .disabled(loading)
                         .on_click(move |_, _, cx| {
+                            let providers = providers.clone();
                             let provider = id.clone();
-                            state.update(cx, |state, cx| state.remove(provider, cx));
+                            cx.spawn(async move |_| providers.remove(provider).await)
+                                .detach();
                         }),
                 );
             }
@@ -456,7 +494,7 @@ impl ModelsScreen {
 
 /// Goose owns the catalog, so a manual refresh is the only way to see a change
 /// made outside Wings without reopening Settings.
-fn refresh_group(providers: Entity<Providers>, busy: bool) -> SettingGroup {
+fn refresh_group(providers: Providers, busy: bool) -> SettingGroup {
     SettingGroup::new().item(SettingItem::render(move |_, _, _| {
         let providers = providers.clone();
         div()
@@ -471,101 +509,9 @@ fn refresh_group(providers: Entity<Providers>, busy: bool) -> SettingGroup {
                     .label("Refresh")
                     .disabled(busy)
                     .on_click(move |_, _, cx| {
-                        providers.update(cx, |providers, cx| providers.refresh(cx));
+                        let providers = providers.clone();
+                        cx.spawn(async move |_| providers.refresh().await).detach();
                     }),
             )
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::agent::testing::{Backend, Command, Defaults, ProviderAction, ProviderSetup};
-    use crate::agent::{Provider, Providers};
-    use crate::config::Config;
-    use crate::screen::settings::SettingsScreen;
-    use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-
-    #[gpui_kit::test]
-    fn default_provider_is_explicit_and_only_updates_after_goose_saves(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (commands, requests) = async_channel::unbounded();
-        let providers = cx.new(|_| Providers::new(Backend::from_sender(commands)));
-        providers.update(cx, |state, _| {
-            state.set_providers(vec![
-                serde_json::from_value::<Provider>(serde_json::json!({
-                    "providerId":"chatgpt_codex", "providerName":"ChatGPT Codex",
-                    "configured":true, "visibleInSetup":true,
-                    "defaultModel":"gpt-5.5",
-                    "configKeys":[{"name":"TOKEN", "oauthFlow":true}],
-                    "models":[{"id":"gpt-5.5"}]
-                }))
-                .unwrap(),
-            ]);
-        });
-        assert!(
-            requests.try_recv().is_err(),
-            "one configured provider must not auto-select"
-        );
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                    let config = cx.new(|_| {
-                        Config::with_path(std::env::temp_dir().join("wings-models-test.json"))
-                    });
-                    cx.new(|cx| SettingsScreen::new(providers.clone(), config, cx))
-                })
-            })
-            .unwrap();
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("default-provider", cx);
-            window.press("down", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        let Command::Providers(request) =
-            requests.try_recv().expect("selection requests Goose save")
-        else {
-            panic!()
-        };
-        assert_eq!(
-            request.action,
-            ProviderAction::SetDefault {
-                provider: "chatgpt_codex".into(),
-                model: Some("gpt-5.5".into())
-            }
-        );
-        assert!(providers.read_with(cx, |state, _| state.defaults().provider_id.is_none()));
-        let list = providers.read_with(cx, |state, _| state.providers().to_vec());
-        request
-            .reply
-            .send_blocking(Ok(ProviderSetup {
-                providers: list,
-                defaults: Defaults {
-                    provider_id: Some("chatgpt_codex".into()),
-                    model_id: Some("gpt-5.5".into()),
-                },
-            }))
-            .unwrap();
-        cx.run_until_parked();
-        providers.update(cx, |state, cx| {
-            assert_eq!(state.defaults().model_id.as_deref(), Some("gpt-5.5"));
-            state.set_default("chatgpt_codex".into(), Some("bad-model".into()), cx);
-        });
-        cx.run_until_parked();
-        let Command::Providers(request) = requests.try_recv().unwrap() else {
-            panic!()
-        };
-        request
-            .reply
-            .send_blocking(Err("Cannot save model".into()))
-            .unwrap();
-        cx.run_until_parked();
-        providers.read_with(cx, |state, _| {
-            assert_eq!(state.defaults().model_id.as_deref(), Some("gpt-5.5"));
-            assert!(state.error().is_some());
-        });
-    }
 }

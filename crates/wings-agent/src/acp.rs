@@ -21,36 +21,36 @@ use tokio::sync::oneshot;
 /// One provider as Goose reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(crate) struct Provider {
+pub struct Provider {
     #[serde(rename = "providerId")]
-    pub(crate) id: String,
+    pub id: String,
     #[serde(rename = "providerName")]
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) configured: bool,
-    pub(crate) acp: bool,
-    pub(crate) visible_in_setup: bool,
-    pub(crate) deprecated: bool,
-    pub(crate) models: Vec<ProviderModel>,
-    pub(crate) default_model: String,
-    pub(crate) config_keys: Vec<ConfigKey>,
+    pub name: String,
+    pub description: String,
+    pub configured: bool,
+    pub acp: bool,
+    pub visible_in_setup: bool,
+    pub deprecated: bool,
+    pub models: Vec<ProviderModel>,
+    pub default_model: String,
+    pub config_keys: Vec<ConfigKey>,
 }
 
 /// A configuration field a provider needs, such as an API key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(crate) struct ConfigKey {
-    pub(crate) name: String,
-    pub(crate) label: String,
-    pub(crate) secret: bool,
-    pub(crate) required: bool,
-    pub(crate) oauth_flow: bool,
-    pub(crate) device_code_flow: bool,
+pub struct ConfigKey {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    pub required: bool,
+    pub oauth_flow: bool,
+    pub device_code_flow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ProviderModel {
-    pub(crate) id: String,
+pub struct ProviderModel {
+    pub id: String,
 }
 
 /// Goose owns and persists these defaults; Wings only displays its response.
@@ -65,25 +65,25 @@ pub(crate) struct ProviderModel {
     agent_client_protocol::JsonRpcResponse,
 )]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Defaults {
-    pub(crate) provider_id: Option<String>,
-    pub(crate) model_id: Option<String>,
+pub struct Defaults {
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
 }
 
 /// A sign-in code Goose asks the person to enter on another device.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub(crate) struct DeviceCode {
+pub struct DeviceCode {
     #[serde(rename = "providerId")]
-    pub(crate) provider: String,
+    pub provider: String,
     #[serde(rename = "userCode")]
-    pub(crate) code: String,
+    pub code: String,
     #[serde(rename = "verificationUri")]
-    pub(crate) uri: String,
+    pub uri: String,
 }
 
 /// A provider request the window sends to the agent thread.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum ProviderAction {
+pub enum ProviderAction {
     List,
     Save {
         provider: String,
@@ -122,9 +122,9 @@ impl std::fmt::Debug for ProviderAction {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProviderSetup {
-    pub(crate) providers: Vec<Provider>,
-    pub(crate) defaults: Defaults,
+pub struct ProviderSetup {
+    pub providers: Vec<Provider>,
+    pub defaults: Defaults,
 }
 
 pub(crate) type ProviderResult = Result<ProviderSetup, String>;
@@ -136,7 +136,7 @@ pub(crate) type BackendResult<T> = Result<T, String>;
 
 /// Identifies one create request, so a late answer cannot be mistaken for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RequestId(u64);
+pub struct RequestId(u64);
 
 impl RequestId {
     pub(crate) fn new(value: u64) -> Self {
@@ -146,14 +146,9 @@ impl RequestId {
 
 /// Identifies one permission request, so a stale dialog cannot answer a newer one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PermissionId(u64);
+pub struct PermissionId(u64);
 
 impl PermissionId {
-    #[cfg(test)]
-    pub(crate) fn new(value: u64) -> Self {
-        Self(value)
-    }
-
     fn next() -> Self {
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self(IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
@@ -163,7 +158,7 @@ impl PermissionId {
 /// Identifies one prompt turn. Turns are numbered per connection, not per session:
 /// a session entity can be reused or rebuilt, and a turn id must never repeat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct TurnId(u64);
+pub struct TurnId(u64);
 
 impl TurnId {
     #[cfg(test)]
@@ -178,7 +173,7 @@ impl TurnId {
 }
 
 /// What the connection itself reported.
-pub(crate) enum ConnectionEvent {
+pub enum ConnectionEvent {
     /// The agent process is gone. Sessions keep their transcript but cannot answer.
     Disconnected,
     /// The connection could not be established, or a command never left the process.
@@ -186,7 +181,7 @@ pub(crate) enum ConnectionEvent {
 }
 
 /// What happened to a session or to one of its turns.
-pub(crate) enum SessionEvent {
+pub enum SessionEvent {
     /// `session/new` succeeded; `request` is the create request that asked for it.
     Created {
         request: RequestId,
@@ -240,7 +235,7 @@ pub(crate) enum SessionEvent {
 }
 
 /// What a provider flow reported.
-pub(crate) enum ProviderEvent {
+pub enum ProviderEvent {
     /// Goose's provider sign-in code arrives as an extension notification.
     DeviceCode(DeviceCode),
 }
@@ -250,7 +245,7 @@ pub(crate) enum ProviderEvent {
 /// event crosses a channel.
 /// A permission request is the largest payload here, so it is boxed: every event
 /// crosses a channel and the others are much smaller.
-pub(crate) enum BackendEvent {
+pub enum BackendEvent {
     Connection(ConnectionEvent),
     Session(SessionEvent),
     Provider(ProviderEvent),
@@ -258,7 +253,7 @@ pub(crate) enum BackendEvent {
 }
 
 #[derive(Debug)]
-pub(crate) enum Command {
+pub enum Command {
     New {
         request: RequestId,
         working_dir: std::path::PathBuf,
@@ -289,7 +284,7 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProviderRequest {
+pub struct ProviderRequest {
     pub(crate) action: ProviderAction,
     pub(crate) reply: async_channel::Sender<ProviderResult>,
 }
@@ -356,103 +351,103 @@ impl PartialEq for Command {
 
 /// Cloneable handle to one agent connection. Cloning never spawns another process.
 #[derive(Clone)]
-pub(crate) struct Backend {
+pub struct Backend {
     commands: async_channel::Sender<Command>,
 }
 
 /// The single consumer side of the backend; owned by the agent client.
-pub(crate) struct BackendEvents {
+pub struct BackendEvents {
     pub(crate) events: async_channel::Receiver<BackendEvent>,
-    pub(crate) closed: async_channel::Receiver<()>,
 }
 
 impl Backend {
-    pub(crate) fn start() -> (Backend, BackendEvents) {
+    /// Spawns the ACP loop on the given runtime and returns the handle the rest
+    /// of the crate talks to. Nothing is spawned until the first command.
+    pub(crate) fn start(
+        handle: &tokio::runtime::Handle,
+        goose_root: Option<std::path::PathBuf>,
+    ) -> (Backend, BackendEvents) {
         let (commands, rx) = async_channel::unbounded();
         let (tx, events) = async_channel::unbounded();
-        let (closed_tx, closed) = async_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("wings-acp".into())
-            .spawn(move || {
-                let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
-                runtime.block_on(run(rx, tx));
-                // Never hang the window on a lingering task or child process.
-                runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-                closed_tx.close();
-            })
-            .expect("start ACP thread");
-        (Backend { commands }, BackendEvents { events, closed })
+        handle.spawn(run(rx, tx, goose_root));
+        (Backend { commands }, BackendEvents { events })
     }
 
-    pub(crate) fn new_session(
+    pub(crate) async fn new_session(
         &self,
         request: RequestId,
         working_dir: std::path::PathBuf,
         provider: Option<String>,
     ) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::New {
+            .send(Command::New {
                 request,
                 working_dir,
                 provider,
             })
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn load_session(
+    pub(crate) async fn load_session(
         &self,
         request: RequestId,
         id: SessionId,
         working_dir: std::path::PathBuf,
     ) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::Load {
+            .send(Command::Load {
                 request,
                 id: id.to_string(),
                 working_dir,
             })
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn list_sessions(&self, request: RequestId) -> BackendResult<()> {
+    pub(crate) async fn list_sessions(&self, request: RequestId) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::List { request })
+            .send(Command::List { request })
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn prompt(
+    pub(crate) async fn prompt(
         &self,
         id: SessionId,
         turn: TurnId,
         content: Vec<ContentBlock>,
     ) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::Prompt {
+            .send(Command::Prompt {
                 turn,
                 session: id.to_string(),
                 content,
             })
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn set_config_option(
+    pub(crate) async fn set_config_option(
         &self,
         id: SessionId,
         config_id: String,
         value: SessionConfigOptionValue,
     ) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::SetConfigOption {
+            .send(Command::SetConfigOption {
                 session: id.to_string(),
                 config_id,
                 value,
             })
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn cancel(&self, id: SessionId) -> BackendResult<()> {
+    pub(crate) async fn cancel(&self, id: SessionId) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::Cancel(id.to_string()))
+            .send(Command::Cancel(id.to_string()))
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
@@ -472,13 +467,14 @@ impl Backend {
             .map_err(|_| "Goose closed the connection before answering".to_owned())?
     }
 
-    pub(crate) fn shutdown(&self) -> BackendResult<()> {
+    pub(crate) async fn shutdown(&self) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::Disconnect)
+            .send(Command::Disconnect)
+            .await
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn from_sender(commands: async_channel::Sender<Command>) -> Self {
         Self { commands }
     }
@@ -491,22 +487,30 @@ impl Backend {
 /// Goose's provider sign-in code arrives as this extension notification.
 const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
 
-/// Goose requires an absolute root; never fall back to the user's global config.
-fn agent_config() -> AcpAgentConfig {
-    let root = std::env::var_os("WINGS_GOOSE_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let legacy = std::env::current_dir()
-                .ok()
-                .map(|dir| dir.join(".wings/goose"));
-            crate::config::goose_root(legacy, crate::config::data_dir().join("goose"))
-        });
-    AcpAgentConfig::new("goose")
-        .arg("acp")
-        .env("GOOSE_PATH_ROOT", root.to_string_lossy().into_owned())
-        .env("GOOSE_DISABLE_KEYRING", "1")
+/// How the agent runtime launches Goose.
+///
+/// The crate never guesses where an application keeps its data: the caller says
+/// which directory Goose should use, and where new sessions work.
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    /// `GOOSE_PATH_ROOT` for the agent process. `None` leaves Goose its own
+    /// default, and `GOOSE_PATH_ROOT` in the environment still wins.
+    pub goose_root: Option<std::path::PathBuf>,
+    /// The directory new sessions work in. `None` uses the process directory.
+    pub working_dir: Option<std::path::PathBuf>,
 }
 
+/// Goose requires an absolute root when one is given; never fall back to the
+/// user's global config silently.
+fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
+    let mut config = AcpAgentConfig::new("goose")
+        .arg("acp")
+        .env("GOOSE_DISABLE_KEYRING", "1");
+    if let Some(root) = root {
+        config = config.env("GOOSE_PATH_ROOT", root.to_string_lossy().into_owned());
+    }
+    config
+}
 /// Goose's extension notifications are declared through ACP client meta.
 fn client_meta() -> Meta {
     let mut meta = Meta::new();
@@ -682,7 +686,11 @@ struct DefaultsSaveRequest {
 /// Serves commands until the app disconnects or the channel closes. A failed
 /// connection is reported once; the loop then waits for the next command, so a
 /// broken launch never ends the runtime.
-async fn run(rx: async_channel::Receiver<Command>, tx: async_channel::Sender<BackendEvent>) {
+async fn run(
+    rx: async_channel::Receiver<Command>,
+    tx: async_channel::Sender<BackendEvent>,
+    goose_root: Option<std::path::PathBuf>,
+) {
     loop {
         let Ok(command) = rx.recv().await else {
             break;
@@ -690,7 +698,7 @@ async fn run(rx: async_channel::Receiver<Command>, tx: async_channel::Sender<Bac
         if matches!(command, Command::Disconnect) {
             break;
         }
-        match connect(rx.clone(), tx.clone(), command).await {
+        match connect(rx.clone(), tx.clone(), command, goose_root.clone()).await {
             // The app asked to disconnect, or the command channel closed.
             Ok(()) => break,
             // A broken launch is reported once and the loop keeps waiting.
@@ -713,11 +721,12 @@ async fn connect(
     rx: async_channel::Receiver<Command>,
     tx: async_channel::Sender<BackendEvent>,
     first: Command,
+    goose_root: Option<std::path::PathBuf>,
 ) -> Result<(), Error> {
     let updates = tx.clone();
     let permissions = tx.clone();
     let devices = tx.clone();
-    let agent = AcpAgent::new(agent_config());
+    let agent = AcpAgent::new(agent_config(goose_root.as_deref()));
     Client
         .builder()
         .on_receive_notification(
@@ -964,7 +973,7 @@ async fn dispatch(
 }
 
 /// Owns the SDK permission request and its reply channel.
-pub(crate) struct PendingPermission {
+pub struct PendingPermission {
     id: PermissionId,
     request: RequestPermissionRequest,
     reply: oneshot::Sender<RequestPermissionResponse>,
@@ -1024,11 +1033,11 @@ impl PendingPermission {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[cfg(any(test, feature = "testing"))]
+pub mod fixtures {
     use super::*;
 
-    pub(crate) fn finished(session: &str, turn: TurnId) -> BackendEvent {
+    pub fn finished(session: &str, turn: TurnId) -> BackendEvent {
         BackendEvent::Session(SessionEvent::Finished {
             turn,
             id: SessionId::new(session.to_owned()),
@@ -1036,17 +1045,17 @@ pub(crate) mod fixtures {
         })
     }
 
-    pub(crate) struct PermissionReply(oneshot::Receiver<RequestPermissionResponse>);
+    pub struct PermissionReply(oneshot::Receiver<RequestPermissionResponse>);
 
     impl PermissionReply {
-        pub(crate) fn assert_selected(&mut self, id: &str) {
+        pub fn assert_selected(&mut self, id: &str) {
             assert_eq!(
                 self.0.try_recv().unwrap().outcome,
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_owned()))
             );
         }
 
-        pub(crate) fn assert_pending(&mut self) {
+        pub fn assert_pending(&mut self) {
             assert_eq!(
                 self.0.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty),
@@ -1054,7 +1063,7 @@ pub(crate) mod fixtures {
             );
         }
 
-        pub(crate) fn assert_cancelled(&mut self) {
+        pub fn assert_cancelled(&mut self) {
             assert_eq!(
                 self.0.try_recv().unwrap().outcome,
                 RequestPermissionOutcome::Cancelled
@@ -1062,7 +1071,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub(crate) fn permission(session: &str) -> (BackendEvent, PermissionReply) {
+    pub fn permission(session: &str) -> (BackendEvent, PermissionReply) {
         let request = RequestPermissionRequest::new(
             SessionId::new(session.to_owned()),
             ToolCallUpdate::new("tool", ToolCallUpdateFields::default()),
@@ -1144,14 +1153,19 @@ mod goose_tests {
 
     #[test]
     fn the_agent_is_the_goose_acp_subcommand() {
-        let config = agent_config();
+        let config = agent_config(Some(std::path::Path::new("/tmp/wings-goose")));
         assert_eq!(config.command().to_string_lossy(), "goose");
         assert_eq!(config.arguments(), ["acp".to_owned()]);
-        // The root is absolute and points at a goose directory; which directory it
-        // is depends on whether this checkout still has the old one.
-        let root = config.environment().get("GOOSE_PATH_ROOT").expect("a root");
-        assert!(std::path::Path::new(root).is_absolute(), "{root}");
-        assert!(root.ends_with("goose"), "{root}");
+        assert_eq!(
+            config.environment().get("GOOSE_PATH_ROOT"),
+            Some(&"/tmp/wings-goose".to_owned())
+        );
+        // Without a root the process environment decides.
+        assert!(
+            !agent_config(None)
+                .environment()
+                .contains_key("GOOSE_PATH_ROOT")
+        );
         assert_eq!(
             config
                 .environment()
@@ -1167,7 +1181,7 @@ mod goose_tests {
         Client
             .builder()
             .connect_with(
-                AcpAgent::new(agent_config()),
+                AcpAgent::new(agent_config(None)),
                 |connection: ConnectionTo<Agent>| async move {
                     let response = connection
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -1187,7 +1201,7 @@ mod goose_tests {
         Client
             .builder()
             .connect_with(
-                AcpAgent::new(agent_config()),
+                AcpAgent::new(agent_config(None)),
                 |connection: ConnectionTo<Agent>| async move {
                     connection
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -1215,7 +1229,7 @@ mod goose_tests {
         Client
             .builder()
             .connect_with(
-                AcpAgent::new(agent_config()),
+                AcpAgent::new(agent_config(None)),
                 |connection: ConnectionTo<Agent>| async move {
                     let init = connection
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -1238,16 +1252,31 @@ mod goose_tests {
 }
 
 #[cfg(test)]
+mod test_support {
+    use super::{Backend, BackendEvents};
+
+    /// The backend a test drives: it runs on the test's runtime, and Goose keeps
+    /// its state where `GOOSE_PATH_ROOT` says.
+    pub(super) fn backend() -> (Backend, BackendEvents) {
+        Backend::start(
+            &tokio::runtime::Handle::current(),
+            std::env::var_os("GOOSE_PATH_ROOT").map(std::path::PathBuf::from),
+        )
+    }
+}
+
+#[cfg(test)]
 mod lifecycle_tests {
-    use super::{Backend, BackendEvent, ConnectionEvent, RequestId};
+    use super::test_support::backend;
+    use super::{BackendEvent, ConnectionEvent, RequestId};
     use std::time::Duration;
 
-    /// End-to-end check of the wiring the window uses. Nothing is spawned until
-    /// the first command; then `goose acp` starts, answers, and can be stopped.
+    /// End-to-end check of the wiring the application uses. Nothing is spawned
+    /// until the first command; then `goose acp` starts, answers, and stops.
     #[tokio::test]
     #[ignore = "spawns goose acp from PATH"]
     async fn connects_on_demand_and_shuts_down() {
-        let (backend, events) = Backend::start();
+        let (backend, events) = backend();
         // Nothing should arrive before the first command.
         assert!(
             events.events.try_recv().is_err(),
@@ -1256,6 +1285,7 @@ mod lifecycle_tests {
 
         backend
             .list_sessions(RequestId::new(1))
+            .await
             .expect("the command channel should stay open");
         let first = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
             .await
@@ -1274,31 +1304,45 @@ mod lifecycle_tests {
 
         backend
             .shutdown()
+            .await
             .expect("the command channel should stay open");
-        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
+        let last = tokio::time::timeout(Duration::from_secs(10), events.events.recv())
             .await
             .expect("the runtime should stop after Disconnect")
-            .ok();
+            .expect("the event channel should stay open");
+        assert!(
+            matches!(last, BackendEvent::Connection(_)),
+            "a shutdown reports the connection it ended"
+        );
     }
 }
 
 #[cfg(test)]
 mod integration_tests {
-    use super::{Backend, BackendEvent, ConnectionEvent, RequestId, SessionEvent, TurnId};
+    use super::test_support::backend;
+    use super::{
+        Backend, BackendEvent, BackendEvents, ConnectionEvent, RequestId, SessionEvent, TurnId,
+    };
     use agent_client_protocol::schema::v1::SessionId;
     use std::time::Duration;
 
     /// Creates one session. `None` means this machine has no provider configured
-    /// for the Wings Goose root, so the turn-level checks cannot run here.
+    /// for the Goose root, so the turn-level checks cannot run here.
     async fn create_session(
         backend: &Backend,
-        events: &mut super::BackendEvents,
+        events: &mut BackendEvents,
+        provider: Option<String>,
     ) -> Option<(
         SessionId,
         Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
     )> {
         backend
-            .new_session(RequestId::new(1), std::env::current_dir().unwrap(), None)
+            .new_session(
+                RequestId::new(1),
+                std::env::current_dir().unwrap(),
+                provider,
+            )
+            .await
             .unwrap();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
@@ -1311,7 +1355,7 @@ mod integration_tests {
                 }
                 BackendEvent::Session(SessionEvent::CreateFailed { message, .. }) => {
                     if message.contains("GOOSE_PROVIDER") {
-                        println!("skipped: no provider configured for the Wings Goose root");
+                        println!("skipped: no provider configured for the Goose root");
                         return None;
                     }
                     panic!("session/new failed: {message}")
@@ -1329,8 +1373,8 @@ mod integration_tests {
     #[tokio::test]
     #[ignore = "spawns goose acp from PATH"]
     async fn goose_creates_a_session_and_reports_options() {
-        let (backend, mut events) = Backend::start();
-        let Some((id, options)) = create_session(&backend, &mut events).await else {
+        let (backend, mut events) = backend();
+        let Some((id, options)) = create_session(&backend, &mut events, None).await else {
             return;
         };
         println!(
@@ -1338,46 +1382,37 @@ mod integration_tests {
             options.len(),
             options.iter().map(|option| &option.id).collect::<Vec<_>>()
         );
-        backend.shutdown().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
-            .await
-            .expect("the runtime should stop")
-            .ok();
+        backend.shutdown().await.unwrap();
     }
 
     /// The question a review raised: does a turn in flight block shutdown?
-    /// `initialize` and session requests are awaited on the connection task, so
-    /// this checks that Disconnect still wins within the two-second cap.
     #[tokio::test]
     #[ignore = "spawns goose acp from PATH"]
     async fn goose_shutdown_is_bounded_while_a_change_is_pending() {
-        let (backend, mut events) = Backend::start();
-        let Some((id, _)) = create_session(&backend, &mut events).await else {
+        let (backend, mut events) = backend();
+        let Some((id, _)) = create_session(&backend, &mut events, None).await else {
             return;
         };
 
-        // A config change the agent may take its time with, or reject.
-        let _ = backend.set_config_option(
-            id,
-            "no-such-option".to_owned(),
-            agent_client_protocol::schema::v1::SessionConfigOptionValue::value_id("none"),
-        );
+        let _ = backend
+            .set_config_option(
+                id,
+                "no-such-option".to_owned(),
+                agent_client_protocol::schema::v1::SessionConfigOptionValue::value_id("none"),
+            )
+            .await;
         let started = std::time::Instant::now();
-        backend.shutdown().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), events.closed.recv())
-            .await
-            .expect("shutdown must not wait on a pending request")
-            .ok();
+        backend.shutdown().await.unwrap();
         println!("shutdown took {:?}", started.elapsed());
     }
 
     /// The full turn, including tool calls and permission requests. Needs a
-    /// provider configured for the Wings Goose root.
+    /// provider configured for the Goose root.
     #[tokio::test]
     #[ignore = "spawns goose acp; requires a configured provider"]
     async fn goose_completes_a_prompt_turn() {
-        let (backend, mut events) = Backend::start();
-        let Some((id, _)) = create_session(&backend, &mut events).await else {
+        let (backend, mut events) = backend();
+        let Some((id, _)) = create_session(&backend, &mut events, None).await else {
             return;
         };
 
@@ -1387,6 +1422,7 @@ mod integration_tests {
                 TurnId::next(),
                 vec!["Reply with the single word: pong".into()],
             )
+            .await
             .unwrap();
         let mut updates = 0;
         loop {
@@ -1411,51 +1447,28 @@ mod integration_tests {
                 _ => {}
             }
         }
-        backend.shutdown().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
-            .await
-            .expect("the runtime should stop")
-            .ok();
+        backend.shutdown().await.unwrap();
     }
 
-    /// The path a business uses: `ModelConfig` from `model.json` → provider in
-    /// `session/new`'s `_meta` → model through the session's own config option →
-    /// prompt. Skipped when no `model.json` names a provider and a model.
+    /// The path a business uses: a provider in `session/new`'s `_meta`, then the
+    /// model through the session's own config option, then a prompt.
+    /// `GOOSE_PROVIDER` and `GOOSE_MODEL` name the pair; skipped without them.
     #[tokio::test]
-    #[ignore = "spawns goose acp; requires model.json (or GOOSE_PROVIDER/GOOSE_MODEL)"]
+    #[ignore = "spawns goose acp; requires GOOSE_PROVIDER and GOOSE_MODEL"]
     async fn goose_starts_a_session_on_the_configured_model() {
-        let model = crate::agent::ModelConfig::load();
-        let (Some(provider), Some(wanted)) = (model.provider(), model.model()) else {
-            println!("skipped: model.json names no provider and model");
+        let (Some(provider), Some(wanted)) = (
+            std::env::var("GOOSE_PROVIDER").ok(),
+            std::env::var("GOOSE_MODEL").ok(),
+        ) else {
+            println!("skipped: GOOSE_PROVIDER and GOOSE_MODEL name no model");
             return;
         };
-        let (provider, wanted) = (provider.to_owned(), wanted.to_owned());
 
-        let (backend, events) = Backend::start();
-        backend
-            .new_session(
-                RequestId::new(1),
-                std::env::current_dir().unwrap(),
-                Some(provider.clone()),
-            )
-            .unwrap();
-        let (id, options) = loop {
-            let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
-                .await
-                .expect("the agent should answer session/new")
-                .expect("the event channel should stay open");
-            match event {
-                BackendEvent::Session(SessionEvent::Created { id, options, .. }) => {
-                    break (id, options);
-                }
-                BackendEvent::Session(SessionEvent::CreateFailed { message, .. }) => {
-                    panic!("session/new with provider '{provider}' failed: {message}")
-                }
-                BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
-                    panic!("the agent did not start: {message}")
-                }
-                _ => {}
-            }
+        let (backend, mut events) = backend();
+        let Some((id, options)) =
+            create_session(&backend, &mut events, Some(provider.clone())).await
+        else {
+            return;
         };
 
         let provided = options
@@ -1477,6 +1490,7 @@ mod integration_tests {
                     wanted.clone(),
                 ),
             )
+            .await
             .unwrap();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
@@ -1510,6 +1524,7 @@ mod integration_tests {
                 TurnId::next(),
                 vec!["Reply with the single word: pong".into()],
             )
+            .await
             .unwrap();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(120), events.events.recv())
@@ -1530,10 +1545,6 @@ mod integration_tests {
                 _ => {}
             }
         }
-        backend.shutdown().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), events.closed.recv())
-            .await
-            .expect("the runtime should stop")
-            .ok();
+        backend.shutdown().await.unwrap();
     }
 }

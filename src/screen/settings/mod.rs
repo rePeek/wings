@@ -1,10 +1,10 @@
 mod appearance;
 mod models;
 
-use crate::agent::Providers;
 use crate::config::Config;
 use gpui_kit::{component::setting::Settings, *};
 use models::ModelsScreen;
+use wings_agent::Providers;
 
 /// Settings content; the application owns the dialog lifecycle.
 pub(crate) struct SettingsScreen {
@@ -16,12 +16,11 @@ pub(crate) struct SettingsScreen {
 
 impl SettingsScreen {
     pub(crate) fn new(
-        providers: Entity<Providers>,
+        providers: Providers,
         config: Entity<Config>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let models = cx.new(|_| ModelsScreen::new(providers.clone()));
-        cx.observe(&providers, |_, _, cx| cx.notify()).detach();
+        let models = cx.new(|cx| ModelsScreen::new(providers, cx));
         cx.observe(&models, |_, _, cx| cx.notify()).detach();
         Self {
             models,
@@ -77,11 +76,10 @@ impl SettingsScreen {
 #[cfg(test)]
 mod tests {
     use super::SettingsScreen;
-    use crate::agent::Backend;
-    use crate::agent::Providers;
     use crate::config::Config;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Empty, TestAppContext, WindowOptions};
+    use wings_agent::testing::TestClient;
 
     #[gpui_kit::test]
     fn opening_settings_does_not_focus_search(cx: &mut TestAppContext) {
@@ -91,8 +89,8 @@ mod tests {
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Empty))
             })
             .unwrap();
-        let (tx, _requests) = async_channel::unbounded();
-        let providers = cx.new(|_| Providers::new(Backend::from_sender(tx)));
+        let agents = TestClient::start();
+        let providers = agents.client().providers();
         let config =
             cx.new(|_| Config::with_path(std::env::temp_dir().join("wings-settings-test.json")));
         let screen = cx.new(|cx| SettingsScreen::new(providers, config, cx));
