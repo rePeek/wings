@@ -1,12 +1,13 @@
-//! Chat business logic: conversation organization on top of a generic [`Session`].
+//! Chat business logic: which session the window is showing, the first prompt
+//! and the composer draft around it.
+//!
+//! Chat owns no transcript and no ACP lifecycle. It selects a [`Session`] from
+//! the shared [`Sessions`] collection, and keeps only what is specific to chat.
 
-mod conversation;
-
-pub(crate) use conversation::{Conversation, Row, RowKind, ToolCard};
-
-use crate::general::acp::{Backend, BackendEvent, BackendOperation, PendingPermission};
-use crate::general::session::{Session, SessionState};
-use agent_client_protocol::schema::v1::{SessionId, StopReason};
+use crate::general::acp::PendingPermission;
+use crate::general::session::{Row, Session, SessionState, Sessions, SessionsEvent};
+use agent_client_protocol::schema::v1::SessionId;
+use gpui_kit::*;
 
 /// Draft changes the screen applies after accepting or failing a prompt.
 pub(crate) enum ChatEffect {
@@ -14,52 +15,106 @@ pub(crate) enum ChatEffect {
     RestoreDraft(String),
 }
 
-/// History streamed while a session loads; committed only if the load succeeds.
-struct LoadingConversation {
-    id: SessionId,
-    conversation: Conversation,
-}
-
 pub(crate) struct Chat {
-    session: Session,
-    conversation: Conversation,
-    loading_conversation: Option<LoadingConversation>,
+    sessions: Entity<Sessions>,
+    active: Option<Entity<Session>>,
     pending_prompt: Option<String>,
+    _session: Option<Subscription>,
 }
 
 impl Chat {
-    pub(crate) fn new(backend: Backend) -> Self {
+    pub(crate) fn new(sessions: Entity<Sessions>, _cx: &mut Context<Self>) -> Self {
         Self {
-            session: Session::new(backend),
-            conversation: Conversation::new(),
-            loading_conversation: None,
+            sessions,
+            active: None,
             pending_prompt: None,
+            _session: None,
         }
     }
 
-    pub(crate) fn send(&mut self, text: String) -> Vec<ChatEffect> {
-        if !self.session.state().is_ready() || text.trim().is_empty() {
+    pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> Vec<ChatEffect> {
+        if !self.state(cx).is_ready() || text.trim().is_empty() {
             return vec![];
         }
-        self.session.clear_error();
         let mut effects = vec![ChatEffect::ClearDraft];
-        if let Some(id) = self.session.id().cloned() {
-            effects.extend(self.prompt(id, text));
+        if let Some(session) = self.live_session(cx) {
+            if !session.update(cx, |session, cx| session.prompt(text.clone(), cx)) {
+                effects.push(ChatEffect::RestoreDraft(text));
+            }
         } else {
+            // No session yet: hold the draft until Goose confirms one.
             self.pending_prompt = Some(text);
-            if self.session.new_session().is_err() {
+            if self
+                .sessions
+                .update(cx, |sessions, _| sessions.create())
+                .is_err()
+            {
                 effects.extend(self.restore_draft());
             }
         }
+        cx.notify();
         effects
     }
 
-    fn prompt(&mut self, id: SessionId, text: String) -> Vec<ChatEffect> {
-        if self.session.prompt(id, text.clone()).is_err() {
-            return vec![ChatEffect::RestoreDraft(text)];
+    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.active.clone() {
+            session.update(cx, |session, cx| session.cancel(cx));
         }
-        self.conversation.push_user(text);
-        vec![]
+        cx.notify();
+    }
+
+    pub(crate) fn new_conversation(&mut self, cx: &mut Context<Self>) {
+        if !self.state(cx).is_ready() {
+            return;
+        }
+        if self
+            .sessions
+            .update(cx, |sessions, _| sessions.create())
+            .is_ok()
+        {
+            cx.notify();
+        }
+    }
+
+    #[expect(dead_code, reason = "Session picker removed; ACP loading retained")]
+    pub(crate) fn load_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if self
+            .sessions
+            .update(cx, |sessions, _| sessions.load(id))
+            .is_ok()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Applies what the shared session infrastructure reported.
+    pub(crate) fn receive(
+        &mut self,
+        event: SessionsEvent,
+        cx: &mut Context<Self>,
+    ) -> Vec<ChatEffect> {
+        let mut effects = Vec::new();
+        match event {
+            SessionsEvent::Opened(session) => {
+                self.adopt(session.clone(), cx);
+                // The text typed before the session existed is sent now.
+                if let Some(text) = self.pending_prompt.take()
+                    && !session.update(cx, |session, cx| session.prompt(text.clone(), cx))
+                {
+                    effects.push(ChatEffect::RestoreDraft(text));
+                }
+            }
+            SessionsEvent::CreateFailed | SessionsEvent::Disconnected => {
+                effects.extend(self.restore_draft());
+            }
+        }
+        cx.notify();
+        effects
+    }
+
+    fn adopt(&mut self, session: Entity<Session>, cx: &mut Context<Self>) {
+        self._session = Some(cx.observe(&session, |_, _, cx| cx.notify()));
+        self.active = Some(session);
     }
 
     fn restore_draft(&mut self) -> Vec<ChatEffect> {
@@ -70,166 +125,197 @@ impl Chat {
             .collect()
     }
 
-    pub(crate) fn cancel(&mut self) {
-        self.session.cancel();
+    /// The session that can still answer. A disconnected one keeps its
+    /// transcript on screen but is replaced on the next prompt.
+    fn live_session(&self, cx: &App) -> Option<Entity<Session>> {
+        self.active
+            .clone()
+            .filter(|session| !session.read(cx).is_disconnected())
     }
 
-    pub(crate) fn new_conversation(&mut self) {
-        let _ = self.session.new_session();
+    pub(crate) fn rows<'a>(&'a self, cx: &'a App) -> &'a [Row] {
+        self.active
+            .as_ref()
+            .map(|session| session.read(cx).conversation().rows.as_slice())
+            .unwrap_or(&[])
     }
 
-    #[expect(dead_code, reason = "Session picker removed; ACP loading retained")]
-    pub(crate) fn load_conversation(&mut self, id: SessionId) {
-        let _ = self.session.load(id);
-    }
-
-    pub(crate) fn receive(&mut self, event: BackendEvent) -> Vec<ChatEffect> {
-        let mut draft = Vec::new();
-        match event {
-            BackendEvent::Loading(id) => {
-                self.loading_conversation = Some(LoadingConversation {
-                    id: SessionId::new(id.clone()),
-                    conversation: Conversation::new(),
-                });
-                self.session.receive(BackendEvent::Loading(id));
-            }
-            BackendEvent::Loaded(id) => {
-                let id = SessionId::new(id.clone());
-                // A loaded session keeps the history streamed during the load;
-                // a new session starts from an empty transcript.
-                let conversation = match self.loading_conversation.take() {
-                    Some(loading) if loading.id == id => loading.conversation,
-                    _ => Conversation::new(),
-                };
-                self.conversation = conversation;
-                self.session.receive(BackendEvent::Loaded(id.to_string()));
-                // The text typed before the session existed is sent now.
-                if let Some(text) = self.pending_prompt.take() {
-                    draft.extend(self.prompt(id, text));
-                }
-            }
-            BackendEvent::Update(notification) => {
-                if let Some(loading) = self.loading_conversation.as_mut()
-                    && loading.id == notification.session_id
-                {
-                    loading.conversation.apply(notification.update);
-                } else if self.session.id() == Some(&notification.session_id) {
-                    self.conversation.apply(notification.update);
-                }
-            }
-            BackendEvent::Sessions(_) | BackendEvent::DeviceCode(_) => {}
-            BackendEvent::Permission(_) => {
-                self.session.receive(event);
-            }
-            BackendEvent::Finished(id, result) => {
-                let is_current = self.session.id() == Some(&SessionId::new(id.clone()));
-                if is_current
-                    && matches!(&result, Ok(response) if response.stop_reason == StopReason::Cancelled)
-                {
-                    let replied = self
-                        .conversation
-                        .rows
-                        .last()
-                        .is_some_and(|row| row.kind != RowKind::User);
-                    self.conversation
-                        .push(RowKind::Stopped { replied }, String::new());
-                }
-                self.session.receive(BackendEvent::Finished(id, result));
-            }
-            BackendEvent::Error { operation, message } => {
-                if operation == BackendOperation::NewSession {
-                    draft.extend(self.restore_draft());
-                } else if operation == BackendOperation::LoadSession {
-                    self.loading_conversation = None;
-                }
-                self.session
-                    .receive(BackendEvent::Error { operation, message });
-            }
-            BackendEvent::Disconnected => {
-                draft.extend(self.restore_draft());
-                self.loading_conversation = None;
-                self.session.receive(BackendEvent::Disconnected);
-            }
+    pub(crate) fn state(&self, cx: &App) -> SessionState {
+        let sessions = self.sessions.read(cx);
+        if sessions.is_creating() {
+            return SessionState::CreatingSession;
         }
-        draft
+        if sessions.is_loading() {
+            return SessionState::LoadingSession;
+        }
+        match &self.active {
+            Some(session) => session.read(cx).state(),
+            None if sessions.is_disconnected() => SessionState::Disconnected,
+            None => SessionState::Idle,
+        }
     }
 
-    pub(crate) fn conversation(&self) -> &Conversation {
-        &self.conversation
+    pub(crate) fn id<'a>(&'a self, cx: &'a App) -> Option<&'a SessionId> {
+        self.active.as_ref().map(|session| session.read(cx).id())
     }
 
-    pub(crate) fn state(&self) -> SessionState {
-        self.session.state()
+    pub(crate) fn error<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        let session = self
+            .active
+            .as_ref()
+            .and_then(|session| session.read(cx).error());
+        session.or_else(|| self.sessions.read(cx).error())
     }
 
-    pub(crate) fn id(&self) -> Option<&SessionId> {
-        self.session.id()
+    pub(crate) fn permission<'a>(&'a self, cx: &'a App) -> Option<&'a PendingPermission> {
+        self.active
+            .as_ref()
+            .and_then(|session| session.read(cx).permission())
     }
 
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.session.error()
-    }
-
-    pub(crate) fn permission(&self) -> Option<&PendingPermission> {
-        self.session.permission()
-    }
-
-    pub(crate) fn resolve_permission(&mut self, selection: Option<String>) {
-        self.session.resolve_permission(selection);
+    pub(crate) fn resolve_permission(&mut self, selection: Option<String>, cx: &mut Context<Self>) {
+        if let Some(session) = self.active.clone() {
+            session.update(cx, |session, cx| session.resolve_permission(selection, cx));
+        }
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::general::acp::{Backend, Command};
+    use crate::chat::{Chat, ChatEffect};
+    use crate::general::acp::{Backend, BackendEvent, BackendOperation, Command};
+    use crate::general::session::{SessionState, Sessions};
+    use gpui_kit::{AppContext, Entity, TestAppContext};
 
-    fn chat() -> (Chat, async_channel::Receiver<Command>) {
-        let (tx, rx) = async_channel::unbounded();
-        (Chat::new(Backend::from_sender(tx)), rx)
+    struct Harness {
+        sessions: Entity<Sessions>,
+        chat: Entity<Chat>,
+        commands: async_channel::Receiver<Command>,
     }
 
-    #[test]
-    fn first_prompt_waits_for_session() {
-        let (mut chat, commands) = chat();
+    fn open(cx: &mut TestAppContext) -> Harness {
+        let (tx, commands) = async_channel::unbounded();
+        let backend = Backend::from_sender(tx);
+        let sessions = cx.new(|_| Sessions::new(backend));
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
+        Harness {
+            sessions,
+            chat,
+            commands,
+        }
+    }
+
+    impl Harness {
+        /// Feeds one backend event through the shared sessions, the way the root
+        /// screen does, and returns the draft effects Chat reported.
+        fn feed(&self, event: BackendEvent, cx: &mut TestAppContext) -> Vec<ChatEffect> {
+            let notices = self
+                .sessions
+                .update(cx, |sessions, cx| sessions.receive(event, cx));
+            self.chat.update(cx, |chat, cx| {
+                let mut effects = Vec::new();
+                for notice in notices {
+                    effects.extend(chat.receive(notice, cx));
+                }
+                effects
+            })
+        }
+
+        fn send(&self, text: &str, cx: &mut TestAppContext) -> Vec<ChatEffect> {
+            self.chat.update(cx, |chat, cx| chat.send(text.into(), cx))
+        }
+
+        fn state(&self, cx: &mut TestAppContext) -> SessionState {
+            self.chat.read_with(cx, |chat, cx| chat.state(cx))
+        }
+
+        fn rows(&self, cx: &mut TestAppContext) -> usize {
+            self.chat.read_with(cx, |chat, cx| chat.rows(cx).len())
+        }
+    }
+
+    fn restored(effects: &[ChatEffect]) -> Option<&str> {
+        effects.iter().find_map(|effect| match effect {
+            ChatEffect::RestoreDraft(text) => Some(text.as_str()),
+            ChatEffect::ClearDraft => None,
+        })
+    }
+
+    #[gpui_kit::test]
+    fn first_prompt_waits_for_the_session(cx: &mut TestAppContext) {
+        let harness = open(cx);
         assert!(matches!(
-            chat.send("hello".into()).as_slice(),
+            harness.send("hello", cx).as_slice(),
             [ChatEffect::ClearDraft]
         ));
-        assert_eq!(commands.try_recv().unwrap(), Command::New);
-        assert_eq!(chat.state(), SessionState::CreatingSession);
-        let draft = chat.receive(BackendEvent::Loaded("one".into()));
-        assert!(draft.is_empty());
+        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+        assert_eq!(harness.state(cx), SessionState::CreatingSession);
+
+        harness.feed(BackendEvent::Loaded("one".into()), cx);
         assert_eq!(
-            commands.try_recv().unwrap(),
+            harness.commands.try_recv().unwrap(),
             Command::Prompt {
                 session: "one".into(),
                 text: "hello".into()
             }
         );
-        assert_eq!(chat.state(), SessionState::Prompting);
+        assert_eq!(harness.state(cx), SessionState::Prompting);
+        assert_eq!(harness.rows(cx), 1);
     }
 
-    #[test]
-    fn disconnect_restores_waiting_draft() {
-        let (mut chat, commands) = chat();
-        chat.send("keep me".into());
-        assert_eq!(commands.try_recv().unwrap(), Command::New);
-        let effects = chat.receive(BackendEvent::Disconnected);
-        assert!(
-            matches!(effects.as_slice(), [ChatEffect::RestoreDraft(text)] if text == "keep me")
-        );
-        assert_eq!(chat.state(), SessionState::Disconnected);
+    #[gpui_kit::test]
+    fn a_dropped_connection_returns_the_waiting_draft(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send("keep me", cx);
+        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+
+        let effects = harness.feed(BackendEvent::Disconnected, cx);
+        assert_eq!(restored(&effects), Some("keep me"));
+        assert_eq!(harness.state(cx), SessionState::Disconnected);
     }
 
-    #[test]
-    fn failed_delivery_restores_the_accepted_text() {
-        let (mut chat, commands) = chat();
-        chat.receive(BackendEvent::Loaded("one".into()));
-        drop(commands);
-        assert!(
-            matches!(chat.send("keep me".into()).as_slice(), [ChatEffect::ClearDraft, ChatEffect::RestoreDraft(text)] if text == "keep me")
+    #[gpui_kit::test]
+    fn a_failed_create_returns_the_draft(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send("keep me", cx);
+        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+
+        let effects = harness.feed(
+            BackendEvent::Error {
+                operation: BackendOperation::NewSession,
+                message: "no provider".into(),
+            },
+            cx,
         );
-        assert!(chat.conversation().rows.is_empty());
+        assert_eq!(restored(&effects), Some("keep me"));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_delivery_restores_the_accepted_text(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.feed(BackendEvent::Loaded("one".into()), cx);
+        // The backend channel is gone, so the prompt never reaches the agent.
+        harness.commands.close();
+
+        let effects = harness.send("keep me", cx);
+        assert!(matches!(
+            effects.as_slice(),
+            [ChatEffect::ClearDraft, ChatEffect::RestoreDraft(text)] if text == "keep me"
+        ));
+        assert_eq!(harness.rows(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_disconnected_session_is_kept_until_the_next_prompt(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.feed(BackendEvent::Loaded("one".into()), cx);
+        harness.feed(BackendEvent::Disconnected, cx);
+        assert_eq!(harness.state(cx), SessionState::Disconnected);
+
+        // The transcript stays on screen, but sending opens a new session.
+        harness.send("again", cx);
+        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+        assert_eq!(harness.state(cx), SessionState::CreatingSession);
     }
 }

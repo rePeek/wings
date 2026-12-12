@@ -1,5 +1,6 @@
 use super::message::{self, MessageView};
-use crate::chat::{Chat, ChatEffect, Row};
+use crate::chat::{Chat, ChatEffect};
+use crate::general::session::Row;
 use crate::general::session::SessionState;
 use gpui_kit::{
     component::{
@@ -64,17 +65,17 @@ impl ChatScreen {
     }
 
     fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
-        let (rows, state) = {
-            let chat = self.chat.read(cx);
-            let rows = chat.conversation().rows.clone();
-            let state = ChatState {
-                state: chat.state(),
-                has_session: chat.id().is_some(),
-                error: chat.error().map(Into::into),
-            };
-            (rows, state)
-        };
+        // G-04 replaces this full copy with incremental row updates.
+        let rows = self.chat.read(cx).rows(cx).to_vec();
         self.sync(&rows, cx);
+        let state = {
+            let chat = self.chat.read(cx);
+            ChatState {
+                state: chat.state(cx),
+                has_session: chat.id(cx).is_some(),
+                error: chat.error(cx).map(Into::into),
+            }
+        };
         self.set_state(state, cx);
     }
 
@@ -144,26 +145,19 @@ impl ChatScreen {
 
     /// Accepts the draft; Chat clears it once it accepts the prompt.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chat.read(cx).state().is_ready() {
+        if !self.chat.read(cx).state(cx).is_ready() {
             return;
         }
         let text = self.input.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
-        let effects = self.chat.update(cx, |chat, cx| {
-            let effects = chat.send(text);
-            cx.notify();
-            effects
-        });
+        let effects = self.chat.update(cx, |chat, cx| chat.send(text, cx));
         self.apply_draft(effects, window, cx);
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.chat.update(cx, |chat, cx| {
-            chat.cancel();
-            cx.notify();
-        });
+        self.chat.update(cx, |chat, cx| chat.cancel(cx));
     }
 
     /// Reuses row entities by display ID and keeps only changed rows measured again.
@@ -292,15 +286,16 @@ impl Render for ChatScreen {
 #[cfg(test)]
 mod tests {
     use super::{ChatScreen, ChatState};
-    use crate::chat::{Chat, Row, RowKind};
-    use crate::general::acp::{Backend, Command};
-    use crate::general::session::SessionState;
+    use crate::chat::Chat;
+    use crate::general::acp::{Backend, BackendEvent, Command};
+    use crate::general::session::{Row, RowKind, SessionState, Sessions};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
     fn chat_entity(cx: &mut TestAppContext) -> Entity<Chat> {
         let (tx, _rx) = async_channel::unbounded();
-        cx.new(|_| Chat::new(Backend::from_sender(tx)))
+        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
+        cx.new(|cx| Chat::new(sessions, cx))
     }
 
     #[gpui_kit::test]
@@ -454,10 +449,16 @@ mod tests {
     fn submitting_sends_through_chat_and_clears_the_accepted_draft(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (tx, commands) = async_channel::unbounded();
-        let chat = cx.new(|_| Chat::new(Backend::from_sender(tx)));
+        let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
         // A session already exists, so sending emits a Prompt immediately.
-        chat.update(cx, |chat, _cx| {
-            chat.receive(crate::general::acp::BackendEvent::Loaded("session".into()));
+        let notices = sessions.update(cx, |sessions, cx| {
+            sessions.receive(BackendEvent::Loaded("session".into()), cx)
+        });
+        chat.update(cx, |chat, cx| {
+            for notice in notices {
+                chat.receive(notice, cx);
+            }
         });
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {

@@ -12,8 +12,9 @@ ECS, web runtime or custom runtime layer is involved.
 | Layer | Owns | Must not own |
 | --- | --- | --- |
 | `general/acp.rs` | Agent communication | UI, transcripts, dialogs |
-| `general/` | Session lifecycle, providers, keys, theme | Chat or other business logic |
-| `chat/` | Conversation and prompt business | ACP calls, layout |
+| `general/session/` | Sessions, transcripts, permissions | Chat-specific behavior |
+| `general/` | Providers, keys, theme | Chat or other business logic |
+| `chat/` | Which session to show, the first prompt, drafts | ACP calls, layout |
 | `screen/` | Drawing, user input | Connections, session lifecycle |
 
 - `src/general/acp.rs`: everything ACP. The SDK connection, the Goose launch
@@ -21,28 +22,33 @@ ECS, web runtime or custom runtime layer is involved.
   provider extensions and the permission reply channel. It exposes one cloneable
   `Backend` handle, `BackendEvent`s, and the provider and device-code types the
   rest of the app uses.
-- `src/general/session.rs`: `Session`, one backend session and one running turn.
-  It tracks the session id, the connection/turn state, the error line and the
-  permission queue. It does not know whether the task is a chat.
+- `src/general/session/mod.rs`: `Sessions`, the collection Wings currently has
+  loaded plus the create/load requests Goose has not answered. `open()` creates a
+  `Session` entity only once Goose reports an id; history streamed during a load
+  is buffered here and committed only if the load succeeds. Which session is on
+  screen is not decided here.
+- `src/general/session/session.rs`: one confirmed session. It owns the id, the
+  `Conversation`, the turn state, the error line and the permission queue, and
+  knows nothing about chats, drafts or scrolling.
+- `src/general/session/conversation.rs`: the display model. `Conversation` merges
+  streamed `SessionUpdate` chunks into readable `Row`s, so one answer is one row.
+  It holds no session ID, busy flag or persistence.
 - `src/general/provider.rs`: `Providers`, the model catalog, defaults, sign-in
   and API-key flows. Goose persists them; Wings only tracks what it has read.
 - `src/general/keys.rs`, `src/general/theme.rs`: action definitions and
   bindings; starting typography and light/dark switching.
-- `src/chat/mod.rs`: `Chat`, the conversation business object. It owns the
-  `Conversation`, buffers the first prompt until a session exists, restores a
-  failed draft, and turns session results into rows.
-- `src/chat/conversation.rs`: the display model. `Conversation` merges streamed
-  `SessionUpdate` chunks into readable `Row`s, so one answer is one row. It holds
-  no session ID, busy flag or persistence.
+- `src/chat/mod.rs`: `Chat`, the chat business object. It holds the `Entity` of
+  the session it is showing, the prompt buffered until a session exists, and the
+  draft effects its screen applies. It owns no transcript and no ACP lifecycle.
 - `src/screen/`: `main.rs` (`MainScreen`: window, overlays, backend events,
   shutdown), `chat.rs` (`ChatScreen`: virtualized transcript plus composer),
   `message.rs` (`MessageView`), `permission.rs` (`PermissionDialog`) and
   `settings/` (`SettingsScreen` with its Models and Appearance pages).
 
-`screen` does not speak ACP; `general/acp.rs` imports neither `chat` nor
-`screen`; `chat` owns business state and never draws. `MainScreen` is the only
-coordinator and the single consumer of `BackendEvent`s. There is no router,
-screen trait, screen manager, viewer registry or intermediate service layer.
+`screen` does not speak ACP; `general/` imports neither `chat` nor `screen`;
+`chat` selects a session from `Sessions` and never draws. `MainScreen` is the only
+coordinator and the single consumer of `BackendEvent`s: it hands providers,
+sessions and permissions to the entities that own them.
 
 ## Interface
 
@@ -75,7 +81,10 @@ change mode and prose size for the current run.
 
 `SessionState` is the single connection/turn state: `Idle`, `Disconnected`,
 `CreatingSession`, `LoadingSession`, `Prompting`. Wings opens in `Idle` with no
-agent running; the first message moves to `CreatingSession`.
+agent running; the first message moves to `CreatingSession`. A `Session` stores
+only `Idle`, `Prompting` or `Disconnected`; the two "not created yet" states are
+reported by `Sessions`, because no session entity exists while Goose is still
+creating or loading one.
 
 Screens hold only their own UI state (draft, scroll, fold, expanded provider)
 and act through the business objects they observe: `ChatScreen` observes
@@ -83,8 +92,9 @@ and act through the business objects they observe: `ChatScreen` observes
 applies draft effects and closes overlays.
 
 Loads buffer their history: notifications for a session that is still loading
-are collected by `Chat` and committed when `session/load` succeeds. On failure
-the previous session and transcript stay intact and an error is shown.
+are collected by `Sessions` and committed to a new `Session` entity when
+`session/load` succeeds. On failure the previous session and transcript stay
+intact and an error is shown.
 
 Permissions keep the SDK request and its one-shot reply in `Session`. Requests
 for a session that is no longer displayed are declined immediately, queued

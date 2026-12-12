@@ -5,12 +5,14 @@ use crate::chat::{Chat, ChatEffect};
 use crate::general::acp::{Backend, BackendEvent, BackendEvents};
 use crate::general::keys::{Dismiss, NewSession, OpenSettings};
 use crate::general::provider::Providers;
+use crate::general::session::Sessions;
 use gpui_kit::{component::WindowExt, *};
 
 /// Root of the application: assembles the chat, owns overlay lifecycles, routes
 /// backend events, and coordinates shutdown.
 pub(crate) struct MainScreen {
     backend: Backend,
+    sessions: Entity<Sessions>,
     chat: Entity<Chat>,
     providers: Entity<Providers>,
     chat_screen: Entity<ChatScreen>,
@@ -30,8 +32,9 @@ impl MainScreen {
     ) -> Self {
         let BackendEvents { events, closed } = events;
 
+        let sessions = cx.new(|_| Sessions::new(backend.clone()));
         let providers = cx.new(|_| Providers::new(backend.clone()));
-        let chat = cx.new(|_| Chat::new(backend.clone()));
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
         let quit = cx.on_app_quit(move |this: &mut Self, _| {
@@ -58,6 +61,7 @@ impl MainScreen {
 
         Self {
             backend,
+            sessions,
             chat,
             providers,
             chat_screen,
@@ -70,33 +74,34 @@ impl MainScreen {
     }
 
     fn route_event(&mut self, event: BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
+        // Providers own their own sign-in codes and connection state.
+        match &event {
             BackendEvent::DeviceCode(code) => {
+                let code = code.clone();
                 self.providers.update(cx, |providers, cx| {
                     providers.set_device_code(Some(code), cx)
                 });
+                return;
             }
-            BackendEvent::Disconnected => {
-                self.providers
-                    .update(cx, |providers, cx| providers.on_disconnected(cx));
-                let effects = self.chat.update(cx, |chat, cx| {
-                    let effects = chat.receive(BackendEvent::Disconnected);
-                    cx.notify();
-                    effects
-                });
-                self.apply_draft(effects, window, cx);
-                self.sync_permission(window, cx);
-            }
-            other => {
-                let effects = self.chat.update(cx, |chat, cx| {
-                    let effects = chat.receive(other);
-                    cx.notify();
-                    effects
-                });
-                self.apply_draft(effects, window, cx);
-                self.sync_permission(window, cx);
-            }
+            BackendEvent::Disconnected => self
+                .providers
+                .update(cx, |providers, cx| providers.on_disconnected(cx)),
+            _ => {}
         }
+
+        // Everyone else learns about a session from the shared collection.
+        let notices = self
+            .sessions
+            .update(cx, |sessions, cx| sessions.receive(event, cx));
+        let effects = self.chat.update(cx, |chat, cx| {
+            let mut effects = Vec::new();
+            for notice in notices {
+                effects.extend(chat.receive(notice, cx));
+            }
+            effects
+        });
+        self.apply_draft(effects, window, cx);
+        self.sync_permission(window, cx);
     }
 
     fn apply_draft(
@@ -111,7 +116,7 @@ impl MainScreen {
 
     /// Keeps the permission dialog in step with the session's active request.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_permission = self.chat.read(cx).permission().is_some();
+        let has_permission = self.chat.read(cx).permission(cx).is_some();
         match (has_permission, self.permission.is_some()) {
             (true, false) => self.show_next_permission(window, cx),
             (false, true) => self.close_permission(window, cx),
@@ -123,7 +128,7 @@ impl MainScreen {
         if self.permission.is_some() {
             return;
         }
-        let Some(permission) = self.chat.read(cx).permission() else {
+        let Some(permission) = self.chat.read(cx).permission(cx) else {
             return;
         };
         let description = permission.description();
@@ -162,10 +167,8 @@ impl MainScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.chat.update(cx, |chat, cx| {
-            chat.resolve_permission(selection);
-            cx.notify();
-        });
+        self.chat
+            .update(cx, |chat, cx| chat.resolve_permission(selection, cx));
         self.close_permission(window, cx);
         self.show_next_permission(window, cx);
     }
@@ -174,23 +177,17 @@ impl MainScreen {
         if self.settings.is_some() {
             return;
         }
-        self.chat.update(cx, |chat, cx| {
-            chat.new_conversation();
-            cx.notify();
-        });
+        self.chat.update(cx, |chat, cx| chat.new_conversation(cx));
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat.update(cx, |chat, cx| {
-            chat.cancel();
-            cx.notify();
-        });
+        self.chat.update(cx, |chat, cx| chat.cancel(cx));
         self.sync_permission(window, cx);
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep one application overlay active; permission requests take priority.
-        if !self.chat.read(cx).state().is_ready()
+        if !self.chat.read(cx).state(cx).is_ready()
             || self.settings.is_some()
             || self.permission.is_some()
         {
@@ -252,10 +249,10 @@ impl Render for MainScreen {
 #[cfg(test)]
 mod tests {
     use super::MainScreen;
-    use crate::chat::Row;
     use crate::general::acp::{
         Backend, BackendEvent, BackendEvents, BackendOperation, Command, fixtures,
     };
+    use crate::general::session::Row;
     use crate::general::session::SessionState as AppState;
     use agent_client_protocol::schema::v1::{
         ContentChunk, SessionId, SessionNotification, SessionUpdate,
@@ -324,11 +321,21 @@ mod tests {
         }
 
         fn state(&self, cx: &mut TestAppContext) -> AppState {
-            cx.update(|cx| self.app.read(cx).chat.read(cx).state())
+            cx.update(|cx| {
+                self.app
+                    .read(cx)
+                    .chat
+                    .read_with(cx, |chat, cx| chat.state(cx))
+            })
         }
 
         fn rows(&self, cx: &mut TestAppContext) -> Vec<Row> {
-            cx.update(|cx| self.app.read(cx).chat.read(cx).conversation().rows.clone())
+            cx.update(|cx| {
+                self.app
+                    .read(cx)
+                    .chat
+                    .read_with(cx, |chat, cx| chat.rows(cx).to_vec())
+            })
         }
 
         fn draft(&self, cx: &mut TestAppContext) -> String {
@@ -580,7 +587,11 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "current answer");
         assert_eq!(
-            cx.update(|cx| harness.app.read(cx).chat.read(cx).id().cloned()),
+            cx.update(|cx| harness
+                .app
+                .read(cx)
+                .chat
+                .read_with(cx, |chat, cx| chat.id(cx).cloned())),
             Some(SessionId::new("session"))
         );
     }
@@ -600,7 +611,11 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "loaded history");
         assert_eq!(
-            cx.update(|cx| harness.app.read(cx).chat.read(cx).id().cloned()),
+            cx.update(|cx| harness
+                .app
+                .read(cx)
+                .chat
+                .read_with(cx, |chat, cx| chat.id(cx).cloned())),
             Some(SessionId::new("session-b"))
         );
     }
@@ -612,7 +627,13 @@ mod tests {
             .unwrap();
         assert_eq!(harness.state(cx), AppState::Idle);
         assert!(harness.commands.try_recv().is_err());
-        assert!(cx.update(|cx| harness.app.read(cx).chat.read(cx).id().is_none()));
+        assert!(cx.update(|cx| {
+            harness
+                .app
+                .read(cx)
+                .chat
+                .read_with(cx, |chat, cx| chat.id(cx).is_none())
+        }));
     }
 
     #[gpui_kit::test]
