@@ -7,7 +7,7 @@
 //! Messages are the unit of identity; blocks are the unit of folding. `Rc`
 //! keeps handing the transcript to the screen cheap: only a change copies.
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate, ToolCallStatus};
+use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -68,6 +68,17 @@ pub(crate) enum MessageContent {
     Text(String),
     Thinking(String),
     Tool(ToolCard),
+    /// Non-text content stays identifiable instead of a debug dump.
+    Image {
+        mime_type: String,
+    },
+    Audio {
+        mime_type: String,
+    },
+    Resource {
+        uri: String,
+        title: Option<String>,
+    },
     /// The turn stopped early; `replied` says whether anything was answered.
     Stopped {
         replied: bool,
@@ -95,14 +106,22 @@ enum Block {
     Thinking,
 }
 
-/// Render-only summary; ACP ToolCall and ToolCallUpdate stay SDK types.
-#[derive(Clone, Debug, PartialEq)]
+/// What a tool call is doing, kept as the agent reported it instead of a bool.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToolCard {
     pub(crate) tool_call_id: agent_client_protocol::schema::v1::ToolCallId,
     pub(crate) name: String,
-    pub(crate) arguments: String,
-    pub(crate) result: Option<String>,
-    pub(crate) failed: bool,
+    pub(crate) kind: Option<agent_client_protocol::schema::v1::ToolKind>,
+    pub(crate) status: agent_client_protocol::schema::v1::ToolCallStatus,
+    /// Arguments and result stay structured; the screen decides how to show them.
+    pub(crate) input: Option<serde_json::Value>,
+    pub(crate) output: Option<serde_json::Value>,
+}
+
+impl ToolCard {
+    pub(crate) fn failed(&self) -> bool {
+        self.status == agent_client_protocol::schema::v1::ToolCallStatus::Failed
+    }
 }
 
 #[derive(Default)]
@@ -146,12 +165,10 @@ impl Conversation {
                     .push(MessageContent::Tool(ToolCard {
                         tool_call_id: call.tool_call_id,
                         name: call.title,
-                        arguments: call
-                            .raw_input
-                            .map(|value| value.to_string())
-                            .unwrap_or_default(),
-                        result: call.raw_output.map(|value| value.to_string()),
-                        failed: call.status == ToolCallStatus::Failed,
+                        kind: Some(call.kind),
+                        status: call.status,
+                        input: call.raw_input,
+                        output: call.raw_output,
                     }));
                 vec![ConversationChange::Updated {
                     index: self.messages.len() - 1,
@@ -171,13 +188,16 @@ impl Conversation {
                         tool.name = title;
                     }
                     if let Some(input) = call.fields.raw_input.clone() {
-                        tool.arguments = input.to_string();
+                        tool.input = Some(input);
                     }
                     if let Some(output) = call.fields.raw_output.clone() {
-                        tool.result = Some(output.to_string());
+                        tool.output = Some(output);
                     }
                     if let Some(status) = call.fields.status {
-                        tool.failed = status == ToolCallStatus::Failed;
+                        tool.status = status;
+                    }
+                    if let Some(kind) = call.fields.kind {
+                        tool.kind = Some(kind);
                     }
                     return vec![ConversationChange::Updated { index }];
                 }
@@ -226,7 +246,7 @@ impl Conversation {
     ) -> Vec<ConversationChange> {
         let text = match content {
             ContentBlock::Text(text) => text.text,
-            other => format!("{other:?}"),
+            other => return self.attach(role, block, other),
         };
         let opened = self.messages.last().map(|message| message.role) != Some(role)
             || self
@@ -251,6 +271,41 @@ impl Conversation {
             ConversationChange::Appended { index }
         } else {
             ConversationChange::Updated { index }
+        }]
+    }
+
+    /// Attaches a non-text block as itself, so the screen can say what it is.
+    fn attach(
+        &mut self,
+        role: Role,
+        block: Block,
+        content: ContentBlock,
+    ) -> Vec<ConversationChange> {
+        let content = match content {
+            ContentBlock::Image(image) => MessageContent::Image {
+                mime_type: image.mime_type.clone(),
+            },
+            ContentBlock::Audio(audio) => MessageContent::Audio {
+                mime_type: audio.mime_type.clone(),
+            },
+            ContentBlock::ResourceLink(link) => MessageContent::Resource {
+                uri: link.uri.clone(),
+                title: Some(link.name.clone()).filter(|name| !name.is_empty()),
+            },
+            // Embedded contents carry their payload, not a URI; name the kind.
+            ContentBlock::Resource(_) => MessageContent::Resource {
+                uri: "embedded resource".to_owned(),
+                title: None,
+            },
+            // A text block never reaches here; keep the shape total.
+            ContentBlock::Text(text) => MessageContent::Text(text.text),
+            _ => return Vec::new(),
+        };
+        let _ = block;
+        let blocks = self.blocks(role);
+        blocks.push(content);
+        vec![ConversationChange::Updated {
+            index: self.messages.len() - 1,
         }]
     }
 
@@ -326,7 +381,9 @@ mod tests {
 #[cfg(test)]
 mod tool_identity_tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
+    use agent_client_protocol::schema::v1::{
+        ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    };
 
     #[test]
     fn tool_updates_find_the_card_by_protocol_id() {
@@ -346,11 +403,11 @@ mod tool_identity_tests {
         let second = second.shared();
         assert!(matches!(
             &second[0].content[0],
-            MessageContent::Tool(tool) if tool.failed && tool.name == "Read failed"
+            MessageContent::Tool(tool) if tool.failed() && tool.name == "Read failed"
         ));
         assert!(matches!(
             &first.shared()[0].content[0],
-            MessageContent::Tool(tool) if !tool.failed
+            MessageContent::Tool(tool) if !tool.failed()
         ));
     }
 }
@@ -382,5 +439,55 @@ mod change_tests {
             conversation.apply(text("again")),
             [ConversationChange::Appended { index: 2 }]
         );
+    }
+}
+
+#[cfg(test)]
+mod structured_tests {
+    use super::{Conversation, MessageContent, ToolCard};
+    use agent_client_protocol::schema::v1::{
+        ContentBlock, ImageContent, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate,
+        ToolCallUpdateFields, ToolKind,
+    };
+
+    #[test]
+    fn a_tool_call_keeps_its_status_and_structured_values() {
+        let mut conversation = Conversation::new();
+        let mut call = ToolCall::new("read-1", "Read file");
+        call.kind = ToolKind::Read;
+        call.raw_input = Some(serde_json::json!({"path": "src/main.rs"}));
+        conversation.apply(SessionUpdate::ToolCall(call));
+
+        conversation.apply(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "read-1",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Failed)
+                .raw_output(serde_json::json!({"error": "no such file"})),
+        )));
+
+        let messages = conversation.shared();
+        let MessageContent::Tool(tool) = &messages[0].content[0] else {
+            panic!("expected a tool card");
+        };
+        assert_eq!(tool.status, ToolCallStatus::Failed);
+        assert_eq!(tool.kind, Some(ToolKind::Read));
+        assert_eq!(tool.input.as_ref().unwrap()["path"], "src/main.rs");
+        assert_eq!(tool.output.as_ref().unwrap()["error"], "no such file");
+        let _ = tool as &ToolCard;
+    }
+
+    #[test]
+    fn an_image_block_stays_identifiable() {
+        let mut conversation = Conversation::new();
+        conversation.apply(SessionUpdate::AgentMessageChunk(
+            agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::Image(
+                ImageContent::new("iVBORw0KGgo=", "image/png"),
+            )),
+        ));
+        let messages = conversation.shared();
+        assert!(matches!(
+            &messages[0].content[0],
+            MessageContent::Image { mime_type } if mime_type == "image/png"
+        ));
     }
 }

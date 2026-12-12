@@ -60,7 +60,15 @@ fn label(content: &MessageContent) -> Option<String> {
     match content {
         MessageContent::Text(_) => None,
         MessageContent::Thinking(_) => Some("Thinking".into()),
-        MessageContent::Tool(tool) if tool.failed => Some(format!("Tool · {} · failed", tool.name)),
+        MessageContent::Image { mime_type } => Some(format!("Image · {mime_type}")),
+        MessageContent::Audio { mime_type } => Some(format!("Audio · {mime_type}")),
+        MessageContent::Resource { title, uri } => Some(match title {
+            Some(title) => format!("Resource · {title}"),
+            None => format!("Resource · {uri}"),
+        }),
+        MessageContent::Tool(tool) if tool.failed() => {
+            Some(format!("Tool · {} · failed", tool.name))
+        }
         MessageContent::Tool(tool) => Some(format!("Tool · {}", tool.name)),
         MessageContent::Stopped { replied: true } => Some("Stopped".into()),
         MessageContent::Stopped { replied: false } => Some("Stopped before replying".into()),
@@ -77,18 +85,28 @@ fn is_foldable(content: &MessageContent) -> bool {
 fn markdown(content: &MessageContent) -> String {
     match content {
         MessageContent::Text(text) | MessageContent::Thinking(text) => text.clone(),
+        MessageContent::Image { .. }
+        | MessageContent::Audio { .. }
+        | MessageContent::Resource { .. } => String::new(),
         MessageContent::Tool(tool) => tool_markdown(tool),
         MessageContent::Stopped { .. } => String::new(),
     }
 }
 
 fn tool_markdown(tool: &ToolCard) -> String {
-    let mut body = format!("```json\n{}\n```", tool.arguments);
-    if let Some(result) = &tool.result {
-        body.push_str("\n\n");
-        body.push_str(result);
+    let mut parts = Vec::new();
+    if let Some(input) = &tool.input {
+        parts.push(format!("```json\n{}\n```", pretty(input)));
     }
-    body
+    if let Some(output) = &tool.output {
+        parts.push(format!("```json\n{}\n```", pretty(output)));
+    }
+    parts.join("\n\n")
+}
+
+/// Structured values are printed as JSON, not as a debug dump.
+fn pretty(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
 impl Render for MessageView {
@@ -97,7 +115,7 @@ impl Render for MessageView {
         let mut blocks: Vec<AnyElement> = Vec::with_capacity(self.message.content.len());
         for (ix, content) in self.message.content.iter().enumerate() {
             let heading = label(content);
-            let failed = matches!(content, MessageContent::Tool(tool) if tool.failed);
+            let failed = matches!(content, MessageContent::Tool(tool) if tool.failed());
             let block_id = SharedString::from(format!("{}-{ix}", self.message.id));
             let prose = |block_id: &SharedString| {
                 TextView::markdown(block_id.clone(), markdown(content))
