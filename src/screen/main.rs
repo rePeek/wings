@@ -1,22 +1,680 @@
 use super::chat::ChatScreen;
-use gpui_kit::*;
+use super::permission::{PermissionDialog, PermissionEvent};
+use super::settings::SettingsScreen;
+use crate::chat::{Chat, ChatEffect};
+use crate::general::acp::{Backend, BackendEvent, BackendEvents};
+use crate::general::keys::{Dismiss, NewSession, OpenSettings};
+use crate::general::provider::Providers;
+use gpui_kit::{component::WindowExt, *};
 
-/// Owns the main window's content layout.
+/// Root of the application: assembles the chat, owns overlay lifecycles, routes
+/// backend events, and coordinates shutdown.
 pub(crate) struct MainScreen {
-    chat: Entity<ChatScreen>,
+    backend: Backend,
+    chat: Entity<Chat>,
+    providers: Entity<Providers>,
+    chat_screen: Entity<ChatScreen>,
+    settings: Option<Entity<SettingsScreen>>,
+    permission: Option<Entity<PermissionDialog>>,
+    permission_subscription: Option<Subscription>,
+    _updates: Task<()>,
+    _quit: Subscription,
 }
 
 impl MainScreen {
-    pub(crate) fn new(chat: Entity<ChatScreen>) -> Self {
-        Self { chat }
+    pub(crate) fn new(
+        backend: Backend,
+        events: BackendEvents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let BackendEvents { events, closed } = events;
+
+        let providers = cx.new(|_| Providers::new(backend.clone()));
+        let chat = cx.new(|_| Chat::new(backend.clone()));
+        let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
+
+        let quit = cx.on_app_quit(move |this: &mut Self, _| {
+            let _ = this.backend.shutdown();
+            let done = closed.clone();
+            async move {
+                let _ = done.recv().await;
+            }
+        });
+
+        let task = cx.spawn_in(window, async move |owner, cx| {
+            while let Ok(event) = events.recv().await {
+                let updated = owner.update_in(cx, |this, window, cx| {
+                    this.route_event(event, window, cx);
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            let _ = owner.update_in(cx, |this, window, cx| {
+                this.route_event(BackendEvent::Disconnected, window, cx);
+            });
+        });
+
+        Self {
+            backend,
+            chat,
+            providers,
+            chat_screen,
+            settings: None,
+            permission: None,
+            permission_subscription: None,
+            _updates: task,
+            _quit: quit,
+        }
+    }
+
+    fn route_event(&mut self, event: BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            BackendEvent::DeviceCode(code) => {
+                self.providers.update(cx, |providers, cx| {
+                    providers.set_device_code(Some(code), cx)
+                });
+            }
+            BackendEvent::Disconnected => {
+                self.providers
+                    .update(cx, |providers, cx| providers.on_disconnected(cx));
+                let effects = self.chat.update(cx, |chat, cx| {
+                    let effects = chat.receive(BackendEvent::Disconnected);
+                    cx.notify();
+                    effects
+                });
+                self.apply_draft(effects, window, cx);
+                self.sync_permission(window, cx);
+            }
+            other => {
+                let effects = self.chat.update(cx, |chat, cx| {
+                    let effects = chat.receive(other);
+                    cx.notify();
+                    effects
+                });
+                self.apply_draft(effects, window, cx);
+                self.sync_permission(window, cx);
+            }
+        }
+    }
+
+    fn apply_draft(
+        &mut self,
+        effects: Vec<ChatEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_screen
+            .update(cx, |screen, cx| screen.apply_draft(effects, window, cx));
+    }
+
+    /// Keeps the permission dialog in step with the session's active request.
+    fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_permission = self.chat.read(cx).permission().is_some();
+        match (has_permission, self.permission.is_some()) {
+            (true, false) => self.show_next_permission(window, cx),
+            (false, true) => self.close_permission(window, cx),
+            _ => {}
+        }
+    }
+
+    fn show_next_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.permission.is_some() {
+            return;
+        }
+        let Some(permission) = self.chat.read(cx).permission() else {
+            return;
+        };
+        let description = permission.description();
+        let options = permission.options();
+        self.close_settings(window, cx);
+        let dialog = cx.new(|_| PermissionDialog::new(description.into(), options));
+        self.permission_subscription =
+            Some(
+                cx.subscribe_in(&dialog, window, |this, _, event, window, cx| {
+                    let selection = match event {
+                        PermissionEvent::Select(id) => Some(id.clone()),
+                        PermissionEvent::Cancel => None,
+                    };
+                    this.resolve_permission(selection, window, cx);
+                }),
+            );
+        let weak = cx.entity().downgrade();
+        PermissionDialog::open(dialog.clone(), window, cx, move |window, cx| {
+            if let Some(owner) = weak.upgrade() {
+                owner.update(cx, |this, cx| this.resolve_permission(None, window, cx));
+            }
+        });
+        self.permission = Some(dialog);
+    }
+
+    fn close_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.permission.take().is_some() {
+            self.permission_subscription = None;
+            window.close_dialog(cx);
+        }
+    }
+
+    fn resolve_permission(
+        &mut self,
+        selection: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat.update(cx, |chat, cx| {
+            chat.resolve_permission(selection);
+            cx.notify();
+        });
+        self.close_permission(window, cx);
+        self.show_next_permission(window, cx);
+    }
+
+    fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
+        self.chat.update(cx, |chat, cx| {
+            chat.new_conversation();
+            cx.notify();
+        });
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| {
+            chat.cancel();
+            cx.notify();
+        });
+        self.sync_permission(window, cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep one application overlay active; permission requests take priority.
+        if !self.chat.read(cx).state().is_ready()
+            || self.settings.is_some()
+            || self.permission.is_some()
+        {
+            return;
+        }
+
+        let providers = self.providers.clone();
+        let settings = cx.new(|cx| SettingsScreen::new(providers, cx));
+        let weak = cx.entity().downgrade();
+        SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
+            if let Some(owner) = weak.upgrade() {
+                owner.update(cx, |this, cx| {
+                    this.settings = None;
+                    cx.notify();
+                });
+            }
+        });
+        self.providers
+            .update(cx, |providers, cx| providers.refresh(cx));
+        self.settings = Some(settings);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            window.close_dialog(cx);
+            cx.notify();
+        }
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The topmost overlay owns Escape; dismissing it never cancels the turn.
+        if self.permission.is_some() {
+            self.resolve_permission(None, window, cx);
+            return;
+        }
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+            return;
+        }
+        self.cancel(window, cx);
     }
 }
 
 impl Render for MainScreen {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .key_context("WingsApp")
             .size_full()
-            .child(self.chat.clone())
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &NewSession, window, cx| this.new_session(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
+            .child(self.chat_screen.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MainScreen;
+    use crate::chat::Row;
+    use crate::general::acp::{
+        Backend, BackendEvent, BackendEvents, BackendOperation, Command, fixtures,
+    };
+    use crate::general::session::SessionState as AppState;
+    use agent_client_protocol::schema::v1::{
+        ContentChunk, SessionId, SessionNotification, SessionUpdate,
+    };
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
+
+    struct Harness {
+        handle: AnyWindowHandle,
+        app: Entity<MainScreen>,
+        commands: async_channel::Receiver<Command>,
+        events: async_channel::Sender<BackendEvent>,
+    }
+
+    fn open_with(cx: &mut TestAppContext, load: bool) -> Harness {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::general::keys::bind_keys(cx);
+        });
+        let (commands_tx, commands) = async_channel::unbounded();
+        let (events, events_rx) = async_channel::unbounded();
+        let (_closed, closed) = async_channel::unbounded();
+        let backend = Backend::from_sender(commands_tx);
+        let backend_events = BackendEvents {
+            events: events_rx,
+            closed,
+        };
+        let (handle, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                    cx.new(|cx| MainScreen::new(backend, backend_events, window, cx))
+                })
+            })
+            .unwrap();
+        let harness = Harness {
+            handle,
+            app,
+            commands,
+            events,
+        };
+        if load {
+            harness.send(BackendEvent::Loaded("session".into()), cx);
+        }
+        harness
+    }
+
+    fn open(cx: &mut TestAppContext) -> Harness {
+        open_with(cx, true)
+    }
+
+    impl Harness {
+        fn send(&self, event: BackendEvent, cx: &mut TestAppContext) {
+            self.events.send_blocking(event).unwrap();
+            cx.run_until_parked();
+        }
+
+        fn next(&self) -> Command {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                if let Ok(command) = self.commands.try_recv() {
+                    return command;
+                }
+                assert!(std::time::Instant::now() < deadline, "no command within 1s");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn state(&self, cx: &mut TestAppContext) -> AppState {
+            cx.update(|cx| self.app.read(cx).chat.read(cx).state())
+        }
+
+        fn rows(&self, cx: &mut TestAppContext) -> Vec<Row> {
+            cx.update(|cx| self.app.read(cx).chat.read(cx).conversation().rows.clone())
+        }
+
+        fn draft(&self, cx: &mut TestAppContext) -> String {
+            cx.update(|cx| self.app.read(cx).chat_screen.read(cx).draft(cx))
+        }
+
+        fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
+            cx.update_window(self.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.input(text, cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        }
+    }
+
+    fn history(session: &str, text: &str) -> BackendEvent {
+        BackendEvent::Update(SessionNotification::new(
+            SessionId::new(session.to_owned()),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
+        ))
+    }
+
+    #[gpui_kit::test]
+    fn settings_opens_and_closes_without_agent_commands(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::general::keys::OpenSettings), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| harness.app.read(cx).settings.is_some()));
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.click("0-0", cx);
+            window.render_frame(cx);
+            window.click("0-1", cx);
+            window.render_frame(cx);
+            window.within("settings-theme").click(1usize, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| gpui_kit::component::Theme::global(cx).is_dark()));
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| harness.app.read(cx).settings.is_none()));
+        // Opening Models asks Goose for its providers; it never sends a prompt.
+        assert!(matches!(harness.next(), Command::Providers(_)));
+        assert!(harness.commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert_eq!(
+            harness.next(),
+            Command::Prompt {
+                session: "session".into(),
+                text: "hello".into()
+            }
+        );
+        assert_eq!(harness.state(cx), AppState::Prompting);
+        assert_eq!(harness.draft(cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn escape_keeps_the_next_permission_visible(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (first, mut first_reply) = fixtures::permission("session");
+        let (second, mut second_reply) = fixtures::permission("session");
+        harness.send(first, cx);
+        harness.send(second, cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        first_reply.assert_cancelled();
+        second_reply.assert_pending();
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-allow", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        second_reply.assert_selected("allow");
+    }
+
+    #[gpui_kit::test]
+    fn restoring_a_failed_prompt_preserves_new_input(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(BackendEvent::Disconnected, cx);
+        harness.type_and_send(cx, "original");
+        assert_eq!(harness.next(), Command::New);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("next draft", cx);
+        })
+        .unwrap();
+        harness.send(
+            BackendEvent::Error {
+                operation: BackendOperation::NewSession,
+                message: "failed".into(),
+            },
+            cx,
+        );
+        assert_eq!(harness.draft(cx), "original\n\nnext draft");
+    }
+
+    #[gpui_kit::test]
+    fn running_turn_keeps_the_input_until_it_finishes(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "first");
+        assert!(matches!(harness.next(), Command::Prompt { .. }));
+
+        harness.type_and_send(cx, "second");
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::general::keys::NewSession), cx);
+        })
+        .unwrap();
+        assert!(harness.commands.try_recv().is_err());
+
+        harness.send(fixtures::finished("session"), cx);
+        assert_eq!(harness.state(cx), AppState::Idle);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            harness.next(),
+            Command::Prompt {
+                session: "session".into(),
+                text: "second".into()
+            }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn stop_cancels_the_running_turn(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert!(matches!(harness.next(), Command::Prompt { .. }));
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("submit", cx);
+        })
+        .unwrap();
+        assert_eq!(harness.next(), Command::Cancel("session".into()));
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (event, mut reply) = fixtures::permission("session");
+        harness.send(event, cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-allow", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        reply.assert_selected("allow");
+        assert!(harness.commands.try_recv().is_err());
+        assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_a_permission_does_not_cancel_the_turn(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert!(matches!(harness.next(), Command::Prompt { .. }));
+
+        let (event, mut reply) = fixtures::permission("session");
+        harness.send(event, cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        reply.assert_cancelled();
+        assert!(harness.commands.try_recv().is_err());
+        assert_eq!(harness.state(cx), AppState::Prompting);
+    }
+
+    #[gpui_kit::test]
+    fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (event, mut reply) = fixtures::permission("other-session");
+        harness.send(event, cx);
+        reply.assert_cancelled();
+        assert!(harness.commands.try_recv().is_err());
+        assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn pending_permissions_are_answered_one_at_a_time(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        let (first, mut first_reply) = fixtures::permission("session");
+        let (second, mut second_reply) = fixtures::permission("session");
+        harness.send(first, cx);
+        harness.send(second, cx);
+        second_reply.assert_pending();
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-allow", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        first_reply.assert_selected("allow");
+        assert!(cx.update(|cx| harness.app.read(cx).permission.is_some()));
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("permission-reject", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        second_reply.assert_selected("reject");
+        assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_load_keeps_the_current_conversation(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(history("session", "current answer"), cx);
+        assert_eq!(harness.rows(cx).len(), 1);
+
+        harness.send(BackendEvent::Loading("session-b".into()), cx);
+        harness.send(history("session-b", "stale history"), cx);
+        harness.send(
+            BackendEvent::Error {
+                operation: BackendOperation::LoadSession,
+                message: "load failed".into(),
+            },
+            cx,
+        );
+
+        assert_eq!(harness.state(cx), AppState::Idle);
+        let rows = harness.rows(cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "current answer");
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).id().cloned()),
+            Some(SessionId::new("session"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send(history("session", "current answer"), cx);
+
+        harness.send(BackendEvent::Loading("session-b".into()), cx);
+        harness.send(history("session-b", "loaded history"), cx);
+        assert_eq!(harness.state(cx), AppState::LoadingSession);
+        harness.send(BackendEvent::Loaded("session-b".into()), cx);
+
+        assert_eq!(harness.state(cx), AppState::Idle);
+        let rows = harness.rows(cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "loaded history");
+        assert_eq!(
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).id().cloned()),
+            Some(SessionId::new("session-b"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn wings_starts_without_touching_the_agent(cx: &mut TestAppContext) {
+        let harness = open_with(cx, false);
+        cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(harness.state(cx), AppState::Idle);
+        assert!(harness.commands.try_recv().is_err());
+        assert!(cx.update(|cx| harness.app.read(cx).chat.read(cx).id().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_first_message_starts_the_agent_and_then_prompts(cx: &mut TestAppContext) {
+        let harness = open_with(cx, false);
+        harness.type_and_send(cx, "hello");
+
+        // No session yet, so the draft becomes a session request.
+        assert_eq!(harness.next(), Command::New);
+        assert_eq!(harness.state(cx), AppState::CreatingSession);
+
+        harness
+            .events
+            .send_blocking(BackendEvent::Loaded("session".into()))
+            .unwrap();
+        cx.run_until_parked();
+
+        // The buffered draft is sent as soon as the session exists.
+        assert_eq!(
+            harness.next(),
+            Command::Prompt {
+                session: "session".into(),
+                text: "hello".into()
+            }
+        );
+        assert_eq!(harness.state(cx), AppState::Prompting);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_session_start_returns_the_draft(cx: &mut TestAppContext) {
+        let harness = open_with(cx, false);
+        harness.type_and_send(cx, "keep me");
+        assert_eq!(harness.next(), Command::New);
+
+        harness
+            .events
+            .send_blocking(BackendEvent::Error {
+                operation: BackendOperation::NewSession,
+                message: "no provider".into(),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        harness
+            .events
+            .send_blocking(BackendEvent::Disconnected)
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(harness.state(cx), AppState::Disconnected);
+        assert_eq!(harness.draft(cx), "keep me");
+    }
+
+    #[gpui_kit::test]
+    fn a_message_after_a_dropped_connection_opens_a_new_session(cx: &mut TestAppContext) {
+        let harness = open_with(cx, false);
+        harness
+            .events
+            .send_blocking(BackendEvent::Disconnected)
+            .unwrap();
+        cx.run_until_parked();
+
+        harness.type_and_send(cx, "again");
+        assert_eq!(harness.next(), Command::New);
     }
 }

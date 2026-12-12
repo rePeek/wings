@@ -1,20 +1,15 @@
-mod appearance;
-mod client;
-mod controller;
-mod conversation;
-mod keys;
-mod provider;
+mod chat;
+mod general;
 mod screen;
-mod session;
 
 use gpui_kit::*;
 
 fn main() {
-    let client = client::AgentClient::start();
+    let (backend, events) = general::acp::Backend::start();
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
-        appearance::init(cx);
-        keys::bind_keys(cx);
+        general::theme::init(cx);
+        general::keys::bind_keys(cx);
         open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -24,7 +19,9 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            move |window, cx| cx.new(|cx| controller::Controller::new(client, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| screen::main::MainScreen::new(backend, events, window, cx))
+            },
         )
         .expect("Failed to open Wings window");
     });

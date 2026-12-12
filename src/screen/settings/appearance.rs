@@ -1,5 +1,6 @@
 //! Appearance page: theme and base font size.
 
+use crate::general::theme;
 use gpui_kit::{
     component::{
         ActiveTheme, ThemeMode,
@@ -21,7 +22,7 @@ pub(crate) fn page() -> SettingPage {
                             .children(["Light", "Dark"])
                             .selected_index(Some(usize::from(cx.theme().mode == ThemeMode::Dark)))
                             .on_change(|ix, window, cx| {
-                                crate::appearance::set_mode(
+                                theme::set_mode(
                                     [ThemeMode::Light, ThemeMode::Dark][*ix],
                                     window,
                                     cx,
@@ -40,9 +41,7 @@ pub(crate) fn page() -> SettingPage {
                                     .iter()
                                     .position(|size| cx.theme().font_size == px(*size)),
                             )
-                            .on_change(move |ix, _, cx| {
-                                crate::appearance::set_font_size(px(sizes[*ix]), cx)
-                            })
+                            .on_change(move |ix, _, cx| theme::set_font_size(px(sizes[*ix]), cx))
                     }),
                 )),
         )

@@ -1,19 +1,21 @@
 mod appearance;
 mod models;
 
-pub(crate) use models::ModelsState;
-
+use crate::general::provider::Providers;
 use gpui_kit::{component::setting::Settings, *};
+use models::ModelsScreen;
 
 /// Settings content; the application owns the dialog lifecycle.
 pub(crate) struct SettingsScreen {
-    models: Entity<ModelsState>,
+    models: Entity<ModelsScreen>,
     focus: FocusHandle,
     initial_focus_pending: bool,
 }
 
 impl SettingsScreen {
-    pub(crate) fn new(models: Entity<ModelsState>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(providers: Entity<Providers>, cx: &mut Context<Self>) -> Self {
+        let models = cx.new(|_| ModelsScreen::new(providers.clone()));
+        cx.observe(&providers, |_, _, cx| cx.notify()).detach();
         cx.observe(&models, |_, _, cx| cx.notify()).detach();
         Self {
             models,
@@ -67,7 +69,9 @@ impl SettingsScreen {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelsState, SettingsScreen};
+    use super::SettingsScreen;
+    use crate::general::acp::Backend;
+    use crate::general::provider::Providers;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Empty, TestAppContext, WindowOptions};
 
@@ -79,9 +83,9 @@ mod tests {
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Empty))
             })
             .unwrap();
-        let (commands, _requests) = async_channel::unbounded();
-        let models = cx.new(|_| ModelsState::new(commands));
-        let screen = cx.new(|cx| SettingsScreen::new(models, cx));
+        let (tx, _requests) = async_channel::unbounded();
+        let providers = cx.new(|_| Providers::new(Backend::from_sender(tx)));
+        let screen = cx.new(|cx| SettingsScreen::new(providers, cx));
         cx.update_window(handle, |_, window, cx| {
             SettingsScreen::open(screen.clone(), window, cx, |_, _| {});
             window.render_frame(cx);

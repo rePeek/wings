@@ -169,6 +169,7 @@ mod tests {
 #[cfg(test)]
 mod tool_identity_tests {
     use super::*;
+
     #[test]
     fn tool_ids_are_display_unique_but_updates_use_protocol_ids() {
         use agent_client_protocol::schema::v1::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};

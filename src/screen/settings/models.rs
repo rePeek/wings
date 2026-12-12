@@ -1,8 +1,10 @@
-//! Models page of the Settings screen. Goose owns providers, credentials and sign-in; this page only
-//! lists them and sends configuration requests over ACP.
+//! Models page of the Settings screen. Goose owns providers, credentials and
+//! sign-in; this page only lists them and asks [`Providers`] to run actions.
 
-use crate::client::AgentCommand;
-use crate::provider::{Defaults, DeviceCode, Provider, ProviderAction, ProviderRequest};
+use crate::general::acp::{ConfigKey, Provider};
+use crate::general::provider::{
+    Providers, editable_keys, needs_sign_in, uses_api_key, visible_in_models,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
@@ -15,130 +17,37 @@ use gpui_kit::{
     *,
 };
 
-#[derive(Default)]
-enum RequestState {
-    #[default]
-    Idle,
-    Loading,
-    Authenticating(String),
-}
-
-impl RequestState {
-    fn is_busy(&self) -> bool {
-        !matches!(self, Self::Idle)
-    }
-
-    fn is_authenticating(&self, provider: &str) -> bool {
-        matches!(self, Self::Authenticating(id) if id == provider)
-    }
-}
-
-/// Provider list plus the transient state of the page itself.
-pub(crate) struct ModelsState {
-    commands: async_channel::Sender<AgentCommand>,
-    providers: Vec<Provider>,
-    defaults: Defaults,
+/// Provider list plus the transient UI state of this page.
+pub(crate) struct ModelsScreen {
+    providers: Entity<Providers>,
     expanded: Option<String>,
-    device_code: Option<DeviceCode>,
-    state: RequestState,
-    error: Option<SharedString>,
 }
 
-impl ModelsState {
-    pub(crate) fn new(commands: async_channel::Sender<AgentCommand>) -> Self {
+impl ModelsScreen {
+    pub(crate) fn new(providers: Entity<Providers>) -> Self {
         Self {
-            commands,
-            providers: Vec::new(),
-            defaults: Defaults::default(),
+            providers,
             expanded: None,
-            device_code: None,
-            state: RequestState::Idle,
-            error: None,
         }
-    }
-
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.run(ProviderAction::List, cx);
-    }
-
-    pub(crate) fn set_device_code(&mut self, code: Option<DeviceCode>, cx: &mut Context<Self>) {
-        if code
-            .as_ref()
-            .is_some_and(|code| !self.state.is_authenticating(&code.provider))
-        {
-            return;
-        }
-        self.device_code = code;
-        cx.notify();
-    }
-
-    fn sign_in(&mut self, provider: String, cx: &mut Context<Self>) {
-        self.run(ProviderAction::SignIn { provider }, cx);
-    }
-
-    fn save(&mut self, provider: String, fields: Vec<(String, String)>, cx: &mut Context<Self>) {
-        self.run(ProviderAction::Save { provider, fields }, cx);
-    }
-
-    fn remove(&mut self, provider: String, cx: &mut Context<Self>) {
-        self.run(ProviderAction::Remove { provider }, cx);
-    }
-
-    /// Sends one action and replaces the list with Goose's answer, so the page
-    /// never has to guess whether a change took effect.
-    fn run(&mut self, action: ProviderAction, cx: &mut Context<Self>) {
-        if self.state.is_busy() {
-            return;
-        }
-        self.device_code = None;
-        let state = match &action {
-            ProviderAction::SignIn { provider } => RequestState::Authenticating(provider.clone()),
-            _ => RequestState::Loading,
-        };
-        let (reply, response) = async_channel::bounded(1);
-        let request = ProviderRequest { action, reply };
-        if self
-            .commands
-            .send_blocking(AgentCommand::Providers(request))
-            .is_err()
-        {
-            self.error = Some("Goose is not running".into());
-            cx.notify();
-            return;
-        }
-        self.state = state;
-        self.error = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = response
-                .recv()
-                .await
-                .unwrap_or_else(|_| Err("Goose closed the connection before answering".to_owned()));
-            let _ = this.update(cx, |this, cx| {
-                this.state = RequestState::Idle;
-                this.device_code = None;
-                match result {
-                    Ok(setup) => {
-                        this.providers = setup.providers;
-                        this.defaults = setup.defaults;
-                    }
-                    Err(error) => this.error = Some(error.into()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn page(&self, cx: &mut Context<Self>) -> SettingPage {
-        let mut entries: Vec<_> = self
-            .providers
-            .iter()
-            .filter(|provider| provider.visible_in_models())
-            .filter(|provider| provider.needs_sign_in() || provider.uses_api_key())
-            .cloned()
-            .collect();
-        entries.sort_by_key(|provider| provider.name.to_lowercase());
+        let (entries, error, busy) = {
+            let providers = self.providers.read(cx);
+            let mut entries: Vec<_> = providers
+                .providers()
+                .iter()
+                .filter(|provider| visible_in_models(provider))
+                .filter(|provider| needs_sign_in(provider) || uses_api_key(provider))
+                .cloned()
+                .collect();
+            entries.sort_by_key(|provider| provider.name.to_lowercase());
+            (
+                entries,
+                providers.error().map(str::to_owned),
+                providers.is_busy(),
+            )
+        };
 
         // Titled SettingGroups become sidebar children in GPUI Kit. Keep
         // these headings in the content so Models stays a flat navigation item.
@@ -156,7 +65,7 @@ impl ModelsState {
         let mut has_subscriptions = false;
         let mut has_api = false;
         for provider in entries {
-            if provider.needs_sign_in() {
+            if needs_sign_in(&provider) {
                 has_subscriptions = true;
                 subscriptions = subscriptions.item(self.subscription_item(provider, cx));
             } else {
@@ -167,9 +76,9 @@ impl ModelsState {
         }
         let mut page = SettingPage::new("Models")
             .group(content_group("Default Model").item(self.defaults_item(cx)));
-        if let Some(error) = &self.error {
-            page = page.description(error.clone());
-        } else if self.state.is_busy() {
+        if let Some(error) = error {
+            page = page.description(error);
+        } else if busy {
             page = page.description("Waiting for Goose…");
         }
         if has_subscriptions {
@@ -179,7 +88,7 @@ impl ModelsState {
             page = page.group(api);
         }
         if !has_subscriptions && !has_api {
-            let status = if self.state.is_busy() {
+            let status = if busy {
                 "Asking Goose for its providers…"
             } else {
                 "No subscription or API key providers available for setup."
@@ -194,68 +103,70 @@ impl ModelsState {
     }
 
     fn defaults_item(&self, cx: &mut Context<Self>) -> SettingItem {
-        let mut providers: Vec<_> = self
-            .providers
+        let providers = self.providers.read(cx);
+        let mut entries: Vec<&Provider> = providers
+            .providers()
             .iter()
             .filter(|p| {
-                p.visible_in_models() && p.configured && (p.needs_sign_in() || p.uses_api_key())
+                visible_in_models(p) && p.configured && (needs_sign_in(p) || uses_api_key(p))
             })
             .collect();
-        providers.sort_by_key(|p| p.name.to_lowercase());
-        let selected = self
-            .providers
+        entries.sort_by_key(|p| p.name.to_lowercase());
+        let selected = providers
+            .providers()
             .iter()
-            .find(|p| Some(&p.id) == self.defaults.provider_id.as_ref());
+            .find(|p| Some(&p.id) == providers.defaults().provider_id.as_ref());
         let provider_label = selected
             .map(|p| p.name.clone())
-            .or(self.defaults.provider_id.clone())
+            .or(providers.defaults().provider_id.clone())
             .unwrap_or_else(|| "Choose provider".into());
-        let model_label = self
-            .defaults
+        let model_label = providers
+            .defaults()
             .model_id
             .clone()
             .unwrap_or_else(|| "Choose model".into());
-        let provider_options: Vec<_> = providers
+        let provider_options: Vec<(String, (String, Option<String>))> = entries
             .iter()
             .map(|p| {
                 (
                     p.name.clone(),
-                    ProviderAction::SetDefault {
-                        provider: p.id.clone(),
-                        model: (!p.default_model.is_empty()).then(|| p.default_model.clone()),
-                    },
+                    (
+                        p.id.clone(),
+                        (!p.default_model.is_empty()).then(|| p.default_model.clone()),
+                    ),
                 )
             })
             .collect();
         let mut model_options = Vec::new();
         if let Some(p) = selected {
-            model_options.extend(p.models.iter().map(|m| {
-                (
-                    m.id.clone(),
-                    ProviderAction::SetDefault {
-                        provider: p.id.clone(),
-                        model: Some(m.id.clone()),
-                    },
-                )
-            }));
+            model_options.extend(
+                p.models
+                    .iter()
+                    .map(|m| (m.id.clone(), (p.id.clone(), Some(m.id.clone())))),
+            );
         }
-        let state = cx.entity();
-        let busy = self.state.is_busy();
+        let providers_entity = self.providers.clone();
+        let busy = providers.is_busy();
         SettingItem::render(move |_, _, cx| {
             let picker =
-                |id: &'static str, label: String, options: Vec<(String, ProviderAction)>| {
-                    let state = state.clone();
+                |id: &'static str,
+                 label: String,
+                 options: Vec<(String, (String, Option<String>))>| {
+                    let providers_entity = providers_entity.clone();
                     Button::new(id)
                         .label(label)
                         .icon(IconName::ChevronDown)
                         .disabled(busy || options.is_empty())
                         .dropdown_menu(move |mut menu, _, _| {
-                            for (label, action) in &options {
-                                let state = state.clone();
-                                let action = action.clone();
+                            for (label, (provider, model)) in &options {
+                                let providers_entity = providers_entity.clone();
+                                let provider = provider.clone();
+                                let model = model.clone();
                                 menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
                                     move |_, _, cx| {
-                                        state.update(cx, |state, cx| state.run(action.clone(), cx));
+                                        providers_entity.update(cx, |state, cx| {
+                                            state.set_default(provider.clone(), model.clone(), cx);
+                                        });
                                     },
                                 ));
                             }
@@ -303,18 +214,19 @@ impl ModelsState {
     }
 
     fn subscription_item(&self, provider: Provider, cx: &mut Context<Self>) -> SettingItem {
-        let state = cx.entity();
-        let loading = self.state.is_busy();
-        let waiting = self.state.is_authenticating(&provider.id);
-        let code = self
-            .device_code
-            .clone()
+        let providers = self.providers.read(cx);
+        let loading = providers.is_busy();
+        let waiting = providers.is_authenticating(&provider.id);
+        let code = providers
+            .device_code()
+            .cloned()
             .filter(|code| code.provider == provider.id);
         let keywords = [provider.id.clone(), provider.name.clone()];
+        let providers_entity = self.providers.clone();
         SettingItem::render(move |_, _, cx| {
             let id = provider.id.clone();
-            let state = state.clone();
-            let remove_state = state.clone();
+            let providers_entity = providers_entity.clone();
+            let remove_state = providers_entity.clone();
             let mut actions = div().flex().items_center().gap_2().child(
                 Button::new(SharedString::from(format!("provider-sign-in-{id}")))
                     .label(if waiting {
@@ -326,7 +238,7 @@ impl ModelsState {
                     })
                     .disabled(loading)
                     .on_click(move |_, _, cx| {
-                        state.update(cx, |state, cx| state.sign_in(id.clone(), cx));
+                        providers_entity.update(cx, |state, cx| state.sign_in(id.clone(), cx));
                     }),
             );
             if provider.configured {
@@ -391,19 +303,21 @@ impl ModelsState {
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> SettingItem {
-        let state = cx.entity();
+        let providers = self.providers.read(cx);
         let id = provider.id.clone();
         let keywords = [provider.id.clone(), provider.name.clone()];
         let title = provider.name.clone();
         let description = provider.description.clone();
-        let keys: Vec<_> = provider.editable_keys().cloned().collect();
+        let keys: Vec<ConfigKey> = editable_keys(&provider).cloned().collect();
         let configured = provider.configured;
-        let loading = self.state.is_busy();
+        let loading = providers.is_busy();
         let status = if configured {
             format!("Configured · {} models", provider.models.len())
         } else {
             "Not configured".to_owned()
         };
+        let screen = cx.entity();
+        let providers_entity = self.providers.clone();
 
         SettingItem::render(move |_, window, cx| {
             let mut body = div()
@@ -433,7 +347,7 @@ impl ModelsState {
                                 }),
                         )
                         .child({
-                            let state = state.clone();
+                            let screen = screen.clone();
                             let id = id.clone();
                             Button::new(SharedString::from(format!("provider-toggle-{id}")))
                                 .ghost()
@@ -445,7 +359,7 @@ impl ModelsState {
                                 .accessibility_label(format!("Configure {id}"))
                                 .on_click(move |_, _, cx| {
                                     let id = id.clone();
-                                    state.update(cx, |state, cx| {
+                                    screen.update(cx, |state, cx| {
                                         state.expanded = (state.expanded.as_deref()
                                             != Some(id.as_str()))
                                         .then_some(id);
@@ -498,7 +412,7 @@ impl ModelsState {
 
             let mut actions = div().flex().items_center().gap_2();
             if !keys.is_empty() {
-                let state = state.clone();
+                let state = providers_entity.clone();
                 let id = id.clone();
                 actions = actions.child(
                     Button::new(SharedString::from(format!("provider-save-{id}")))
@@ -521,7 +435,7 @@ impl ModelsState {
                 );
             }
             if configured {
-                let state = state.clone();
+                let state = providers_entity.clone();
                 let id = id.clone();
                 actions = actions.child(
                     Button::new(SharedString::from(format!("provider-remove-{id}")))
@@ -543,54 +457,21 @@ impl ModelsState {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentCommand, DeviceCode, ModelsState};
-    use gpui_kit::{AppContext, TestAppContext};
-
-    #[gpui_kit::test]
-    fn authentication_is_serialized_and_codes_clear_on_failure(cx: &mut TestAppContext) {
-        let (commands, requests) = async_channel::unbounded();
-        let state = cx.new(|_| ModelsState::new(commands));
-        state.update(cx, |state, cx| state.sign_in("copilot".into(), cx));
-        let AgentCommand::Providers(request) = requests.try_recv().unwrap() else {
-            panic!()
-        };
-        state.update(cx, |state, cx| {
-            state.set_device_code(
-                Some(DeviceCode {
-                    provider: "copilot".into(),
-                    code: "ABCD".into(),
-                    uri: "https://example.com".into(),
-                }),
-                cx,
-            );
-            state.refresh(cx);
-            state.remove("copilot".into(), cx);
-            assert!(state.device_code.is_some());
-        });
-        assert!(requests.try_recv().is_err());
-        request
-            .reply
-            .send_blocking(Err("Authentication failed".into()))
-            .unwrap();
-        cx.run_until_parked();
-        state.read_with(cx, |state, _| {
-            assert!(!state.state.is_busy());
-            assert!(state.device_code.is_none());
-            assert!(state.error.is_some());
-        });
-    }
+    use crate::general::acp::{
+        Backend, Command, Defaults, Provider, ProviderAction, ProviderSetup,
+    };
+    use crate::general::provider::Providers;
+    use crate::screen::settings::SettingsScreen;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
 
     #[gpui_kit::test]
     fn default_provider_is_explicit_and_only_updates_after_goose_saves(cx: &mut TestAppContext) {
-        use crate::provider::{Defaults, Provider, ProviderAction, ProviderSetup};
-        use crate::screen::settings::SettingsScreen;
-        use gpui_kit::WindowOptions;
-        use gpui_kit::test::TestWindowExt;
         cx.update(gpui_kit::init);
         let (commands, requests) = async_channel::unbounded();
-        let models = cx.new(|_| ModelsState::new(commands));
-        models.update(cx, |state, _| {
-            state.providers.push(
+        let providers = cx.new(|_| Providers::new(Backend::from_sender(commands)));
+        providers.update(cx, |state, _| {
+            state.set_providers(vec![
                 serde_json::from_value::<Provider>(serde_json::json!({
                     "providerId":"chatgpt_codex", "providerName":"ChatGPT Codex",
                     "configured":true, "visibleInSetup":true,
@@ -599,7 +480,7 @@ mod tests {
                     "models":[{"id":"gpt-5.5"}]
                 }))
                 .unwrap(),
-            );
+            ]);
         });
         assert!(
             requests.try_recv().is_err(),
@@ -608,7 +489,7 @@ mod tests {
         let (handle, _) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                    cx.new(|cx| SettingsScreen::new(models.clone(), cx))
+                    cx.new(|cx| SettingsScreen::new(providers.clone(), cx))
                 })
             })
             .unwrap();
@@ -620,7 +501,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        let AgentCommand::Providers(request) =
+        let Command::Providers(request) =
             requests.try_recv().expect("selection requests Goose save")
         else {
             panic!()
@@ -632,12 +513,12 @@ mod tests {
                 model: Some("gpt-5.5".into())
             }
         );
-        assert!(models.read_with(cx, |state, _| state.defaults.provider_id.is_none()));
-        let providers = models.read_with(cx, |state, _| state.providers.clone());
+        assert!(providers.read_with(cx, |state, _| state.defaults().provider_id.is_none()));
+        let list = providers.read_with(cx, |state, _| state.providers().to_vec());
         request
             .reply
             .send_blocking(Ok(ProviderSetup {
-                providers,
+                providers: list,
                 defaults: Defaults {
                     provider_id: Some("chatgpt_codex".into()),
                     model_id: Some("gpt-5.5".into()),
@@ -645,17 +526,12 @@ mod tests {
             }))
             .unwrap();
         cx.run_until_parked();
-        models.update(cx, |state, cx| {
-            assert_eq!(state.defaults.model_id.as_deref(), Some("gpt-5.5"));
-            state.run(
-                ProviderAction::SetDefault {
-                    provider: "chatgpt_codex".into(),
-                    model: Some("bad-model".into()),
-                },
-                cx,
-            );
+        providers.update(cx, |state, cx| {
+            assert_eq!(state.defaults().model_id.as_deref(), Some("gpt-5.5"));
+            state.set_default("chatgpt_codex".into(), Some("bad-model".into()), cx);
         });
-        let AgentCommand::Providers(request) = requests.try_recv().unwrap() else {
+        cx.run_until_parked();
+        let Command::Providers(request) = requests.try_recv().unwrap() else {
             panic!()
         };
         request
@@ -663,9 +539,9 @@ mod tests {
             .send_blocking(Err("Cannot save model".into()))
             .unwrap();
         cx.run_until_parked();
-        models.read_with(cx, |state, _| {
-            assert_eq!(state.defaults.model_id.as_deref(), Some("gpt-5.5"));
-            assert!(state.error.is_some());
+        providers.read_with(cx, |state, _| {
+            assert_eq!(state.defaults().model_id.as_deref(), Some("gpt-5.5"));
+            assert!(state.error().is_some());
         });
     }
 }

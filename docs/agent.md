@@ -13,8 +13,8 @@ just run
 
 No server, port or secret key. Wings needs the `goose` binary on `PATH` (the
 devShell provides it) and a provider configured in Goose. A packaged build will
-point `AcpAgent` at the bundled binary instead — see `agent()` in
-`src/client.rs`.
+point `AcpAgent` at the bundled binary instead — see `agent_config()` in
+`src/general/acp.rs`.
 
 ## What happens on first message
 
@@ -39,13 +39,15 @@ cleaned up with the connection.
 
 The native Settings dialog opens with Ctrl+, (Cmd+, on macOS) while idle.
 Appearance changes light/dark mode and font size for the current run without
-starting the agent. The Models page is a placeholder, not an authentication UI.
+starting the agent. Models lists Goose's providers and edits subscription or
+API-key setup and the default provider/model; a missing or partial model setup
+only affects the next chat.
 
-Not implemented: persisted appearance settings, editing the agent's provider/model,
-config-option/model selection, multiple simultaneous sessions, recent-session
-persistence, and choosing a different agent. Disconnection preserves the
-transcript, clears the session, and reports unknown turn status; the next
-message opens a new session and never replays the old prompt.
+Not implemented: persisted appearance settings, config-option selection, multiple
+simultaneous sessions, recent-session persistence, and choosing a different
+agent. Disconnection preserves the transcript, clears the session, and reports
+unknown turn status; the next message opens a new session and never replays the
+old prompt.
 
 ## Validation
 
@@ -53,10 +55,9 @@ message opens a new session and never replays the old prompt.
 never call a model. UI integration tests cover lazy start, first-message
 session creation, restoring a draft when the agent cannot start, reconnecting
 after a dropped connection, composer submission, busy-turn input preservation,
-Stop cancellation, permission answers and queues, picker listing and
-pointer/keyboard load, failed versus successful history loads, dismissing an
-overlay without cancelling the turn, retained row identity and tail-follow
-pausing.
+Stop cancellation, permission answers and queues, failed versus successful
+history loads, dismissing an overlay without cancelling the turn, retained row
+identity and tail-follow pausing.
 
 These spawn the real `goose acp` binary and are ignored by default:
 

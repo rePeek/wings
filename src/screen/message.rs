@@ -1,4 +1,4 @@
-use crate::conversation::{Row, RowKind, ToolCard};
+use crate::chat::{Row, RowKind, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,

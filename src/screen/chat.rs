@@ -1,6 +1,6 @@
 use super::message::{self, MessageView};
-use crate::conversation::Row;
-use crate::session::SessionState;
+use crate::chat::{Chat, ChatEffect, Row};
+use crate::general::session::SessionState;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
@@ -13,14 +13,7 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, rc::Rc};
 
-/// Raised by the conversation UI; the app turns it into agent commands.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ChatEvent {
-    Send(String),
-    Cancel,
-}
-
-/// Business state supplied by the controller; presentation is derived here.
+/// Business state supplied by Chat; presentation is derived here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChatState {
     pub(crate) state: SessionState,
@@ -28,19 +21,20 @@ pub(crate) struct ChatState {
     pub(crate) error: Option<SharedString>,
 }
 
-/// Conversation screen: transcript list plus composer. It never talks to the agent.
+/// Conversation screen: transcript list plus composer. It observes [`Chat`] and
+/// never talks to the agent or the ACP channel directly.
 pub(crate) struct ChatScreen {
+    chat: Entity<Chat>,
     input: Entity<TextareaState>,
     rows: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
     state: ChatState,
     _input: Subscription,
+    _chat: Subscription,
 }
 
-impl EventEmitter<ChatEvent> for ChatScreen {}
-
 impl ChatScreen {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Ask anything…")
@@ -48,12 +42,14 @@ impl ChatScreen {
                 .auto_grow(1, 8)
         });
         input.read(cx).focus_handle(cx).focus(window, cx);
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, _window, cx| {
+        let input_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(cx);
+                this.submit(window, cx);
             }
         });
+        let chat_subscription = cx.observe(&chat, |this, _, cx| this.sync_from_chat(cx));
         Self {
+            chat,
             input,
             rows: Rc::new(Vec::new()),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
@@ -62,8 +58,24 @@ impl ChatScreen {
                 has_session: false,
                 error: None,
             },
-            _input: subscription,
+            _input: input_subscription,
+            _chat: chat_subscription,
         }
+    }
+
+    fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
+        let (rows, state) = {
+            let chat = self.chat.read(cx);
+            let rows = chat.conversation().rows.clone();
+            let state = ChatState {
+                state: chat.state(),
+                has_session: chat.id().is_some(),
+                error: chat.error().map(Into::into),
+            };
+            (rows, state)
+        };
+        self.sync(&rows, cx);
+        self.set_state(state, cx);
     }
 
     pub(crate) fn set_state(&mut self, state: ChatState, cx: &mut Context<Self>) {
@@ -111,21 +123,47 @@ impl ChatScreen {
         self.set_input(&restored, window, cx);
     }
 
+    pub(crate) fn apply_draft(
+        &mut self,
+        effects: Vec<ChatEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects {
+            match effect {
+                ChatEffect::ClearDraft => self.clear_input(window, cx),
+                ChatEffect::RestoreDraft(text) => self.restore_draft(text, window, cx),
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn draft(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
-    /// Reports the draft; the app clears it once it accepts the prompt.
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        if !self.state.state.is_ready() {
+    /// Accepts the draft; Chat clears it once it accepts the prompt.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat.read(cx).state().is_ready() {
             return;
         }
         let text = self.input.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
-        cx.emit(ChatEvent::Send(text));
+        let effects = self.chat.update(cx, |chat, cx| {
+            let effects = chat.send(text);
+            cx.notify();
+            effects
+        });
+        self.apply_draft(effects, window, cx);
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| {
+            chat.cancel();
+            cx.notify();
+        });
     }
 
     /// Reuses row entities by display ID and keeps only changed rows measured again.
@@ -172,6 +210,7 @@ impl ChatScreen {
         });
         cx.notify();
     }
+
     fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rows.is_empty() {
             return div()
@@ -204,14 +243,14 @@ impl ChatScreen {
                 .icon(IconName::Square)
                 .accessibility_label("Stop generating")
                 .tooltip("Stop")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Cancel)))
+                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
         } else {
             Button::new("submit")
                 .icon(IconName::ArrowUp)
                 .accessibility_label("Send message")
                 .tooltip("Send")
                 .disabled(!self.state.state.is_ready())
-                .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
         div().w_full().flex().justify_center().child(
             div()
@@ -249,29 +288,33 @@ impl Render for ChatScreen {
             .child(self.render_composer(cx))
     }
 }
+
 #[cfg(test)]
 mod tests {
-    use super::{ChatEvent, ChatScreen};
-    use crate::conversation::{Row, RowKind};
+    use super::{ChatScreen, ChatState};
+    use crate::chat::{Chat, Row, RowKind};
+    use crate::general::acp::{Backend, Command};
+    use crate::general::session::SessionState;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
+    fn chat_entity(cx: &mut TestAppContext) -> Entity<Chat> {
+        let (tx, _rx) = async_channel::unbounded();
+        cx.new(|_| Chat::new(Backend::from_sender(tx)))
+    }
+
     #[gpui_kit::test]
     fn session_state_controls_hints_and_submission(cx: &mut TestAppContext) {
-        use crate::session::SessionState;
         cx.update(gpui_kit::init);
-        let (_, chat) = cx.update(|cx| {
+        let chat = chat_entity(cx);
+        let (_, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| ChatScreen::new(window, cx))
+                cx.new(|cx| ChatScreen::new(chat, window, cx))
             })
             .unwrap()
         });
         cx.update(|cx| {
-            let events = std::rc::Rc::new(std::cell::Cell::new(0));
-            let count = events.clone();
-            let _subscription =
-                cx.subscribe(&chat, move |_, _: &ChatEvent, _| count.set(count.get() + 1));
-            chat.update(cx, |chat, cx| {
+            screen.update(cx, |screen, cx| {
                 for (state, hint) in [
                     (SessionState::CreatingSession, "Starting the agent…"),
                     (SessionState::LoadingSession, "Loading the session…"),
@@ -281,39 +324,35 @@ mod tests {
                         "Disconnected · press Enter to reconnect",
                     ),
                 ] {
-                    chat.set_state(
-                        super::ChatState {
+                    screen.set_state(
+                        ChatState {
                             state,
                             has_session: false,
                             error: None,
                         },
                         cx,
                     );
-                    assert_eq!(chat.hint(), Some(hint));
-                    if state != SessionState::Disconnected {
-                        chat.submit(cx);
-                    }
+                    assert_eq!(screen.hint(), Some(hint));
                 }
-                chat.set_state(
-                    super::ChatState {
+                screen.set_state(
+                    ChatState {
                         state: SessionState::Idle,
                         has_session: false,
                         error: None,
                     },
                     cx,
                 );
-                assert_eq!(chat.hint(), Some("Ask anything to start a session"));
-                chat.set_state(
-                    super::ChatState {
+                assert_eq!(screen.hint(), Some("Ask anything to start a session"));
+                screen.set_state(
+                    ChatState {
                         state: SessionState::Idle,
                         has_session: true,
                         error: None,
                     },
                     cx,
                 );
-                assert_eq!(chat.hint(), None);
+                assert_eq!(screen.hint(), None);
             });
-            assert_eq!(events.get(), 0);
         });
     }
 
@@ -330,68 +369,70 @@ mod tests {
     #[gpui_kit::test]
     fn transcript_updates_keep_row_identity_and_switch_removes_old_rows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (handle, chat) = cx.update(|cx| {
+        let chat = chat_entity(cx);
+        let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| ChatScreen::new(window, cx))
+                cx.new(|cx| ChatScreen::new(chat, window, cx))
             })
             .unwrap()
         });
-        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&rows(100, "session-a"), cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&rows(100, "session-a"), cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
 
-        let first = cx.update(|cx| first_row(&chat, cx));
+        let first = cx.update(|cx| first_row(&screen, cx));
         let mut updated = rows(100, "session-a");
         updated[0].text.push_str(" streamed update");
-        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&updated, cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&updated, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_eq!(cx.update(|cx| first_row(&chat, cx)), first);
+        assert_eq!(cx.update(|cx| first_row(&screen, cx)), first);
         assert!(
             cx.update(|cx| first.read(cx).row.text.clone())
-                .ends_with("streamed update")
+                .ends_with(" streamed update")
         );
 
-        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&rows(1, "session-b"), cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&rows(1, "session-b"), cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_ne!(cx.update(|cx| first_row(&chat, cx)), first);
+        assert_ne!(cx.update(|cx| first_row(&screen, cx)), first);
     }
 
-    fn first_row(chat: &Entity<ChatScreen>, cx: &gpui_kit::App) -> Entity<super::MessageView> {
-        chat.read(cx).rows[0].clone()
+    fn first_row(screen: &Entity<ChatScreen>, cx: &gpui_kit::App) -> Entity<super::MessageView> {
+        screen.read(cx).rows[0].clone()
     }
 
     #[gpui_kit::test]
     fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (handle, chat) = cx.update(|cx| {
+        let chat = chat_entity(cx);
+        let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| ChatScreen::new(window, cx))
+                cx.new(|cx| ChatScreen::new(chat, window, cx))
             })
             .unwrap()
         });
-        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&rows(60, "session-a"), cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&rows(60, "session-a"), cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert!(cx.update(|cx| chat.read(cx).scroll.read(cx).is_following_tail()));
+        assert!(cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
 
         let mut streamed = rows(60, "session-a");
         streamed.last_mut().unwrap().text.push_str(" stream");
-        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&streamed, cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&streamed, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert!(cx.update(|cx| chat.read(cx).scroll.read(cx).is_following_tail()));
+        assert!(cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
 
         cx.update(|cx| {
-            chat.read(cx).scroll.clone().update(cx, |scroll, cx| {
+            screen.read(cx).scroll.clone().update(cx, |scroll, cx| {
                 scroll.scroll_to_item(5, cx);
             });
         });
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert!(!cx.update(|cx| chat.read(cx).scroll.read(cx).is_following_tail()));
-        let reading = cx.update(|cx| chat.read(cx).scroll.read(cx).logical_scroll_top().item_ix);
+        assert!(!cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
+        let reading = cx.update(|cx| screen.read(cx).scroll.read(cx).logical_scroll_top().item_ix);
 
         let mut more = streamed.clone();
         more.push(Row {
@@ -399,40 +440,30 @@ mod tests {
             kind: RowKind::Answer,
             text: "more output".into(),
         });
-        cx.update(|cx| chat.update(cx, |chat, cx| chat.sync(&more, cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&more, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(
-            cx.update(|cx| chat.read(cx).scroll.read(cx).logical_scroll_top().item_ix),
+            cx.update(|cx| screen.read(cx).scroll.read(cx).logical_scroll_top().item_ix),
             reading,
             "reading position must survive streaming output"
         );
     }
 
     #[gpui_kit::test]
-    fn submitting_emits_the_draft_and_leaves_clearing_to_the_owner(cx: &mut TestAppContext) {
+    fn submitting_sends_through_chat_and_clears_the_accepted_draft(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (handle, chat) = cx.update(|cx| {
+        let (tx, commands) = async_channel::unbounded();
+        let chat = cx.new(|_| Chat::new(Backend::from_sender(tx)));
+        // A session already exists, so sending emits a Prompt immediately.
+        chat.update(cx, |chat, _cx| {
+            chat.receive(crate::general::acp::BackendEvent::Loaded("session".into()));
+        });
+        let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| ChatScreen::new(window, cx))
+                cx.new(|cx| ChatScreen::new(chat, window, cx))
             })
             .unwrap()
-        });
-        cx.update(|cx| {
-            chat.update(cx, |chat, cx| {
-                chat.set_state(
-                    crate::screen::chat::ChatState {
-                        state: crate::session::SessionState::Idle,
-                        has_session: true,
-                        error: None,
-                    },
-                    cx,
-                )
-            });
-            cx.subscribe(&chat, |_, event: &ChatEvent, _| {
-                assert_eq!(event, &ChatEvent::Send("hello".into()));
-            })
-            .detach();
         });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -440,7 +471,13 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        // The screen reports intent only; the app clears the accepted draft.
-        cx.update(|cx| assert_eq!(chat.read(cx).draft(cx), "hello"));
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            Command::Prompt {
+                session: "session".into(),
+                text: "hello".into()
+            }
+        );
+        cx.update(|cx| assert_eq!(screen.read(cx).draft(cx), ""));
     }
 }
