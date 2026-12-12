@@ -375,6 +375,7 @@ mod tests {
     use super::{ChatScreen, ChatState};
     use crate::chat::Chat;
     use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent};
+    use crate::general::permission::Permissions;
     use crate::general::session::{
         Message, MessageContent, MessageId, Role, SessionState, Sessions,
     };
@@ -385,7 +386,8 @@ mod tests {
     fn chat_entity(cx: &mut TestAppContext) -> Entity<Chat> {
         let (tx, _rx) = async_channel::unbounded();
         let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
-        cx.new(|cx| Chat::new(sessions, cx))
+        let permissions = cx.new(|_| Permissions::new());
+        cx.new(|cx| Chat::new(sessions, permissions, cx))
     }
 
     #[gpui_kit::test]
@@ -557,7 +559,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let (tx, commands) = async_channel::unbounded();
         let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
-        let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
+        let permissions = cx.new(|_| Permissions::new());
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions, cx));
         // A session already exists, so sending emits a Prompt immediately.
         sessions.update(cx, |sessions, _| {
             sessions

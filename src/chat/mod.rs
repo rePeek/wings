@@ -4,6 +4,7 @@
 //! Chat owns no transcript and no ACP lifecycle. It selects a [`Session`] from
 //! the shared [`Sessions`] collection, and keeps only what is specific to chat.
 
+use crate::general::permission::Permissions;
 use crate::general::session::{Message, Session, SessionState, Sessions, SessionsEvent};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::*;
@@ -17,15 +18,21 @@ pub(crate) enum ChatEffect {
 
 pub(crate) struct Chat {
     sessions: Entity<Sessions>,
+    permissions: Entity<Permissions>,
     active: Option<Entity<Session>>,
     pending_prompt: Option<String>,
     _session: Option<Subscription>,
 }
 
 impl Chat {
-    pub(crate) fn new(sessions: Entity<Sessions>, _cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        sessions: Entity<Sessions>,
+        permissions: Entity<Permissions>,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             sessions,
+            permissions,
             active: None,
             pending_prompt: None,
             _session: None,
@@ -62,10 +69,17 @@ impl Chat {
         effects
     }
 
+    /// Stops the running turn. Every entry point goes through here, so the permission
+    /// queue for that session is dropped exactly once.
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.active.clone() {
-            session.update(cx, |session, cx| session.cancel(cx));
-        }
+        let Some(session) = self.active.clone() else {
+            return;
+        };
+        let id = session.read(cx).id().to_string();
+        session.update(cx, |session, cx| session.cancel(cx));
+        self.permissions.update(cx, |permissions, cx| {
+            permissions.cancel_for_session(&id, cx)
+        });
         cx.notify();
     }
 
@@ -198,6 +212,7 @@ mod tests {
     use crate::general::acp::{
         Backend, BackendEvent, Command, ConnectionEvent, RequestId, SessionEvent,
     };
+    use crate::general::permission::Permissions;
     use crate::general::session::{SessionState, Sessions};
     use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::{AppContext, Entity, TestAppContext};
@@ -212,7 +227,8 @@ mod tests {
         let (tx, commands) = async_channel::unbounded();
         let backend = Backend::from_sender(tx);
         let sessions = cx.new(|_| Sessions::new(backend));
-        let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
+        let permissions = cx.new(|_| Permissions::new());
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions, cx));
         Harness {
             sessions,
             chat,

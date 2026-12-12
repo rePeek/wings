@@ -144,6 +144,17 @@ impl RequestId {
     }
 }
 
+/// Identifies one permission request, so a stale dialog cannot answer a newer one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PermissionId(u64);
+
+impl PermissionId {
+    fn next() -> Self {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+}
+
 /// Identifies one prompt turn. Turns are numbered per connection, not per session:
 /// a session entity can be reused or rebuilt, and a turn id must never repeat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -692,6 +703,7 @@ async fn connect(
                 let (reply, response) = oneshot::channel();
                 permissions
                     .send(BackendEvent::Permission(Box::new(PendingPermission {
+                        id: PermissionId::next(),
                         request,
                         reply,
                     })))
@@ -895,11 +907,16 @@ async fn dispatch(
 
 /// Owns the SDK permission request and its reply channel.
 pub(crate) struct PendingPermission {
+    id: PermissionId,
     request: RequestPermissionRequest,
     reply: oneshot::Sender<RequestPermissionResponse>,
 }
 
 impl PendingPermission {
+    pub(crate) fn id(&self) -> PermissionId {
+        self.id
+    }
+
     pub(crate) fn session(&self) -> &str {
         self.request.session_id.0.as_ref()
     }
@@ -998,7 +1015,11 @@ pub(crate) mod fixtures {
         );
         let (reply, response) = oneshot::channel();
         (
-            BackendEvent::Permission(Box::new(PendingPermission { request, reply })),
+            BackendEvent::Permission(Box::new(PendingPermission {
+                id: PermissionId::next(),
+                request,
+                reply,
+            })),
             PermissionReply(response),
         )
     }

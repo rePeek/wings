@@ -3,7 +3,9 @@ use super::permission::{PermissionDialog, PermissionEvent};
 use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
 use crate::chat::{Chat, ChatEffect};
-use crate::general::acp::{Backend, BackendEvent, BackendEvents, ConnectionEvent, ProviderEvent};
+use crate::general::acp::{
+    Backend, BackendEvent, BackendEvents, ConnectionEvent, PermissionId, ProviderEvent,
+};
 use crate::general::config::Config;
 use crate::general::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use crate::general::permission::Permissions;
@@ -24,6 +26,8 @@ pub(crate) struct MainScreen {
     chat_screen: Entity<ChatScreen>,
     settings: Option<Entity<SettingsScreen>>,
     permission: Option<Entity<PermissionDialog>>,
+    /// The request the open dialog belongs to, so a stale answer is ignored.
+    permission_id: Option<PermissionId>,
     permission_subscription: Option<Subscription>,
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
@@ -48,7 +52,7 @@ impl MainScreen {
         config.update(cx, |config, cx| config.apply(window, cx));
         let permissions = cx.new(|_| Permissions::new());
         let providers = cx.new(|_| Providers::new(backend.clone()));
-        let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
+        let chat = cx.new(|cx| Chat::new(sessions.clone(), permissions.clone(), cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
         let quit = cx.on_app_quit(move |this: &mut Self, _| {
@@ -87,6 +91,7 @@ impl MainScreen {
             chat_screen,
             settings: None,
             permission: None,
+            permission_id: None,
             permission_subscription: None,
             picker: None,
             picker_subscription: None,
@@ -200,6 +205,7 @@ impl MainScreen {
         };
         let description = permission.description();
         let options = permission.options();
+        let request_id = permission.id();
         self.close_settings(window, cx);
         let dialog = cx.new(|_| PermissionDialog::new(description.into(), options));
         self.permission_subscription =
@@ -218,10 +224,12 @@ impl MainScreen {
                 owner.update(cx, |this, cx| this.resolve_permission(None, window, cx));
             }
         });
+        self.permission_id = Some(request_id);
         self.permission = Some(dialog);
     }
 
     fn close_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.permission_id = None;
         if self.permission.take().is_some() {
             self.permission_subscription = None;
             window.close_dialog(cx);
@@ -234,8 +242,10 @@ impl MainScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.permissions
-            .update(cx, |permissions, cx| permissions.resolve(selection, cx));
+        if let Some(id) = self.permission_id.take() {
+            self.permissions
+                .update(cx, |permissions, cx| permissions.resolve(id, selection, cx));
+        }
         self.close_permission(window, cx);
         self.show_next_permission(window, cx);
     }
@@ -302,9 +312,9 @@ impl MainScreen {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Chat clears this session's permission requests, so Escape and the
+        // composer's Stop do exactly the same thing.
         self.chat.update(cx, |chat, cx| chat.cancel(cx));
-        self.permissions
-            .update(cx, |permissions, cx| permissions.clear(cx));
         self.sync_permission(window, cx);
     }
 
