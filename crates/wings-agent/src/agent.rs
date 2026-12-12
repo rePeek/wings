@@ -420,9 +420,9 @@ impl Drop for Lifetime {
     }
 }
 
-/// What the runtime has to do after a state transition.
+/// One ACP request the runtime has to send after a state transition.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Action {
+pub(crate) enum Request {
     CreateSession {
         provider: Option<String>,
     },
@@ -449,7 +449,9 @@ pub(crate) enum Action {
 #[derive(Debug, Default)]
 pub(crate) struct Transition {
     pub(crate) events: Vec<AgentEvent>,
-    pub(crate) actions: Vec<Action>,
+    /// The request to send, if this transition has one. A transition never has
+    /// more than one: they happen one at a time by construction.
+    pub(crate) request: Option<Request>,
     /// A prompt that never left, and why. Published in the snapshot, so the
     /// caller keeps the text even if it misses the event stream.
     pub(crate) rejection: Option<PromptRejection>,
@@ -461,8 +463,8 @@ impl Transition {
         self
     }
 
-    pub(crate) fn action(mut self, action: Action) -> Self {
-        self.actions.push(action);
+    pub(crate) fn request(mut self, request: Request) -> Self {
+        self.request = Some(request);
         self
     }
 
@@ -473,7 +475,9 @@ impl Transition {
 
     pub(crate) fn merge(&mut self, other: Transition) {
         self.events.extend(other.events);
-        self.actions.extend(other.actions);
+        if other.request.is_some() {
+            self.request = other.request;
+        }
         if other.rejection.is_some() {
             self.rejection = other.rejection;
         }
@@ -688,7 +692,7 @@ impl AgentState {
     }
 
     /// Applies the next step of the model configuration, emitting the events and
-    /// actions that follow. Which steps exist is decided by the options Goose
+    /// request that follows. Which steps exist is decided by the options Goose
     /// reported.
     fn configure(&mut self) -> Transition {
         let mut transition = Transition::default();
@@ -725,7 +729,7 @@ impl AgentState {
                 continue;
             }
             transition.merge(self.status_transition(AgentStatus::Configuring));
-            transition = transition.action(Action::SetConfigOption {
+            transition = transition.request(Request::SetConfigOption {
                 session,
                 config_id: step.id.to_owned(),
                 value: SessionConfigOptionValue::value_id(step.value),
@@ -846,7 +850,7 @@ impl AgentState {
             SessionConfigOptionValue::value_id(value)
         };
         let mut transition = self.status_transition(AgentStatus::Configuring);
-        transition = transition.action(Action::SetConfigOption {
+        transition = transition.request(Request::SetConfigOption {
             session,
             config_id,
             value,
@@ -903,7 +907,7 @@ impl AgentState {
         let Some(session) = self.session_id.clone() else {
             return Err(AgentError::new("the agent has no session yet"));
         };
-        let mut transition = Transition::default().action(Action::Cancel { session });
+        let mut transition = Transition::default().request(Request::Cancel { session });
         transition.merge(self.status_transition(AgentStatus::Cancelling));
         Ok(transition)
     }
@@ -966,9 +970,9 @@ impl AgentState {
 
     /// The runtime could not send what this state asked for, so the prompt never
     /// left and the caller keeps it.
-    pub(crate) fn send_failed(&mut self, action: &Action, error: AgentError) -> Transition {
-        match action {
-            Action::Prompt { .. } => {
+    pub(crate) fn send_failed(&mut self, request: &Request, error: AgentError) -> Transition {
+        match request {
+            Request::Prompt { .. } => {
                 self.error = Some(error.clone());
                 let prompt = self.in_flight_prompt.take();
                 let mut transition = self.status_transition(AgentStatus::Disconnected);
@@ -977,8 +981,8 @@ impl AgentState {
                 }
                 transition
             }
-            Action::CreateSession { .. } | Action::LoadSession { .. } => self.refuse(error),
-            Action::SetConfigOption { .. } | Action::Cancel { .. } => {
+            Request::CreateSession { .. } | Request::LoadSession { .. } => self.refuse(error),
+            Request::SetConfigOption { .. } | Request::Cancel { .. } => {
                 self.error = Some(error);
                 self.pending_config.clear();
                 self.status_transition(AgentStatus::Disconnected)
@@ -988,8 +992,8 @@ impl AgentState {
 
     /// The runtime sent what this state asked for, so a prompt is now part of the
     /// transcript. A prompt that failed to send never appears there.
-    pub(crate) fn action_sent(&mut self, action: &Action) -> Transition {
-        let Action::Prompt { .. } = action else {
+    pub(crate) fn request_sent(&mut self, request: &Request) -> Transition {
+        let Request::Prompt { .. } = request else {
             return Transition::default();
         };
         let Some(prompt) = self.in_flight_prompt.take() else {
@@ -1013,7 +1017,7 @@ impl AgentState {
         self.active_turn = Some(turn);
         self.error = None;
         self.in_flight_prompt = Some(prompt.clone());
-        let mut transition = Transition::default().action(Action::Prompt {
+        let mut transition = Transition::default().request(Request::Prompt {
             session,
             turn,
             content: prompt.content().to_vec(),
@@ -1038,7 +1042,7 @@ impl AgentState {
         self.pending_prompt = Some(prompt);
         let provider = self.requested.provider().map(str::to_owned);
         let mut transition = self.status_transition(AgentStatus::Creating);
-        transition = transition.action(Action::CreateSession { provider });
+        transition = transition.request(Request::CreateSession { provider });
         Ok(transition)
     }
 
@@ -1048,7 +1052,7 @@ impl AgentState {
         };
         self.pending_prompt = Some(prompt);
         let mut transition = self.status_transition(AgentStatus::Loading);
-        transition = transition.action(Action::LoadSession { session });
+        transition = transition.request(Request::LoadSession { session });
         Ok(transition)
     }
 
@@ -1066,7 +1070,7 @@ impl AgentState {
         }
         self.pending_config = steps(&self.requested);
         let mut transition = self.status_transition(AgentStatus::Loading);
-        transition = transition.action(Action::LoadSession { session });
+        transition = transition.request(Request::LoadSession { session });
         transition
     }
 
@@ -1191,7 +1195,7 @@ impl AgentEntry {
 
     /// Publishes what a transition produced: the state first, then the events, so
     /// a subscriber that reacts to an event already reads the state it describes.
-    /// Actions are sent by the runtime.
+    /// The request is sent by the runtime.
     pub(crate) fn publish(&self, transition: &Transition) {
         self.snapshot.send_replace(self.state.snapshot());
         for event in &transition.events {

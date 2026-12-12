@@ -16,7 +16,7 @@
 //! until the client is shut down, or until the last [`AgentClient`] is dropped.
 
 use crate::acp::{Connection, Notice, PermissionId, TurnId};
-use crate::agent::{Action, Agent, AgentEntry, AgentError, AgentId, Transition};
+use crate::agent::{Agent, AgentEntry, AgentError, AgentId, Request, Transition};
 use crate::model::ModelConfig;
 use crate::permission::{PermissionQueue, Permissions};
 use crate::prompt::Prompt;
@@ -680,7 +680,7 @@ impl AgentRuntime {
                 transcript: Transcript::new(),
             },
         );
-        let transition = Transition::default().action(Action::LoadSession { session });
+        let transition = Transition::default().request(Request::LoadSession { session });
         self.advance(id, transition, outcomes).await;
         Ok(handle)
     }
@@ -909,8 +909,10 @@ impl AgentRuntime {
         }
     }
 
-    /// Publishes what a transition produced and sends the actions after it, so a
-    /// subscriber reacting to an event already sees the new state.
+    /// Publishes what a transition produced and sends the request after it, so a
+    /// subscriber reacting to an event already sees the new state. A transition
+    /// carries at most one request, and what that request causes is another
+    /// transition — so this is a loop, not a queue.
     async fn advance(
         &mut self,
         agent: AgentId,
@@ -921,24 +923,17 @@ impl AgentRuntime {
             if let Some(entry) = self.agents.get(&agent) {
                 entry.publish(&transition);
             }
-            if transition.actions.is_empty() {
+            let Some(request) = transition.request.take() else {
                 return;
-            }
-            let mut follow = Transition::default();
-            for action in std::mem::take(&mut transition.actions) {
-                let result = self.perform(agent, &action, outcomes);
-                let Some(entry) = self.agents.get_mut(&agent) else {
-                    return;
-                };
-                match result {
-                    Ok(()) => follow.merge(entry.state.action_sent(&action)),
-                    Err(error) => follow.merge(entry.state.send_failed(&action, error)),
-                }
-            }
-            if follow.events.is_empty() && follow.actions.is_empty() && follow.rejection.is_none() {
+            };
+            let result = self.perform(agent, &request, outcomes);
+            let Some(entry) = self.agents.get_mut(&agent) else {
                 return;
-            }
-            transition = follow;
+            };
+            transition = match result {
+                Ok(()) => entry.state.request_sent(&request),
+                Err(error) => entry.state.send_failed(&request, error),
+            };
         }
     }
 
@@ -946,7 +941,7 @@ impl AgentRuntime {
     fn perform(
         &mut self,
         agent: AgentId,
-        action: &Action,
+        request: &Request,
         outcomes: &async_channel::Sender<Outcome>,
     ) -> Result<(), AgentError> {
         let Some(live) = self.connection.as_ref() else {
@@ -954,8 +949,8 @@ impl AgentRuntime {
         };
         let to = live.to().clone();
         let outcomes = outcomes.clone();
-        match action {
-            Action::CreateSession { provider } => {
+        match request {
+            Request::CreateSession { provider } => {
                 // One create per agent: a second prompt while the first session is
                 // still being made waits for it instead of starting another.
                 if self.loading.values().any(|loading| loading.agent == agent) {
@@ -979,7 +974,7 @@ impl AgentRuntime {
                 });
                 Ok(())
             }
-            Action::LoadSession { session } => {
+            Request::LoadSession { session } => {
                 let supported = live.supports_load();
                 let dir = self
                     .dirs
@@ -1026,7 +1021,7 @@ impl AgentRuntime {
                 });
                 Ok(())
             }
-            Action::Prompt {
+            Request::Prompt {
                 session,
                 turn,
                 content,
@@ -1045,7 +1040,7 @@ impl AgentRuntime {
                 });
                 Ok(())
             }
-            Action::SetConfigOption {
+            Request::SetConfigOption {
                 session,
                 config_id,
                 value,
@@ -1068,7 +1063,7 @@ impl AgentRuntime {
                 });
                 Ok(())
             }
-            Action::Cancel { session } => to
+            Request::Cancel { session } => to
                 .send_notification(CancelNotification::new(session.clone()))
                 .map_err(AgentError::from_any),
         }

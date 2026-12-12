@@ -373,3 +373,9 @@ itself, and reads the typed responses. Results it cannot wait for are tagged wit
 the agent or session they belong to, which is the only correlation the crate
 needs. The provider extension methods and the permission queue stayed, because
 neither is protocol plumbing.
+
+A transition carries events, a rejection, and **at most one** ACP request. That
+invariant is what lets the actor's loop be a loop instead of a queue: publish the
+state, send the one request, and what that request causes is the next transition.
+The old `Vec<Action>` and its merge could express a sequence no transition ever
+produced.
