@@ -11,10 +11,11 @@ just agent-configure    # once, if this machine has never run Goose
 just run
 ```
 
-No server, port or secret key. Wings needs the `goose` binary on `PATH` (the
-devShell provides it) and a provider configured in Goose. A packaged build will
-point `AcpAgent` at the bundled binary instead — see `agent_config()` in
-`src/general/acp.rs`.
+No server, port or secret key. Wings needs the `goose` binary on `PATH` (the devShell provides it) and a provider
+configured in Goose. A packaged build will point `AcpAgent` at the bundled binary
+instead — see `agent_config()` in `src/general/acp.rs`. Goose keeps its state in
+the platform data directory; a checkout that already has `.wings/goose` keeps
+using it, and `WINGS_GOOSE_ROOT` overrides both.
 
 ## What happens on first message
 
@@ -29,7 +30,8 @@ reconnects by itself.
 
 Initialize, new session, prompt, cancel, text/reasoning chunks, tool cards,
 permission approval/decline through a dialog, session list through `session/list`
-(if advertised) and load by session ID. Prompt execution does not block
+(if advertised), load by session ID from the picker, and the agent's per-session
+config options (model, thinking effort) as state. Prompt execution does not block
 receiving Cancel or permission choices; a rejected command reports an error
 without dropping the connection.
 
@@ -43,20 +45,20 @@ starting the agent. Models lists Goose's providers and edits subscription or
 API-key setup and the default provider/model; a missing or partial model setup
 only affects the next chat.
 
-Not implemented: persisted appearance settings, config-option selection, multiple
-simultaneous sessions, recent-session persistence, and choosing a different
-agent. Disconnection preserves the transcript, clears the session, and reports
+Not implemented: a config-option picker, renaming or deleting stored sessions,
+multiple simultaneous sessions, and choosing a different agent. Disconnection preserves the transcript, clears the session, and reports
 unknown turn status; the next message opens a new session and never replays the
 old prompt.
 
 ## Validation
 
 `just fmt-check`, `just check`, `just lint`, `just test` never spawn an agent and
-never call a model. UI integration tests cover lazy start, first-message
-session creation, restoring a draft when the agent cannot start, reconnecting
-after a dropped connection, composer submission, busy-turn input preservation,
-Stop cancellation, permission answers and queues, failed versus successful
-history loads, dismissing an overlay without cancelling the turn, retained row
+never call a model. UI integration tests cover lazy start, first-message session
+creation, restoring a draft when the agent cannot start, reconnecting after a
+dropped connection, composer submission, busy-turn input preservation, Stop
+cancellation, permission answers and queues, failed versus successful history
+loads, listing and reopening a stored session, stale turn and stale create
+results, dismissing an overlay without cancelling the turn, retained message
 identity and tail-follow pausing.
 
 These spawn the real `goose acp` binary and are ignored by default:

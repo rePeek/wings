@@ -12,8 +12,8 @@ ECS, web runtime or custom runtime layer is involved.
 | Layer | Owns | Must not own |
 | --- | --- | --- |
 | `general/acp.rs` | Agent communication | UI, transcripts, dialogs |
-| `general/session/` | Sessions, transcripts, permissions | Chat-specific behavior |
-| `general/` | Providers, keys, theme | Chat or other business logic |
+| `general/session/` | Sessions, transcripts, turn state | Chat-specific behavior |
+| `general/` | Providers, permissions, config, keys, theme | Chat or other business logic |
 | `chat/` | Which session to show, the first prompt, drafts | ACP calls, layout |
 | `screen/` | Drawing, user input | Connections, session lifecycle |
 
@@ -23,18 +23,29 @@ ECS, web runtime or custom runtime layer is involved.
   `Backend` handle, `BackendEvent`s, and the provider and device-code types the
   rest of the app uses.
 - `src/general/session/mod.rs`: `Sessions`, the collection Wings currently has
-  loaded plus the create/load requests Goose has not answered. `open()` creates a
-  `Session` entity only once Goose reports an id; history streamed during a load
-  is buffered here and committed only if the load succeeds. Which session is on
-  screen is not decided here.
+  loaded plus the create/load requests Goose has not answered. A `Session` entity
+  is created only once Goose reports an id, so a session's id is not optional;
+  history streamed during a load is buffered here and committed only if the load
+  succeeds. A create answer is matched by the request that asked for it, so a late
+  reply cannot open a session nobody wanted. Which session is on screen is not
+  decided here.
 - `src/general/session/session.rs`: one confirmed session. It owns the id, the
-  `Conversation`, the turn state, the error line and the permission queue, and
-  knows nothing about chats, drafts or scrolling.
-- `src/general/session/conversation.rs`: the display model. `Conversation` merges
-  streamed `SessionUpdate` chunks into readable `Row`s, so one answer is one row.
-  It holds no session ID, busy flag or persistence.
+  transcript, the turn state, the error line and the agent's session config
+  options. A prompt allocates a turn id and a late result for a replaced turn is
+  ignored. It knows nothing about chats, drafts or scrolling.
+- `src/general/session/conversation.rs`: the transcript. `Conversation` merges
+  streamed `SessionUpdate` chunks into `Message`s made of content blocks, so one
+  answer is one message however its prose, reasoning and tool calls interleave.
+  It hands the screen an `Rc`, so nothing is copied until something changes.
 - `src/general/provider.rs`: `Providers`, the model catalog, defaults, sign-in
   and API-key flows. Goose persists them; Wings only tracks what it has read.
+- `src/general/permission.rs`: the approval queue. One request is on screen, the
+  rest wait, and the ACP payload is its own identity: answering uses the session
+  id, tool-call id and reply channel the agent asked with.
+- `src/general/config.rs`: Wings' own settings, appearance only. Goose keeps
+  providers, models, credentials and history. The file lives in the platform data
+  directory (`WINGS_DATA_DIR` overrides it), and an unreadable file falls back to
+  defaults instead of failing startup.
 - `src/general/keys.rs`, `src/general/theme.rs`: action definitions and
   bindings; starting typography and light/dark switching.
 - `src/chat/mod.rs`: `Chat`, the chat business object. It holds the `Entity` of
@@ -42,8 +53,9 @@ ECS, web runtime or custom runtime layer is involved.
   draft effects its screen applies. It owns no transcript and no ACP lifecycle.
 - `src/screen/`: `main.rs` (`MainScreen`: window, overlays, backend events,
   shutdown), `chat.rs` (`ChatScreen`: virtualized transcript plus composer),
-  `message.rs` (`MessageView`), `permission.rs` (`PermissionDialog`) and
-  `settings/` (`SettingsScreen` with its Models and Appearance pages).
+  `message.rs` (`MessageView`, which folds each block on its own), `permission.rs`,
+  `picker.rs` (`SessionPicker`: stored sessions and New session) and `settings/`
+  (`SettingsScreen` with its Models and Appearance pages).
 
 `screen` does not speak ACP; `general/` imports neither `chat` nor `screen`;
 `chat` selects a session from `Sessions` and never draws. `MainScreen` is the only
@@ -65,17 +77,18 @@ banner. Tail following pauses as soon as the reader scrolls up, so streaming an
 answer never yanks away the passage being read; returning to the bottom resumes
 following.
 
-Two floating surfaces exist: the permission dialog and Settings. Both are built
-on the framework dialog layer, so they trap focus, dismiss with `Escape` and
-restore focus. Permission options are whatever the agent offered.
+Three floating surfaces exist: the permission dialog, Settings and the session
+picker. All are built on the framework dialog layer, so they trap focus, dismiss
+with `Escape` and restore focus. Permission options are whatever the agent
+offered, and the picker lists whatever sessions Goose reports.
 
-Keys: `Ctrl+N` new session, `Ctrl+,` settings (`Cmd+,` on macOS), `Enter` send,
-`Shift+Enter` newline, `Escape` dismiss the topmost overlay or cancel a running
-turn. Dismissing an overlay never cancels the turn.
+Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Ctrl+,` settings (`Cmd+,` on
+macOS), `Enter` send, `Shift+Enter` newline, `Escape` dismiss the topmost overlay
+or cancel a running turn. Dismissing an overlay never cancels the turn.
 
 Starting typography is applied once at startup: 16px prose, 14px interface text
 and code, 8px radii, following the system light/dark mode. Appearance settings
-change mode and prose size for the current run.
+change mode and prose size, and are remembered for the next run.
 
 ## State
 
@@ -96,9 +109,9 @@ are collected by `Sessions` and committed to a new `Session` entity when
 `session/load` succeeds. On failure the previous session and transcript stay
 intact and an error is shown.
 
-Permissions keep the SDK request and its one-shot reply in `Session`. Requests
-for a session that is no longer displayed are declined immediately, queued
-requests are shown one at a time, and closing or cancelling a dialog answers
+Permissions live in their own queue. `Sessions` accepts a request only for a
+session it still has loaded and declines the rest; the queue shows one at a time,
+and closing, cancelling a turn or losing the connection answers the rest as
 `Cancelled`.
 
 ## Transport and lifecycle
@@ -113,10 +126,10 @@ One background thread runs one Tokio runtime and the ACP client; two channels
 (`Command` inward, `BackendEvent` outward) plus a `closed` signal connect it to
 the GPUI thread, so the UI never awaits the agent. A single `Backend` handle is
 cloned to every owner, so more than one session or provider view still shares one
-Goose process. A failed command (a rejected load, an unsupported capability, a
-`session/new` the agent cannot satisfy) is reported as `BackendEvent::Error` and
-keeps the connection alive; only a transport failure ends the runtime and reports
-`Disconnected`.
+Goose process. A failed command (a rejected load, an unsupported capability, a `session/new` the
+agent cannot satisfy) is reported as a `BackendEvent::Session` failure and keeps
+the connection alive; only a transport failure ends the runtime and reports a
+`ConnectionEvent`.
 
 Quitting asks the agent to cancel a running turn, sends `Disconnect`, and caps
 the runtime shutdown at two seconds, so a lingering task cannot hang the window;
@@ -127,9 +140,9 @@ at the bundled binary.
 
 ## Deliberately absent
 
-Workspace, conversation tree, branches, agent pool, multiple concurrent turns,
-PTY/SSH, PDF/Markdown/Perf viewers, plugin system, command palette, JSON layout and
-configurable keybindings. Each one waits until the single-viewer experience is
+Workspace management, conversation tree, branches, agent pool, multiple concurrent
+turns, PTY/SSH, PDF/Markdown/Perf viewers, plugin system, command palette, JSON
+layout, custom runtime and configurable keybindings. Each one waits until the single-viewer experience is
 stable.
 
 See [agent.md](agent.md) for startup, limitations and validation.
