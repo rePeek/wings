@@ -31,7 +31,7 @@ reconnects by itself.
 Initialize, new session, prompt, cancel, text/reasoning chunks, tool cards,
 permission approval/decline through a dialog, session list through `session/list`
 (if advertised), load by session ID from the picker, and the agent's per-session
-config options (model, thinking effort) as state. Prompt execution does not block
+config options (model, thinking effort) in the composer. Prompt execution does not block
 receiving Cancel or permission choices; a rejected command reports an error
 without dropping the connection.
 
@@ -40,15 +40,16 @@ at two seconds so a lingering task cannot hang the window; the child process is
 cleaned up with the connection.
 
 The native Settings dialog opens with Ctrl+, (Cmd+, on macOS) while idle.
-Appearance changes light/dark mode and font size for the current run without
-starting the agent. Models lists Goose's providers and edits subscription or
+Appearance changes light/dark mode and font size without starting the agent, and
+is remembered for the next run. Models lists Goose's providers and edits subscription or
 API-key setup and the default provider/model; a missing or partial model setup
 only affects the next chat.
 
-Not implemented: a config-option picker, renaming or deleting stored sessions,
-multiple simultaneous sessions, and choosing a different agent. Disconnection preserves the transcript, clears the session, and reports
-unknown turn status; the next message opens a new session and never replays the
-old prompt.
+Not implemented: renaming or deleting stored sessions, searching sessions the
+agent has not listed yet, multiple simultaneous sessions, and choosing a
+different agent. A dropped connection keeps the session: the next message loads it
+again and never replays the lost prompt, because the agent may already have run
+part of it.
 
 ## Validation
 

@@ -71,7 +71,15 @@ opened. Prose is centered at a readable measure (820 px, `READING_WIDTH`), while
 the container still fills the window so future viewers can use the whole width.
 
 The composer is one surface with one action slot: it sends when idle and stops
-while generating. Transient state appears next to it — `Generating…` while a
+while generating, and shows `Stopping…` with the slot disabled until the agent
+confirms the turn ended.
+
+Above the input sit the session options the agent reported — model, thinking
+effort, anything else — as one control each, and nothing when the agent offers
+none. A choice is never applied optimistically: the agent's answer or its update
+notification replaces the list. The options come from the `session/new` and
+`session/load` responses as well as later updates, so a session is not blank
+until the agent says something. Transient state appears next to it — `Generating…` while a
 turn runs, and failures as a short line above the input instead of a global
 banner. Tail following pauses as soon as the reader scrolls up, so streaming an
 answer never yanks away the passage being read; returning to the bottom resumes
@@ -84,7 +92,11 @@ offered, and the picker lists whatever sessions Goose reports.
 
 Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Ctrl+,` settings (`Cmd+,` on
 macOS), `Enter` send, `Shift+Enter` newline, `Escape` dismiss the topmost overlay
-or cancel a running turn. Dismissing an overlay never cancels the turn.
+or cancel a running turn. Dismissing an overlay never cancels the turn. In the
+picker, `Up`/`Down` move the highlight and `Enter` opens the session, where the
+search field is one `Tab` away. In the
+picker, `Up`/`Down` move the highlight and `Enter` opens the session, where the
+search field is one `Tab` away.
 
 Starting typography is applied once at startup: 16px prose, 14px interface text
 and code, 8px radii, following the system light/dark mode. Appearance settings
@@ -93,11 +105,16 @@ change mode and prose size, and are remembered for the next run.
 ## State
 
 `SessionState` is the single connection/turn state: `Idle`, `Disconnected`,
-`CreatingSession`, `LoadingSession`, `Prompting`. Wings opens in `Idle` with no
-agent running; the first message moves to `CreatingSession`. A `Session` stores
-only `Idle`, `Prompting` or `Disconnected`; the two "not created yet" states are
-reported by `Sessions`, because no session entity exists while Goose is still
-creating or loading one.
+`CreatingSession`, `LoadingSession`, `Prompting`, `Cancelling`. Wings opens in
+`Idle` with no agent running; the first message moves to `CreatingSession`. A
+`Session` stores `Idle`, `Prompting`, `Cancelling` or `Disconnected`; the two "not
+created yet" states are reported by `Sessions`, because no session entity exists
+while Goose is still creating or loading one.
+
+Cancel is a state, not a notification: `Cancelling` blocks a second Cancel and a
+second prompt, and the session returns to `Idle` only when the agent confirms the
+turn with `Finished`. A failed Cancel reports the error and treats the session as
+disconnected instead of assuming the agent stopped.
 
 Screens hold only their own UI state (draft, scroll, fold, expanded provider)
 and act through the business objects they observe: `ChatScreen` observes
@@ -105,14 +122,21 @@ and act through the business objects they observe: `ChatScreen` observes
 applies draft effects and closes overlays.
 
 Loads buffer their history: notifications for a session that is still loading
-are collected by `Sessions` and committed to a new `Session` entity when
-`session/load` succeeds. On failure the previous session and transcript stay
-intact and an error is shown.
+are collected by `Sessions` and committed when `session/load` succeeds. Every
+answer is matched against the request that is outstanding — create and load
+alike — and a reload reuses the existing entity so every owner keeps the same
+handle. On failure the previous session and transcript stay intact.
+
+A dropped connection keeps the session id: the next prompt loads that session
+again rather than starting another one, because the agent may already have run
+part of the lost turn. If the load fails the draft comes back, and `Ctrl+N` opens
+a new session on purpose.
 
 Permissions live in their own queue. `Sessions` accepts a request only for a
-session it still has loaded and declines the rest; the queue shows one at a time,
-and closing, cancelling a turn or losing the connection answers the rest as
-`Cancelled`.
+session it still has loaded and declines the rest. Every request has a
+`PermissionId`, so a dialog that outlived its request cannot answer the one that
+replaced it. Cancelling a turn drops only that session's requests; losing the
+connection drops them all.
 
 ## Transport and lifecycle
 
@@ -122,9 +146,13 @@ Until then no process exists. The SDK owns launch, pipes, stderr capture and exi
 cleanup, so Wings has no transport, process manager or credentials of its own;
 there is no server, port or secret key.
 
+A listing failure comes back as a `SessionEvent::ListFailed` and is shown in the
+picker: a history query failing says nothing about the connection.
+
 One background thread runs one Tokio runtime and the ACP client; two channels
 (`Command` inward, `BackendEvent` outward) plus a `closed` signal connect it to
-the GPUI thread, so the UI never awaits the agent. A single `Backend` handle is
+the GPUI thread, so the UI never awaits the agent. Turns are numbered per
+connection, so a rebuilt session cannot repeat a turn id. A single `Backend` handle is
 cloned to every owner, so more than one session or provider view still shares one
 Goose process. A failed command (a rejected load, an unsupported capability, a `session/new` the
 agent cannot satisfy) is reported as a `BackendEvent::Session` failure and keeps
