@@ -2063,3 +2063,64 @@ mod tests {
         )));
     }
 }
+
+#[cfg(test)]
+mod closing_tests {
+    use crate::agent::AgentStatus;
+    use crate::agent::TurnOutcome;
+    use crate::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
+    use agent_client_protocol::schema::v1::{PromptResponse, SessionId, StopReason};
+
+    /// Releasing an agent while its session is being made must not leave the
+    /// session behind: the agent is gone, so the session is closed.
+    #[tokio::test]
+    async fn a_session_made_for_a_released_agent_is_closed() {
+        let agents = TestClient::start();
+        let agent = agents.create().await;
+        agents.prompt(&agent, "hello").await;
+        assert!(matches!(agents.next().await, Command::New { .. }));
+
+        // The business let go of the agent while Goose was making its session.
+        drop(agent);
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+
+        assert_eq!(
+            agents.next().await,
+            Command::Close(SessionId::new("one")),
+            "the session nobody owns is closed"
+        );
+    }
+
+    /// A turn that finished before the pipe closed stays finished when the
+    /// connection is lost a moment later: it is not reported as interrupted and
+    /// it is not counted twice.
+    #[tokio::test]
+    async fn a_turn_that_finished_before_the_drop_keeps_its_outcome() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        agents.prompt(&agent, "hello").await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Finished {
+                id: SessionId::new("one"),
+                result: Ok(PromptResponse::new(StopReason::EndTurn)),
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+
+        agents
+            .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.completed_turns(), 1, "the turn ended once");
+        assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Completed));
+    }
+}

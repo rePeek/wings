@@ -26,8 +26,8 @@ use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
     CancelNotification, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
     LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, SessionConfigOption, SessionId, SessionInfo, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    PromptResponse, SessionId, SessionInfo, SessionNotification, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -372,25 +372,19 @@ pub(crate) enum Mail {
 }
 
 /// What a request issued on the connection came back with.
+///
+/// The ACP responses are kept whole: the runtime reads the fields it needs from
+/// the response instead of unpacking it into a second set of success/failure
+/// variants.
 pub(crate) enum Outcome {
     Created {
         agent: AgentId,
-        session: SessionId,
-        options: Vec<SessionConfigOption>,
-    },
-    CreateFailed {
-        agent: AgentId,
-        error: AgentError,
+        result: Result<NewSessionResponse, Error>,
     },
     Loaded {
         agent: AgentId,
         session: SessionId,
-        options: Vec<SessionConfigOption>,
-    },
-    LoadFailed {
-        agent: AgentId,
-        session: SessionId,
-        error: AgentError,
+        result: Result<LoadSessionResponse, Error>,
     },
     TurnFinished {
         session: SessionId,
@@ -399,14 +393,10 @@ pub(crate) enum Outcome {
     },
     Options {
         session: SessionId,
-        options: Vec<SessionConfigOption>,
-    },
-    OptionsFailed {
-        session: SessionId,
-        error: String,
+        result: Result<SetSessionConfigOptionResponse, Error>,
     },
     Listed {
-        result: Result<Vec<SessionInfo>, String>,
+        result: Result<ListSessionsResponse, Error>,
     },
 }
 
@@ -471,6 +461,11 @@ impl AgentRuntime {
                     None => break,
                 },
                 _ = closed(closing) => {
+                    // What the connection already delivered still counts: let its
+                    // task finish, then read everything it queued before deciding
+                    // the connection is lost. A turn answered just before the pipe
+                    // closed is finished, not interrupted.
+                    self.settle_connection().await;
                     self.connection_lost(None).await;
                 }
             }
@@ -525,13 +520,15 @@ impl AgentRuntime {
                     return true;
                 };
                 let sent = supported.then(|| to.send_request(ListSessionsRequest::new()));
-                Self::await_outcome::<ListSessionsResponse>(sent, mail.clone(), |result| {
-                    Outcome::Listed {
-                        result: result
-                            .map(|response| response.sessions)
-                            .map_err(|error| error.to_string()),
-                    }
-                });
+                let registered =
+                    Self::await_outcome::<ListSessionsResponse>(sent, mail.clone(), |result| {
+                        Outcome::Listed { result }
+                    });
+                if registered.is_err() {
+                    // Nothing can be delivered any more; the connection is going.
+                    let _ = reply.send(Err(AgentError::new("the connection is gone")));
+                    return true;
+                }
                 let _ = reply.send(Ok(()));
             }
             ClientCommand::Providers { action, reply } => {
@@ -771,55 +768,81 @@ impl AgentRuntime {
 
     async fn on_outcome(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Created {
-                agent,
-                session,
-                options,
-            } => {
-                self.sessions.insert(session.clone(), agent);
-                self.dirs.insert(session.clone(), self.working_dir.clone());
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.bind(session, options),
-                    None => return,
-                };
-                self.advance(agent, transition).await;
-            }
-            Outcome::CreateFailed { agent, error } => {
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.abandon(error),
-                    None => return,
-                };
-                self.advance(agent, transition).await;
+            Outcome::Created { agent, result } => {
+                // The agent may have been released while its session was being
+                // made: the session it asked for is then nobody's, so it is
+                // closed rather than left behind as an index entry.
+                if !self.agents.contains_key(&agent) {
+                    if let Ok(response) = result {
+                        self.close_session(response.session_id);
+                    }
+                    return;
+                }
+                match result {
+                    Ok(response) => {
+                        let session = response.session_id;
+                        self.sessions.insert(session.clone(), agent);
+                        self.dirs.insert(session.clone(), self.working_dir.clone());
+                        let transition = self.agents.get_mut(&agent).map(|entry| {
+                            entry
+                                .state
+                                .bind(session, response.config_options.unwrap_or_default())
+                        });
+                        if let Some(transition) = transition {
+                            self.advance(agent, transition).await;
+                        }
+                    }
+                    Err(error) => {
+                        let transition = self
+                            .agents
+                            .get_mut(&agent)
+                            .map(|entry| entry.state.abandon(AgentError::from_any(error)));
+                        if let Some(transition) = transition {
+                            self.advance(agent, transition).await;
+                        }
+                    }
+                }
             }
             Outcome::Loaded {
                 agent,
                 session,
-                options,
+                result,
             } => {
+                // Only the load this agent is waiting for counts; a load whose
+                // agent was released is nobody's.
                 if self.loading.get(&session).map(|loading| loading.agent) != Some(agent) {
                     return;
                 }
                 let Some(loading) = self.loading.remove(&session) else {
                     return;
                 };
-                self.sessions.insert(session.clone(), agent);
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.restore(session, loading.transcript, options),
-                    None => return,
-                };
-                self.advance(agent, transition).await;
-            }
-            Outcome::LoadFailed {
-                agent,
-                session,
-                error,
-            } => {
-                self.loading.remove(&session);
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.abandon(error),
-                    None => return,
-                };
-                self.advance(agent, transition).await;
+                if !self.agents.contains_key(&agent) {
+                    return;
+                }
+                match result {
+                    Ok(response) => {
+                        self.sessions.insert(session.clone(), agent);
+                        let transition = self.agents.get_mut(&agent).map(|entry| {
+                            entry.state.restore(
+                                session,
+                                loading.transcript,
+                                response.config_options.unwrap_or_default(),
+                            )
+                        });
+                        if let Some(transition) = transition {
+                            self.advance(agent, transition).await;
+                        }
+                    }
+                    Err(error) => {
+                        let transition = self
+                            .agents
+                            .get_mut(&agent)
+                            .map(|entry| entry.state.abandon(AgentError::from_any(error)));
+                        if let Some(transition) = transition {
+                            self.advance(agent, transition).await;
+                        }
+                    }
+                }
             }
             Outcome::TurnFinished {
                 session,
@@ -842,41 +865,68 @@ impl AgentRuntime {
                 };
                 self.advance(agent, transition).await;
             }
-            Outcome::Options { session, options } => {
+            Outcome::Options { session, result } => {
                 let Some(agent) = self.sessions.get(&session).copied() else {
                     return;
                 };
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.set_config_options(options),
-                    None => return,
-                };
-                self.advance(agent, transition).await;
-            }
-            Outcome::OptionsFailed { session, error } => {
-                let Some(agent) = self.sessions.get(&session).copied() else {
-                    return;
-                };
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.config_failed(error),
-                    None => return,
+                let transition = match (self.agents.get_mut(&agent), result) {
+                    (Some(entry), Ok(response)) => {
+                        entry.state.set_config_options(response.config_options)
+                    }
+                    (Some(entry), Err(error)) => entry.state.config_failed(error.to_string()),
+                    (None, _) => return,
                 };
                 self.advance(agent, transition).await;
             }
             Outcome::Listed { result } => {
                 let event = match result {
-                    Ok(sessions) => {
-                        for session in &sessions {
+                    Ok(response) => {
+                        for session in &response.sessions {
                             // Remember where each stored session works, so
                             // resuming it later uses its own directory.
                             self.dirs
                                 .insert(session.session_id.clone(), session.cwd.clone());
                         }
-                        ClientEvent::Listed(sessions)
+                        ClientEvent::Listed(response.sessions)
                     }
-                    Err(error) => ClientEvent::ListFailed(error),
+                    Err(error) => ClientEvent::ListFailed(error.to_string()),
                 };
                 let _ = self.events.send(event);
             }
+        }
+    }
+
+    /// Closes a session the runtime will not keep, when the agent supports it.
+    fn close_session(&self, session: SessionId) {
+        let Some(live) = self.connection.as_ref() else {
+            return;
+        };
+        if !live.supports_close() {
+            return;
+        }
+        let to = live.to().clone();
+        tokio::spawn(async move {
+            let _ = to
+                .send_request(CloseSessionRequest::new(session))
+                .block_task()
+                .await;
+        });
+    }
+
+    /// Waits for the connection task to end and folds in what it queued. After it
+    /// returns the mailbox is final: no callback can add to it any more.
+    async fn settle_connection(&mut self) {
+        if let Some(live) = self.connection.take() {
+            // Stopping it is what unblocks its main task on this side; the SDK only
+            // returns once its dispatch loop — the thing that runs the response
+            // callbacks — has finished, so everything it delivered is queued.
+            live.end().await;
+        }
+        let Some(inbox) = self.inbox.clone() else {
+            return;
+        };
+        while let Ok(mail) = inbox.try_recv() {
+            self.on_mail(mail).await;
         }
     }
 
@@ -980,19 +1030,8 @@ impl AgentRuntime {
                 Self::await_outcome::<NewSessionResponse>(
                     Some(to.send_request(request)),
                     mail.clone(),
-                    move |result| match result {
-                        Ok(response) => Outcome::Created {
-                            agent,
-                            session: response.session_id,
-                            options: response.config_options.unwrap_or_default(),
-                        },
-                        Err(error) => Outcome::CreateFailed {
-                            agent,
-                            error: AgentError::from_any(error),
-                        },
-                    },
-                );
-                Ok(())
+                    move |result| Outcome::Created { agent, result },
+                )
             }
             Request::LoadSession { session } => {
                 let supported = live.supports_load();
@@ -1014,21 +1053,19 @@ impl AgentRuntime {
                     .transcript = Transcript::new();
                 let sent = supported
                     .then(|| to.send_request(LoadSessionRequest::new(session.clone(), dir)));
-                Self::await_outcome::<LoadSessionResponse>(sent, mail.clone(), move |result| {
-                    match result {
-                        Ok(response) => Outcome::Loaded {
-                            agent,
-                            session,
-                            options: response.config_options.unwrap_or_default(),
-                        },
-                        Err(error) => Outcome::LoadFailed {
-                            agent,
-                            session,
-                            error: AgentError::from_any(error),
-                        },
+                let awaited = Self::await_outcome::<LoadSessionResponse>(sent, mail.clone(), {
+                    let session = session.clone();
+                    move |result| Outcome::Loaded {
+                        agent,
+                        session,
+                        result,
                     }
                 });
-                Ok(())
+                if awaited.is_err() {
+                    // The request never went out, so nobody is waiting for history.
+                    self.loading.remove(&session);
+                }
+                awaited
             }
             Request::Prompt {
                 session,
@@ -1044,8 +1081,7 @@ impl AgentRuntime {
                         turn,
                         result,
                     }
-                });
-                Ok(())
+                })
             }
             Request::SetConfigOption {
                 session,
@@ -1059,18 +1095,8 @@ impl AgentRuntime {
                 Self::await_outcome::<SetSessionConfigOptionResponse>(
                     Some(sent),
                     mail.clone(),
-                    move |result| match result {
-                        Ok(response) => Outcome::Options {
-                            session,
-                            options: response.config_options,
-                        },
-                        Err(error) => Outcome::OptionsFailed {
-                            session,
-                            error: error.to_string(),
-                        },
-                    },
-                );
-                Ok(())
+                    move |result| Outcome::Options { session, result },
+                )
             }
             Request::Cancel { session } => to
                 .send_notification(CancelNotification::new(session.clone()))
@@ -1082,23 +1108,26 @@ impl AgentRuntime {
     /// as the notifications. The callback acknowledges the response before the
     /// dispatch loop continues, so the outcome cannot overtake the chunks that
     /// came before it.
+    /// Registers the SDK's ordered response callback, which fills the same channel
+    /// as the notifications. The callback acknowledges the response before the
+    /// dispatch loop continues, so the outcome cannot overtake the chunks that came
+    /// before it. A registration that fails means the connection is already gone,
+    /// and the caller is told so instead of being left waiting for an answer.
     fn await_outcome<Response: Send + 'static>(
         sent: Option<agent_client_protocol::SentRequest<Response>>,
         mail: async_channel::Sender<Mail>,
         map: impl FnOnce(Result<Response, Error>) -> Outcome + Send + 'static,
-    ) {
+    ) -> Result<(), AgentError> {
         let Some(sent) = sent else {
             // The agent cannot serve this; the caller learns from the outcome.
             let _ = mail.try_send(Mail::Outcome(map(Err(Error::method_not_found()))));
-            return;
+            return Ok(());
         };
-        let registered = sent.on_receiving_result(move |result| async move {
+        sent.on_receiving_result(move |result| async move {
             let _ = mail.try_send(Mail::Outcome(map(result)));
             Ok(())
-        });
-        if registered.is_err() {
-            // The connection is already gone; the closing branch handles it.
-        }
+        })
+        .map_err(AgentError::from_any)
     }
 
     fn next_agent(&mut self) -> AgentId {

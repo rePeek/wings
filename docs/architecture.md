@@ -407,3 +407,26 @@ A turn that was running when its connection went away ends as
 the pending request failing with `is_incoming_transport_closed`. Nobody waits for
 an answer that can no longer arrive, and `is_unknown()` says the result is
 unknown rather than empty.
+
+### What a late answer can and cannot do
+
+An answer can arrive after the thing that asked for it is gone — a session Goose
+finished making for an agent the business released, a load whose agent was
+dropped, a request that failed because the connection closed. Those are handled
+where the outcome is read, not by a lifecycle framework:
+
+- a session made for an agent that no longer exists is **closed**, not indexed;
+- a load is only applied to the agent that is waiting for it, and a load whose
+  agent is gone is dropped;
+- a failed response is `abandon`ed only for an agent that still exists.
+
+A failed registration of the SDK's ordered response callback is reported as a
+send failure instead of being ignored, so a request whose answer can never be
+delivered does not look accepted.
+
+When the transport closes, the runtime first lets the connection task finish and
+then reads everything it queued. The SDK returns from a connection only once its
+dispatch loop — the thing that runs the response callbacks — is done, so a turn
+answered just before the pipe closed is *finished*, not interrupted. The 2.2.0
+SDK closes the remaining registration window only for its own ordered requests
+(`prepare_request` is not public yet); upgrading is the place to revisit that.
