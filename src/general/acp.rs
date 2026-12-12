@@ -634,12 +634,17 @@ async fn run(rx: async_channel::Receiver<Command>, tx: async_channel::Sender<Bac
         if matches!(command, Command::Disconnect) {
             break;
         }
-        if let Err(error) = connect(rx.clone(), tx.clone(), command).await {
-            let _ = tx
-                .send(BackendEvent::Connection(ConnectionEvent::Failed(
-                    error.to_string(),
-                )))
-                .await;
+        match connect(rx.clone(), tx.clone(), command).await {
+            // The app asked to disconnect, or the command channel closed.
+            Ok(()) => break,
+            // A broken launch is reported once and the loop keeps waiting.
+            Err(error) => {
+                let _ = tx
+                    .send(BackendEvent::Connection(ConnectionEvent::Failed(
+                        error.to_string(),
+                    )))
+                    .await;
+            }
         }
     }
     let _ = tx
