@@ -257,8 +257,9 @@ impl MainScreen {
             return;
         }
         self.close_settings(window, cx);
-        let picker =
-            cx.new(|_| SessionPicker::new(self.stored.clone(), self.stored_cursor.clone()));
+        let picker = cx.new(|cx| {
+            SessionPicker::new(self.stored.clone(), self.stored_cursor.clone(), window, cx)
+        });
         self.picker_subscription =
             Some(
                 cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
@@ -1003,5 +1004,55 @@ mod tests {
             }
             assert_eq!(screen.views()[3].read(cx).message.text(), "answer two");
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_navigates_with_the_keyboard_and_filters(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let Command::List { request } = harness.next() else {
+            panic!("expected a listing request");
+        };
+        harness.send(listed(request), cx);
+        cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        // Down selects the second session; Enter opens it.
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            harness.next(),
+            Command::Load { id, .. } if id == "second"
+        ));
+
+        // Search narrows the list: "first" leaves one row, Enter opens it.
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let Command::List { request } = harness.next() else {
+            panic!("expected a listing request");
+        };
+        harness.send(listed(request), cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("first", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            harness.next(),
+            Command::Load { id, .. } if id == "first"
+        ));
     }
 }
