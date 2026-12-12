@@ -5,7 +5,7 @@
 //! optional. Connection state belongs to the ACP backend; creating and loading
 //! a session belong to [`super::Sessions`].
 
-use super::conversation::{Conversation, RowKind};
+use super::conversation::Conversation;
 use crate::general::acp::{Backend, PendingPermission, TurnId};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{PromptResponse, SessionId, SessionUpdate, StopReason};
@@ -142,11 +142,10 @@ impl Session {
             Ok(response) if response.stop_reason == StopReason::Cancelled => {
                 let replied = self
                     .conversation
-                    .rows
+                    .shared()
                     .last()
-                    .is_some_and(|row| row.kind != RowKind::User);
-                self.conversation
-                    .push(RowKind::Stopped { replied }, String::new());
+                    .is_some_and(|message| message.role != super::conversation::Role::User);
+                self.conversation.push_stopped(replied);
             }
             Ok(_) => {}
         }

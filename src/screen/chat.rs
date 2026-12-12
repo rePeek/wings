@@ -1,6 +1,6 @@
 use super::message::{self, MessageView};
 use crate::chat::{Chat, ChatEffect};
-use crate::general::session::Row;
+use crate::general::session::Message;
 use crate::general::session::SessionState;
 use gpui_kit::{
     component::{
@@ -27,7 +27,7 @@ pub(crate) struct ChatState {
 pub(crate) struct ChatScreen {
     chat: Entity<Chat>,
     input: Entity<TextareaState>,
-    rows: Rc<Vec<Entity<MessageView>>>,
+    messages: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
     state: ChatState,
     _input: Subscription,
@@ -52,7 +52,7 @@ impl ChatScreen {
         Self {
             chat,
             input,
-            rows: Rc::new(Vec::new()),
+            messages: Rc::new(Vec::new()),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             state: ChatState {
                 state: SessionState::Idle,
@@ -65,9 +65,8 @@ impl ChatScreen {
     }
 
     fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
-        // G-04 replaces this full copy with incremental row updates.
-        let rows = self.chat.read(cx).rows(cx).to_vec();
-        self.sync(&rows, cx);
+        let messages = self.chat.read(cx).messages(cx);
+        self.sync(&messages, cx);
         let state = {
             let chat = self.chat.read(cx);
             ChatState {
@@ -160,22 +159,22 @@ impl ChatScreen {
         self.chat.update(cx, |chat, cx| chat.cancel(cx));
     }
 
-    /// Reuses row entities by display ID and keeps only changed rows measured again.
-    pub(crate) fn sync(&mut self, rows: &[Row], cx: &mut Context<Self>) {
+    /// Reuses message views by id and keeps only changed messages measured again.
+    pub(crate) fn sync(&mut self, messages: &[Message], cx: &mut Context<Self>) {
         let old: HashMap<_, _> = self
-            .rows
+            .messages
             .iter()
-            .map(|view| (view.read(cx).row.id.clone(), view.clone()))
+            .map(|view| (view.read(cx).message.id, view.clone()))
             .collect();
         let mut changed = Vec::new();
-        let next: Vec<_> = rows
+        let next: Vec<_> = messages
             .iter()
             .enumerate()
-            .map(|(ix, row)| {
-                if let Some(view) = old.get(&row.id) {
-                    if view.read(cx).row != *row {
+            .map(|(ix, message)| {
+                if let Some(view) = old.get(&message.id) {
+                    if view.read(cx).message != *message {
                         view.update(cx, |view, cx| {
-                            view.row = row.clone();
+                            view.message = message.clone();
                             cx.notify();
                         });
                         changed.push(ix);
@@ -183,20 +182,20 @@ impl ChatScreen {
                     view.clone()
                 } else {
                     let scroll = self.scroll.downgrade();
-                    cx.new(|_| MessageView::new(row.clone(), scroll, ix))
+                    cx.new(|_| MessageView::new(message.clone(), scroll, ix))
                 }
             })
             .collect();
         let prefix = next
             .iter()
-            .zip(self.rows.iter())
+            .zip(self.messages.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        let old_len = self.rows.len();
-        self.rows = Rc::new(next);
+        let old_len = self.messages.len();
+        self.messages = Rc::new(next);
         self.scroll.update(cx, |scroll, cx| {
-            if prefix != old_len || rows.len() != old_len {
-                scroll.splice(prefix..old_len, rows.len() - prefix, cx);
+            if prefix != old_len || messages.len() != old_len {
+                scroll.splice(prefix..old_len, messages.len() - prefix, cx);
             }
             for ix in changed {
                 scroll.remeasure_items(ix..ix + 1, cx);
@@ -206,7 +205,7 @@ impl ChatScreen {
     }
 
     fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.rows.is_empty() {
+        if self.messages.is_empty() {
             return div()
                 .size_full()
                 .flex()
@@ -218,9 +217,9 @@ impl ChatScreen {
                 .children(self.hint())
                 .into_any_element();
         }
-        let rows = self.rows.clone();
+        let messages = self.messages.clone();
         MessageScroller::new("transcript", self.scroll.clone(), move |ix, _, _| {
-            rows[ix].clone()
+            messages[ix].clone()
         })
         .size_full()
         .into_any_element()
@@ -288,7 +287,9 @@ mod tests {
     use super::{ChatScreen, ChatState};
     use crate::chat::Chat;
     use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent, TurnId};
-    use crate::general::session::{Row, RowKind, SessionState, Sessions};
+    use crate::general::session::{
+        Message, MessageContent, MessageId, Role, SessionState, Sessions,
+    };
     use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
@@ -352,18 +353,22 @@ mod tests {
         });
     }
 
-    fn rows(count: usize, prefix: &str) -> Vec<Row> {
+    fn messages(count: usize, prefix: &str) -> Vec<Message> {
+        // Ids must differ per transcript, the way real ones do.
+        let base = prefix.bytes().map(u64::from).sum::<u64>() * 1000;
         (0..count)
-            .map(|ix| Row {
-                id: format!("{prefix}:{ix}"),
-                kind: RowKind::Answer,
-                text: format!("Message {ix}"),
+            .map(|ix| Message {
+                id: MessageId::new(base + ix as u64),
+                role: Role::Assistant,
+                content: vec![MessageContent::Text(format!("{prefix}: Message {ix}"))],
             })
             .collect()
     }
 
     #[gpui_kit::test]
-    fn transcript_updates_keep_row_identity_and_switch_removes_old_rows(cx: &mut TestAppContext) {
+    fn transcript_updates_keep_message_identity_and_switch_removes_old_messages(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(gpui_kit::init);
         let chat = chat_entity(cx);
         let (handle, screen) = cx.update(|cx| {
@@ -372,30 +377,40 @@ mod tests {
             })
             .unwrap()
         });
-        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&rows(100, "session-a"), cx)));
+        cx.update(|cx| {
+            screen.update(cx, |screen, cx| {
+                screen.sync(&messages(100, "session-a"), cx)
+            })
+        });
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
 
-        let first = cx.update(|cx| first_row(&screen, cx));
-        let mut updated = rows(100, "session-a");
-        updated[0].text.push_str(" streamed update");
+        let first = cx.update(|cx| first_message(&screen, cx));
+        let mut updated = messages(100, "session-a");
+        updated[0].content = vec![MessageContent::Text(format!(
+            "{} streamed update",
+            updated[0].text()
+        ))];
         cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&updated, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_eq!(cx.update(|cx| first_row(&screen, cx)), first);
+        assert_eq!(cx.update(|cx| first_message(&screen, cx)), first);
         assert!(
-            cx.update(|cx| first.read(cx).row.text.clone())
-                .ends_with(" streamed update")
+            cx.update(|cx| first.read(cx).message.text())
+                .ends_with("streamed update")
         );
 
-        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&rows(1, "session-b"), cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&messages(1, "session-b"), cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_ne!(cx.update(|cx| first_row(&screen, cx)), first);
+        assert_ne!(cx.update(|cx| first_message(&screen, cx)), first);
     }
 
-    fn first_row(screen: &Entity<ChatScreen>, cx: &gpui_kit::App) -> Entity<super::MessageView> {
-        screen.read(cx).rows[0].clone()
+    fn first_message(
+        screen: &Entity<ChatScreen>,
+        cx: &gpui_kit::App,
+    ) -> Entity<super::MessageView> {
+        screen.read(cx).messages[0].clone()
     }
 
     #[gpui_kit::test]
@@ -408,13 +423,16 @@ mod tests {
             })
             .unwrap()
         });
-        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&rows(60, "session-a"), cx)));
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&messages(60, "session-a"), cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert!(cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
 
-        let mut streamed = rows(60, "session-a");
-        streamed.last_mut().unwrap().text.push_str(" stream");
+        let mut streamed = messages(60, "session-a");
+        streamed.last_mut().unwrap().content = vec![MessageContent::Text(format!(
+            "{} stream",
+            streamed.last().unwrap().text()
+        ))];
         cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&streamed, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
@@ -431,10 +449,10 @@ mod tests {
         let reading = cx.update(|cx| screen.read(cx).scroll.read(cx).logical_scroll_top().item_ix);
 
         let mut more = streamed.clone();
-        more.push(Row {
-            id: "row-extra".into(),
-            kind: RowKind::Answer,
-            text: "more output".into(),
+        more.push(Message {
+            id: MessageId::new(999),
+            role: Role::Assistant,
+            content: vec![MessageContent::Text("more output".into())],
         });
         cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&more, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))

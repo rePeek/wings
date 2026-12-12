@@ -5,9 +5,10 @@
 //! the shared [`Sessions`] collection, and keeps only what is specific to chat.
 
 use crate::general::acp::PendingPermission;
-use crate::general::session::{Row, Session, SessionState, Sessions, SessionsEvent};
+use crate::general::session::{Message, Session, SessionState, Sessions, SessionsEvent};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::*;
+use std::rc::Rc;
 
 /// Draft changes the screen applies after accepting or failing a prompt.
 pub(crate) enum ChatEffect {
@@ -135,11 +136,11 @@ impl Chat {
             .filter(|session| !session.read(cx).is_disconnected())
     }
 
-    pub(crate) fn rows<'a>(&'a self, cx: &'a App) -> &'a [Row] {
+    pub(crate) fn messages(&self, cx: &App) -> Rc<Vec<Message>> {
         self.active
             .as_ref()
-            .map(|session| session.read(cx).conversation().rows.as_slice())
-            .unwrap_or(&[])
+            .map(|session| session.read(cx).conversation().shared())
+            .unwrap_or_default()
     }
 
     pub(crate) fn state(&self, cx: &App) -> SessionState {
@@ -252,8 +253,8 @@ mod tests {
             self.chat.read_with(cx, |chat, cx| chat.state(cx))
         }
 
-        fn rows(&self, cx: &mut TestAppContext) -> usize {
-            self.chat.read_with(cx, |chat, cx| chat.rows(cx).len())
+        fn messages(&self, cx: &mut TestAppContext) -> usize {
+            self.chat.read_with(cx, |chat, cx| chat.messages(cx).len())
         }
     }
 
@@ -284,7 +285,7 @@ mod tests {
             }
         );
         assert_eq!(harness.state(cx), SessionState::Prompting);
-        assert_eq!(harness.rows(cx), 1);
+        assert_eq!(harness.messages(cx), 1);
     }
 
     #[gpui_kit::test]
@@ -343,7 +344,7 @@ mod tests {
             effects.as_slice(),
             [ChatEffect::ClearDraft, ChatEffect::RestoreDraft(text)] if text == "keep me"
         ));
-        assert_eq!(harness.rows(cx), 0);
+        assert_eq!(harness.messages(cx), 0);
     }
 
     #[gpui_kit::test]

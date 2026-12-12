@@ -261,7 +261,7 @@ mod tests {
         Backend, BackendEvent, BackendEvents, Command, ConnectionEvent, RequestId, SessionEvent,
         TurnId, fixtures,
     };
-    use crate::general::session::{Row, SessionState as AppState};
+    use crate::general::session::{Message, SessionState as AppState};
     use agent_client_protocol::schema::v1::{
         ContentChunk, SessionId, SessionNotification, SessionUpdate,
     };
@@ -369,12 +369,12 @@ mod tests {
             })
         }
 
-        fn rows(&self, cx: &mut TestAppContext) -> Vec<Row> {
+        fn messages(&self, cx: &mut TestAppContext) -> Vec<Message> {
             cx.update(|cx| {
                 self.app
                     .read(cx)
                     .chat
-                    .read_with(cx, |chat, cx| chat.rows(cx).to_vec())
+                    .read_with(cx, |chat, cx| chat.messages(cx).as_ref().clone())
             })
         }
 
@@ -621,7 +621,7 @@ mod tests {
     fn a_failed_load_keeps_the_current_conversation(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.send(history(SESSION, "current answer"), cx);
-        assert_eq!(harness.rows(cx).len(), 1);
+        assert_eq!(harness.messages(cx).len(), 1);
 
         harness.load("session-b", cx);
         harness.send(history("session-b", "stale history"), cx);
@@ -634,9 +634,9 @@ mod tests {
         );
 
         assert_eq!(harness.state(cx), AppState::Idle);
-        let rows = harness.rows(cx);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].text, "current answer");
+        let messages = harness.messages(cx);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), "current answer");
         assert_eq!(harness.session_id(cx), Some(SessionId::new(SESSION)));
     }
 
@@ -651,9 +651,9 @@ mod tests {
         harness.opened("session-b", cx);
 
         assert_eq!(harness.state(cx), AppState::Idle);
-        let rows = harness.rows(cx);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].text, "loaded history");
+        let messages = harness.messages(cx);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), "loaded history");
         assert_eq!(harness.session_id(cx), Some(SessionId::new("session-b")));
     }
 

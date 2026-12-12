@@ -1,119 +1,84 @@
+//! Wings' display model of a conversation.
+//!
+//! The agent owns session history and persistence. This holds what the window
+//! renders: messages from one role, each made of content blocks, so a streamed
+//! answer grows one block instead of one row per chunk.
+//!
+//! Messages are the unit of identity; blocks are the unit of folding. `Rc`
+//! keeps handing the transcript to the screen cheap: only a change copies.
+
 use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate, ToolCallStatus};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Row identities stay unique across conversations so switching sessions cannot
-/// resurrect an entity that belonged to the previous transcript.
-static ROW_IDS: AtomicUsize = AtomicUsize::new(0);
+/// Ids stay unique across conversations so switching sessions cannot resurrect
+/// a view that belonged to the previous transcript.
+static MESSAGE_IDS: AtomicU64 = AtomicU64::new(0);
 
-fn row_id() -> String {
-    format!("row-{}", ROW_IDS.fetch_add(1, Ordering::Relaxed))
+fn next_message_id() -> MessageId {
+    MessageId(MESSAGE_IDS.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Wings' display model of the conversation currently on screen.
-///
-/// The agent owns session history and persistence; this only holds what the
-/// window renders, merging streamed chunks into readable rows.
-#[derive(Default)]
-pub(crate) struct Conversation {
-    pub(crate) rows: Vec<Row>,
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MessageId(u64);
 
-impl Conversation {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn push_user(&mut self, text: String) {
-        self.push(RowKind::User, text);
-    }
-
-    pub(crate) fn push(&mut self, kind: RowKind, text: String) {
-        self.rows.push(Row {
-            id: row_id(),
-            kind,
-            text,
-        });
-    }
-
-    pub(crate) fn apply(&mut self, update: SessionUpdate) {
-        match update {
-            SessionUpdate::AgentMessageChunk(chunk) => {
-                self.append_content(RowKind::Answer, chunk.content)
-            }
-            SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.append_content(RowKind::Reasoning, chunk.content)
-            }
-            SessionUpdate::UserMessageChunk(chunk) => {
-                self.append_content(RowKind::User, chunk.content)
-            }
-            SessionUpdate::ToolCall(call) => self.rows.push(Row {
-                id: row_id(),
-                text: String::new(),
-                kind: RowKind::Tool(ToolCard {
-                    tool_call_id: call.tool_call_id,
-                    name: call.title,
-                    arguments: call
-                        .raw_input
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                    result: call.raw_output.map(|value| value.to_string()),
-                    failed: call.status == ToolCallStatus::Failed,
-                }),
-            }),
-            SessionUpdate::ToolCallUpdate(call) => {
-                if let Some(row) = self
-                    .rows
-                    .iter_mut()
-                    .find(|row| matches!(&row.kind, RowKind::Tool(tool) if tool.tool_call_id == call.tool_call_id))
-                    && let RowKind::Tool(tool) = &mut row.kind
-                {
-                    if let Some(title) = call.fields.title {
-                        tool.name = title;
-                    }
-                    if let Some(input) = call.fields.raw_input {
-                        tool.arguments = input.to_string();
-                    }
-                    if let Some(output) = call.fields.raw_output {
-                        tool.result = Some(output.to_string());
-                    }
-                    if let Some(status) = call.fields.status {
-                        tool.failed = status == ToolCallStatus::Failed;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Appends text to the current row of the same kind, so a streamed answer
-    /// updates one row instead of creating one row per chunk.
-    fn append_content(&mut self, kind: RowKind, content: ContentBlock) {
-        let text = match content {
-            ContentBlock::Text(text) => text.text,
-            other => format!("{other:?}"),
-        };
-        if let Some(row) = self.rows.last_mut().filter(|row| row.kind == kind) {
-            row.text.push_str(&text);
-        } else {
-            self.push(kind, text);
-        }
+impl MessageId {
+    #[cfg(test)]
+    pub(crate) fn new(value: u64) -> Self {
+        Self(value)
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Row {
-    pub(crate) id: String,
-    pub(crate) kind: RowKind,
-    pub(crate) text: String,
+impl std::fmt::Display for MessageId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RowKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
     User,
-    Answer,
-    Reasoning,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Message {
+    pub(crate) id: MessageId,
+    pub(crate) role: Role,
+    pub(crate) content: Vec<MessageContent>,
+}
+
+impl Message {
+    /// Everything this message says as prose; reasoning and tool calls are not
+    /// part of it.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|content| match content {
+                MessageContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MessageContent {
+    Text(String),
+    Thinking(String),
     Tool(ToolCard),
-    Stopped { replied: bool },
+    /// The turn stopped early; `replied` says whether anything was answered.
+    Stopped {
+        replied: bool,
+    },
+}
+
+/// Which prose block a streamed chunk extends.
+#[derive(Clone, Copy)]
+enum Block {
+    Text,
+    Thinking,
 }
 
 /// Render-only summary; ACP ToolCall and ToolCallUpdate stay SDK types.
@@ -126,9 +91,133 @@ pub(crate) struct ToolCard {
     pub(crate) failed: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct Conversation {
+    messages: Rc<Vec<Message>>,
+}
+
+impl Conversation {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The transcript as it currently stands. Cheap: the screen and the session
+    /// share one buffer until something changes.
+    pub(crate) fn shared(&self) -> Rc<Vec<Message>> {
+        self.messages.clone()
+    }
+
+    pub(crate) fn push_user(&mut self, text: String) {
+        self.push_message(Role::User, MessageContent::Text(text));
+    }
+
+    pub(crate) fn push_stopped(&mut self, replied: bool) {
+        self.push_message(Role::Assistant, MessageContent::Stopped { replied });
+    }
+
+    pub(crate) fn apply(&mut self, update: SessionUpdate) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.append(Role::Assistant, Block::Text, chunk.content)
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.append(Role::Assistant, Block::Thinking, chunk.content)
+            }
+            SessionUpdate::UserMessageChunk(chunk) => {
+                self.append(Role::User, Block::Text, chunk.content)
+            }
+            SessionUpdate::ToolCall(call) => {
+                self.blocks(Role::Assistant)
+                    .push(MessageContent::Tool(ToolCard {
+                        tool_call_id: call.tool_call_id,
+                        name: call.title,
+                        arguments: call
+                            .raw_input
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                        result: call.raw_output.map(|value| value.to_string()),
+                        failed: call.status == ToolCallStatus::Failed,
+                    }))
+            }
+            SessionUpdate::ToolCallUpdate(call) => {
+                for message in Rc::make_mut(&mut self.messages).iter_mut() {
+                    let Some(MessageContent::Tool(tool)) =
+                        message.content.iter_mut().find(|content| {
+                            matches!(content, MessageContent::Tool(tool) if tool.tool_call_id == call.tool_call_id)
+                        })
+                    else {
+                        continue;
+                    };
+                    if let Some(title) = call.fields.title.clone() {
+                        tool.name = title;
+                    }
+                    if let Some(input) = call.fields.raw_input.clone() {
+                        tool.arguments = input.to_string();
+                    }
+                    if let Some(output) = call.fields.raw_output.clone() {
+                        tool.result = Some(output.to_string());
+                    }
+                    if let Some(status) = call.fields.status {
+                        tool.failed = status == ToolCallStatus::Failed;
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_message(&mut self, role: Role, content: MessageContent) {
+        Rc::make_mut(&mut self.messages).push(Message {
+            id: next_message_id(),
+            role,
+            content: vec![content],
+        });
+    }
+
+    /// The blocks of the message being streamed, opening a message if the last
+    /// one belongs to the other role.
+    fn blocks(&mut self, role: Role) -> &mut Vec<MessageContent> {
+        let messages = Rc::make_mut(&mut self.messages);
+        if messages.last().map(|message| message.role) != Some(role) {
+            messages.push(Message {
+                id: next_message_id(),
+                role,
+                content: Vec::new(),
+            });
+        }
+        &mut messages
+            .last_mut()
+            .expect("a message was just ensured")
+            .content
+    }
+
+    /// Appends prose to the block being streamed, so a streamed answer grows one
+    /// block instead of creating one per chunk.
+    fn append(&mut self, role: Role, block: Block, content: ContentBlock) {
+        let text = match content {
+            ContentBlock::Text(text) => text.text,
+            other => format!("{other:?}"),
+        };
+        let blocks = self.blocks(role);
+        let same = match (block, blocks.last_mut()) {
+            (Block::Text, Some(MessageContent::Text(existing))) => Some(existing),
+            (Block::Thinking, Some(MessageContent::Thinking(existing))) => Some(existing),
+            _ => None,
+        };
+        match same {
+            Some(existing) => existing.push_str(&text),
+            None => blocks.push(match block {
+                Block::Text => MessageContent::Text(text),
+                Block::Thinking => MessageContent::Thinking(text),
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Conversation, RowKind};
+    use super::{Conversation, MessageContent, Role};
     use agent_client_protocol::schema::v1::{ContentChunk, SessionUpdate};
 
     fn chunk(text: &str) -> SessionUpdate {
@@ -136,60 +225,87 @@ mod tests {
     }
 
     #[test]
-    fn streaming_chunks_merge_into_one_row() {
+    fn streaming_chunks_grow_one_block_not_one_message() {
         let mut conversation = Conversation::new();
         for text in ["hello ", "world", "!"] {
             conversation.apply(chunk(text));
         }
-        assert_eq!(conversation.rows.len(), 1);
-        assert_eq!(conversation.rows[0].kind, RowKind::Answer);
-        assert_eq!(conversation.rows[0].text, "hello world!");
+        let messages = conversation.shared();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, Role::Assistant);
+        assert_eq!(messages[0].text(), "hello world!");
 
-        let id = conversation.rows[0].id.clone();
+        let id = messages[0].id;
         conversation.apply(chunk(" more"));
-        assert_eq!(conversation.rows[0].id, id);
+        let messages = conversation.shared();
+        assert_eq!(messages[0].id, id);
+        assert_eq!(messages[0].text(), "hello world! more");
 
         conversation.apply(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
             "thinking".into(),
         )));
-        assert_eq!(conversation.rows.len(), 2);
-        assert_eq!(conversation.rows[1].kind, RowKind::Reasoning);
+        let messages = conversation.shared();
+        assert_eq!(messages.len(), 1, "reasoning belongs to the same answer");
+        assert_eq!(
+            messages[0].content.last(),
+            Some(&MessageContent::Thinking("thinking".into()))
+        );
     }
 
     #[test]
-    fn rows_of_different_conversations_are_never_reused() {
+    fn a_user_turn_opens_its_own_message() {
+        let mut conversation = Conversation::new();
+        conversation.apply(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "hi".into(),
+        )));
+        conversation.apply(chunk("hello"));
+        conversation.push_user("second".into());
+        let messages = conversation.shared();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+            [Role::User, Role::Assistant, Role::User]
+        );
+    }
+
+    #[test]
+    fn messages_of_different_conversations_are_never_reused() {
         let mut first = Conversation::new();
         first.push_user("one".into());
         let mut second = Conversation::new();
         second.push_user("two".into());
-        assert_ne!(first.rows[0].id, second.rows[0].id);
+        assert_ne!(first.shared()[0].id, second.shared()[0].id);
     }
 }
 
 #[cfg(test)]
 mod tool_identity_tests {
     use super::*;
+    use agent_client_protocol::schema::v1::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
 
     #[test]
-    fn tool_ids_are_display_unique_but_updates_use_protocol_ids() {
-        use agent_client_protocol::schema::v1::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
+    fn tool_updates_find_the_card_by_protocol_id() {
         let call = || SessionUpdate::ToolCall(ToolCall::new("shared", "Read"));
         let mut first = Conversation::new();
         let mut second = Conversation::new();
         first.apply(call());
         second.apply(call());
-        assert_ne!(first.rows[0].id, second.rows[0].id);
-        let display_id = second.rows[0].id.clone();
+        assert_ne!(first.shared()[0].id, second.shared()[0].id);
+
         second.apply(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             "shared",
             ToolCallUpdateFields::new()
                 .status(ToolCallStatus::Failed)
                 .title("Read failed"),
         )));
-        assert_eq!(second.rows[0].id, display_id);
-        assert!(
-            matches!(&second.rows[0].kind, RowKind::Tool(tool) if tool.failed && tool.name == "Read failed")
-        );
-        assert!(matches!(&first.rows[0].kind, RowKind::Tool(tool) if !tool.failed));
+        let second = second.shared();
+        assert!(matches!(
+            &second[0].content[0],
+            MessageContent::Tool(tool) if tool.failed && tool.name == "Read failed"
+        ));
+        assert!(matches!(
+            &first.shared()[0].content[0],
+            MessageContent::Tool(tool) if !tool.failed
+        ));
     }
 }

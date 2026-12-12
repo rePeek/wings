@@ -1,4 +1,4 @@
-use crate::general::session::{Row, RowKind, ToolCard};
+use crate::general::session::{Message, MessageContent, Role, ToolCard};
 use gpui_kit::{
     component::{
         ActiveTheme,
@@ -10,29 +10,35 @@ use gpui_kit::{
     },
     *,
 };
+use std::collections::HashMap;
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
 
-/// One transcript row. Retained so streaming text keeps its identity and place.
+/// One transcript message. Retained so streaming text keeps its identity and
+/// place; the blocks inside it fold independently.
 pub(crate) struct MessageView {
-    pub(crate) row: Row,
-    open: bool,
+    pub(crate) message: Message,
+    open: HashMap<usize, bool>,
     remeasure: Option<(WeakEntity<MessageScrollerState>, usize)>,
 }
 
 impl MessageView {
-    pub(crate) fn new(row: Row, scroll: WeakEntity<MessageScrollerState>, row_ix: usize) -> Self {
-        // Reasoning and tool calls stay folded so answers read like a document.
+    pub(crate) fn new(
+        message: Message,
+        scroll: WeakEntity<MessageScrollerState>,
+        row_ix: usize,
+    ) -> Self {
         Self {
-            row,
-            open: false,
+            message,
+            open: HashMap::new(),
             remeasure: Some((scroll, row_ix)),
         }
     }
 
-    fn toggle(&mut self, cx: &mut Context<Self>) {
-        self.open = !self.open;
+    fn toggle(&mut self, block: usize, cx: &mut Context<Self>) {
+        let open = self.open.entry(block).or_insert(false);
+        *open = !*open;
         if let Some((scroll, row_ix)) = &self.remeasure {
             scroll
                 .update(cx, |scroll, cx| {
@@ -43,28 +49,37 @@ impl MessageView {
         cx.notify();
     }
 
-    fn markdown(&self) -> String {
-        match &self.row.kind {
-            RowKind::Tool(tool) => tool_markdown(tool),
-            _ => self.row.text.clone(),
-        }
+    fn is_open(&self, block: usize) -> bool {
+        // Reasoning and tool calls stay folded so answers read like a document.
+        self.open.get(&block).copied().unwrap_or(false)
     }
 }
 
-/// Fold header wording; user and assistant text need no label at all.
-fn label(kind: &RowKind) -> Option<String> {
-    match kind {
-        RowKind::User | RowKind::Answer => None,
-        RowKind::Reasoning => Some("Thinking".into()),
-        RowKind::Tool(tool) if tool.failed => Some(format!("Tool · {} · failed", tool.name)),
-        RowKind::Tool(tool) => Some(format!("Tool · {}", tool.name)),
-        RowKind::Stopped { replied: true } => Some("Stopped".into()),
-        RowKind::Stopped { replied: false } => Some("Stopped before replying".into()),
+/// Fold header wording; user and assistant prose needs no label at all.
+fn label(content: &MessageContent) -> Option<String> {
+    match content {
+        MessageContent::Text(_) => None,
+        MessageContent::Thinking(_) => Some("Thinking".into()),
+        MessageContent::Tool(tool) if tool.failed => Some(format!("Tool · {} · failed", tool.name)),
+        MessageContent::Tool(tool) => Some(format!("Tool · {}", tool.name)),
+        MessageContent::Stopped { replied: true } => Some("Stopped".into()),
+        MessageContent::Stopped { replied: false } => Some("Stopped before replying".into()),
     }
 }
 
-fn is_foldable(kind: &RowKind) -> bool {
-    matches!(kind, RowKind::Reasoning | RowKind::Tool(_))
+fn is_foldable(content: &MessageContent) -> bool {
+    matches!(
+        content,
+        MessageContent::Thinking(_) | MessageContent::Tool(_)
+    )
+}
+
+fn markdown(content: &MessageContent) -> String {
+    match content {
+        MessageContent::Text(text) | MessageContent::Thinking(text) => text.clone(),
+        MessageContent::Tool(tool) => tool_markdown(tool),
+        MessageContent::Stopped { .. } => String::new(),
+    }
 }
 
 fn tool_markdown(tool: &ToolCard) -> String {
@@ -78,61 +93,67 @@ fn tool_markdown(tool: &ToolCard) -> String {
 
 impl Render for MessageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = SharedString::from(self.row.id.clone());
-        let heading = label(&self.row.kind);
-        let failed = matches!(&self.row.kind, RowKind::Tool(tool) if tool.failed);
-        let text = |id: &SharedString| {
-            TextView::markdown(id.clone(), self.markdown())
-                .selectable(true)
-                .w_full()
-                .min_w_0()
-        };
-        let body = if matches!(self.row.kind, RowKind::Stopped { .. }) {
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(heading.unwrap_or_default())
-                .into_any_element()
-        } else if is_foldable(&self.row.kind) {
-            let open = self.open;
-            let color = if failed {
-                cx.theme().danger
-            } else {
-                cx.theme().muted_foreground
+        let id = SharedString::from(format!("{}-message", self.message.id));
+        let mut blocks: Vec<AnyElement> = Vec::with_capacity(self.message.content.len());
+        for (ix, content) in self.message.content.iter().enumerate() {
+            let heading = label(content);
+            let failed = matches!(content, MessageContent::Tool(tool) if tool.failed);
+            let block_id = SharedString::from(format!("{}-{ix}", self.message.id));
+            let prose = |block_id: &SharedString| {
+                TextView::markdown(block_id.clone(), markdown(content))
+                    .selectable(true)
+                    .w_full()
+                    .min_w_0()
             };
-            Collapsible::new()
-                .open(open)
-                .child(
-                    Button::new(SharedString::from(format!("{}-fold", self.row.id)))
-                        .ghost()
-                        .text_color(color)
-                        .label(format!(
-                            "{} {}",
-                            if open { "▾" } else { "▸" },
-                            heading.unwrap_or_default()
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
-                )
-                .content(div().child(text(&id)))
-                .into_any_element()
-        } else {
-            text(&id).into_any_element()
-        };
+            let element = if matches!(content, MessageContent::Stopped { .. }) {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(heading.unwrap_or_default())
+                    .into_any_element()
+            } else if is_foldable(content) {
+                let open = self.is_open(ix);
+                let color = if failed {
+                    cx.theme().danger
+                } else {
+                    cx.theme().muted_foreground
+                };
+                Collapsible::new()
+                    .open(open)
+                    .child(
+                        Button::new(SharedString::from(format!("{block_id}-fold")))
+                            .ghost()
+                            .text_color(color)
+                            .label(format!(
+                                "{} {}",
+                                if open { "▾" } else { "▸" },
+                                heading.unwrap_or_default()
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
+                    )
+                    .content(div().child(prose(&block_id)))
+                    .into_any_element()
+            } else {
+                prose(&block_id).into_any_element()
+            };
+            blocks.push(element);
+        }
 
-        let row = if matches!(self.row.kind, RowKind::User) {
+        let body = div().flex().flex_col().gap_2().children(blocks);
+        let message = if self.message.role == Role::User {
             Bubble::new()
                 .content(BubbleContent::new().child(body))
                 .into_any_element()
         } else {
-            body
+            body.into_any_element()
         };
         // Keep prose at a readable measure inside the full-width viewport.
-        div()
-            .id(SharedString::from(format!("{}-row", self.row.id)))
-            .w_full()
-            .flex()
-            .justify_center()
-            .py_3()
-            .child(div().w_full().max_w(px(READING_WIDTH)).px_4().child(row))
+        div().id(id).w_full().flex().justify_center().py_3().child(
+            div()
+                .w_full()
+                .max_w(px(READING_WIDTH))
+                .px_4()
+                .child(message),
+        )
     }
 }
