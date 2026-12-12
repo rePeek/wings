@@ -4,7 +4,6 @@
 //! Chat owns no transcript and no ACP lifecycle. It selects a [`Session`] from
 //! the shared [`Sessions`] collection, and keeps only what is specific to chat.
 
-use crate::general::acp::PendingPermission;
 use crate::general::session::{Message, Session, SessionState, Sessions, SessionsEvent};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::*;
@@ -110,6 +109,8 @@ impl Chat {
             }
             // A failed load leaves the previous session and transcript alone.
             SessionsEvent::LoadFailed => {}
+            // Permissions are queued by the module that owns them.
+            SessionsEvent::Permission(_) => {}
         }
         cx.notify();
         effects
@@ -168,19 +169,6 @@ impl Chat {
             .as_ref()
             .and_then(|session| session.read(cx).error());
         session.or_else(|| self.sessions.read(cx).error())
-    }
-
-    pub(crate) fn permission<'a>(&'a self, cx: &'a App) -> Option<&'a PendingPermission> {
-        self.active
-            .as_ref()
-            .and_then(|session| session.read(cx).permission())
-    }
-
-    pub(crate) fn resolve_permission(&mut self, selection: Option<String>, cx: &mut Context<Self>) {
-        if let Some(session) = self.active.clone() {
-            session.update(cx, |session, cx| session.resolve_permission(selection, cx));
-        }
-        cx.notify();
     }
 }
 

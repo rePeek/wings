@@ -33,6 +33,8 @@ pub(crate) enum SessionsEvent {
     CreateFailed,
     /// `session/load` failed; the previous session stays on screen.
     LoadFailed,
+    /// Goose asks whether a tool may run; the request is answered elsewhere.
+    Permission(Box<PendingPermission>),
     /// The connection dropped and every session lost its turn.
     Disconnected,
 }
@@ -165,8 +167,7 @@ impl Sessions {
         match event {
             BackendEvent::Session(event) => self.receive_session(event, cx),
             BackendEvent::Permission(permission) => {
-                self.request_permission(*permission, cx);
-                vec![]
+                self.request_permission(*permission).into_iter().collect()
             }
             BackendEvent::Connection(ConnectionEvent::Disconnected) => self.disconnect(cx),
             BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
@@ -284,14 +285,15 @@ impl Sessions {
         }
     }
 
-    fn request_permission(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
+    /// A request is only accepted for a session that is still loaded; anything
+    /// else is declined immediately.
+    fn request_permission(&mut self, permission: PendingPermission) -> Option<SessionsEvent> {
         let id = SessionId::new(permission.session().to_owned());
-        match self.sessions.get(&id).cloned() {
-            Some(session) => {
-                session.update(cx, |session, cx| session.request_permission(permission, cx));
-            }
-            // A request for a session that is not displayed any more is declined.
-            None => permission.select(None),
+        if self.sessions.contains_key(&id) {
+            Some(SessionsEvent::Permission(Box::new(permission)))
+        } else {
+            permission.select(None);
+            None
         }
     }
 

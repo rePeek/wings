@@ -1,16 +1,14 @@
-//! One session that Goose has confirmed: its transcript, turn state and the
-//! permission requests that belong to it.
+//! One session that Goose has confirmed: its transcript and turn state.
 //!
 //! A `Session` exists only after Goose reports a session id, so the id is not
 //! optional. Connection state belongs to the ACP backend; creating and loading
 //! a session belong to [`super::Sessions`].
 
 use super::conversation::Conversation;
-use crate::general::acp::{Backend, PendingPermission, TurnId};
+use crate::general::acp::{Backend, TurnId};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{PromptResponse, SessionId, SessionUpdate, StopReason};
 use gpui_kit::Context;
-use std::collections::VecDeque;
 
 /// Connection and turn state, as the interface reports it.
 ///
@@ -42,8 +40,6 @@ pub(crate) struct Session {
     conversation: Conversation,
     state: SessionState,
     error: Option<String>,
-    pending_permissions: VecDeque<PendingPermission>,
-    active_permission: Option<PendingPermission>,
     active_turn: Option<TurnId>,
     turns: u64,
 }
@@ -60,8 +56,6 @@ impl Session {
             conversation,
             state: SessionState::Idle,
             error: None,
-            pending_permissions: VecDeque::new(),
-            active_permission: None,
             active_turn: None,
             turns: 0,
         }
@@ -87,10 +81,6 @@ impl Session {
         &self.conversation
     }
 
-    pub(crate) fn permission(&self) -> Option<&PendingPermission> {
-        self.active_permission.as_ref()
-    }
-
     /// Sends a prompt and records it. `false` means the request never reached
     /// the agent, so the caller must keep the text.
     pub(crate) fn prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
@@ -114,8 +104,6 @@ impl Session {
             return;
         }
         let _ = self.backend.cancel(self.id.clone());
-        self.active_permission = None;
-        self.pending_permissions.clear();
         cx.notify();
     }
 
@@ -152,38 +140,11 @@ impl Session {
         cx.notify();
     }
 
-    pub(crate) fn request_permission(
-        &mut self,
-        permission: PendingPermission,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_permissions.push_back(permission);
-        self.next_permission();
-        cx.notify();
-    }
-
-    pub(crate) fn resolve_permission(&mut self, selection: Option<String>, cx: &mut Context<Self>) {
-        if let Some(permission) = self.active_permission.take() {
-            permission.select(selection.as_deref());
-        }
-        self.next_permission();
-        cx.notify();
-    }
-
     /// The connection is gone: the transcript stays readable, but the session
-    /// can no longer answer and holds no pending permission.
+    /// can no longer answer.
     pub(crate) fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.active_turn = None;
         self.state = SessionState::Disconnected;
-        self.active_permission = None;
-        self.pending_permissions.clear();
         cx.notify();
-    }
-
-    fn next_permission(&mut self) {
-        if self.active_permission.is_some() {
-            return;
-        }
-        self.active_permission = self.pending_permissions.pop_front();
     }
 }

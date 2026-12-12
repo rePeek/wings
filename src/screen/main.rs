@@ -4,8 +4,9 @@ use super::settings::SettingsScreen;
 use crate::chat::{Chat, ChatEffect};
 use crate::general::acp::{Backend, BackendEvent, BackendEvents, ConnectionEvent, ProviderEvent};
 use crate::general::keys::{Dismiss, NewSession, OpenSettings};
+use crate::general::permission::Permissions;
 use crate::general::provider::Providers;
-use crate::general::session::Sessions;
+use crate::general::session::{Sessions, SessionsEvent};
 use gpui_kit::{component::WindowExt, *};
 
 /// Root of the application: assembles the chat, owns overlay lifecycles, routes
@@ -13,6 +14,7 @@ use gpui_kit::{component::WindowExt, *};
 pub(crate) struct MainScreen {
     backend: Backend,
     sessions: Entity<Sessions>,
+    permissions: Entity<Permissions>,
     chat: Entity<Chat>,
     providers: Entity<Providers>,
     chat_screen: Entity<ChatScreen>,
@@ -33,6 +35,7 @@ impl MainScreen {
         let BackendEvents { events, closed } = events;
 
         let sessions = cx.new(|_| Sessions::new(backend.clone()));
+        let permissions = cx.new(|_| Permissions::new());
         let providers = cx.new(|_| Providers::new(backend.clone()));
         let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
@@ -66,6 +69,7 @@ impl MainScreen {
         Self {
             backend,
             sessions,
+            permissions,
             chat,
             providers,
             chat_screen,
@@ -87,12 +91,18 @@ impl MainScreen {
                 });
                 return;
             }
-            BackendEvent::Connection(ConnectionEvent::Disconnected) => self
-                .providers
-                .update(cx, |providers, cx| providers.on_disconnected(cx)),
+            BackendEvent::Connection(ConnectionEvent::Disconnected) => {
+                self.providers
+                    .update(cx, |providers, cx| providers.on_disconnected(cx));
+                // Nothing can be approved over a connection that is gone.
+                self.permissions
+                    .update(cx, |permissions, cx| permissions.clear(cx));
+            }
             BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
                 self.providers
                     .update(cx, |providers, cx| providers.on_failed(message.clone(), cx));
+                self.permissions
+                    .update(cx, |permissions, cx| permissions.clear(cx));
             }
             _ => {}
         }
@@ -101,13 +111,15 @@ impl MainScreen {
         let notices = self
             .sessions
             .update(cx, |sessions, cx| sessions.receive(event, cx));
-        let effects = self.chat.update(cx, |chat, cx| {
-            let mut effects = Vec::new();
-            for notice in notices {
-                effects.extend(chat.receive(notice, cx));
+        let mut effects = Vec::new();
+        for notice in notices {
+            if let SessionsEvent::Permission(permission) = notice {
+                self.permissions
+                    .update(cx, |permissions, cx| permissions.request(*permission, cx));
+                continue;
             }
-            effects
-        });
+            effects.extend(self.chat.update(cx, |chat, cx| chat.receive(notice, cx)));
+        }
         self.apply_draft(effects, window, cx);
         self.sync_permission(window, cx);
     }
@@ -124,7 +136,7 @@ impl MainScreen {
 
     /// Keeps the permission dialog in step with the session's active request.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_permission = self.chat.read(cx).permission(cx).is_some();
+        let has_permission = self.permissions.read(cx).active().is_some();
         match (has_permission, self.permission.is_some()) {
             (true, false) => self.show_next_permission(window, cx),
             (false, true) => self.close_permission(window, cx),
@@ -136,7 +148,7 @@ impl MainScreen {
         if self.permission.is_some() {
             return;
         }
-        let Some(permission) = self.chat.read(cx).permission(cx) else {
+        let Some(permission) = self.permissions.read(cx).active() else {
             return;
         };
         let description = permission.description();
@@ -175,8 +187,8 @@ impl MainScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.chat
-            .update(cx, |chat, cx| chat.resolve_permission(selection, cx));
+        self.permissions
+            .update(cx, |permissions, cx| permissions.resolve(selection, cx));
         self.close_permission(window, cx);
         self.show_next_permission(window, cx);
     }
@@ -190,6 +202,8 @@ impl MainScreen {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat.update(cx, |chat, cx| chat.cancel(cx));
+        self.permissions
+            .update(cx, |permissions, cx| permissions.clear(cx));
         self.sync_permission(window, cx);
     }
 
