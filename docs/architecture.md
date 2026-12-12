@@ -400,3 +400,10 @@ dropped, so a late outcome from the old one — a failed model change, a turn th
 ended after the drop — cannot touch the agent state the new connection is
 building. No request ids and no generation numbers are needed: the channel *is*
 the generation.
+
+A turn that was running when its connection went away ends as
+`TurnOutcome::Interrupted` (with `completed_turns` incremented and a
+`TurnFinished` event), whether the runtime notices the transport closing first or
+the pending request failing with `is_incoming_transport_closed`. Nobody waits for
+an answer that can no longer arrive, and `is_unknown()` says the result is
+unknown rather than empty.

@@ -118,6 +118,9 @@ pub enum TurnOutcome {
     Cancelled,
     /// The agent reported that the turn failed.
     Failed(AgentError),
+    /// The connection dropped mid-turn: Goose may have finished it or not. A
+    /// caller waiting for an answer gets this instead of waiting forever.
+    Interrupted,
 }
 
 impl TurnOutcome {
@@ -130,6 +133,11 @@ impl TurnOutcome {
             Self::Failed(error) => Some(error),
             _ => None,
         }
+    }
+
+    /// Whether the outcome leaves the turn's result unknown, as a drop does.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Interrupted)
     }
 }
 
@@ -880,6 +888,7 @@ impl AgentState {
     /// approved or answered. A prompt that was never delivered goes back; the
     /// model is applied again on the session that replaces this one.
     pub(crate) fn disconnect(&mut self, error: Option<AgentError>) -> Transition {
+        let running = self.active_turn.is_some();
         if self.status.is_busy() {
             self.error = Some(AgentError::new(
                 "the connection dropped; the answer is unknown",
@@ -892,6 +901,14 @@ impl AgentState {
         self.active_turn = None;
         self.in_flight_prompt = None;
         let mut transition = self.status_transition(AgentStatus::Disconnected);
+        // A turn that was running when the connection went away still ends:
+        // nobody can tell whether Goose finished it, so it is `Interrupted`
+        // rather than left open for a caller to wait on forever.
+        if running {
+            self.completed_turns += 1;
+            self.outcome = Some(TurnOutcome::Interrupted);
+            transition = transition.event(AgentEvent::TurnFinished(TurnOutcome::Interrupted));
+        }
         if let Some(prompt) = self.pending_prompt.take() {
             let error = AgentError::new("the connection dropped; the prompt was not sent");
             transition.merge(self.rejection(prompt, error));
@@ -966,6 +983,25 @@ impl AgentState {
         self.outcome = Some(outcome.clone());
         transition = transition.event(AgentEvent::TurnFinished(outcome));
         transition.merge(self.status_transition(AgentStatus::Idle));
+        transition
+    }
+
+    /// A turn whose transport went away: Goose may have finished it or not, so
+    /// the outcome says the result is unknown instead of leaving the turn open.
+    pub(crate) fn interrupt(&mut self, turn: TurnId) -> Transition {
+        if self.active_turn != Some(turn) {
+            return Transition::default();
+        }
+        self.active_turn = None;
+        self.in_flight_prompt = None;
+        self.error = Some(AgentError::new(
+            "the connection dropped; the answer is unknown",
+        ));
+        self.completed_turns += 1;
+        self.outcome = Some(TurnOutcome::Interrupted);
+        let mut transition =
+            Transition::default().event(AgentEvent::TurnFinished(TurnOutcome::Interrupted));
+        transition.merge(self.status_transition(AgentStatus::Disconnected));
         transition
     }
 
@@ -1997,5 +2033,33 @@ mod tests {
             transcript < finished,
             "the answer is in the transcript before the turn ends"
         );
+    }
+
+    /// A connection that drops mid-turn still ends the turn, as `Interrupted`,
+    /// so nobody waits for an answer that can no longer arrive.
+    #[tokio::test]
+    async fn a_dropped_connection_ends_the_running_turn_as_interrupted() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        let events = agents.record(&agent);
+        agents.prompt(&agent, "hello").await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+
+        agents
+            .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.completed_turns(), 1);
+        assert!(
+            snapshot
+                .outcome()
+                .is_some_and(|outcome| outcome.is_unknown())
+        );
+        assert!(events.lock().expect("events").iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished(crate::TurnOutcome::Interrupted)
+        )));
     }
 }

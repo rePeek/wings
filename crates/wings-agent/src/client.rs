@@ -829,7 +829,14 @@ impl AgentRuntime {
                 let Some(agent) = self.sessions.get(&session).copied() else {
                     return;
                 };
+                // A request that failed because the transport closed is a dropped
+                // connection, not something the agent reported.
+                let interrupted = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(agent_client_protocol::is_incoming_transport_closed);
                 let transition = match self.agents.get_mut(&agent) {
+                    Some(entry) if interrupted => entry.state.interrupt(turn),
                     Some(entry) => entry.state.finish(turn, result),
                     None => return,
                 };
