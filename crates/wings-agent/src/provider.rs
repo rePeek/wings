@@ -198,18 +198,17 @@ impl Providers {
     }
 
     pub(crate) fn on_disconnected(&self) {
-        {
-            let mut state = self.lock();
-            state.abandon_request();
-        }
-        self.publish();
+        self.on_failed(None);
     }
 
-    /// A connection failure ends whatever the page was waiting for.
-    pub(crate) fn on_failed(&self, message: String) {
+    /// A connection failure ends whatever the page was waiting for; `None` is a
+    /// drop without a message.
+    pub(crate) fn on_failed(&self, message: Option<String>) {
         {
             let mut state = self.lock();
-            state.error = Some(message);
+            if let Some(message) = message {
+                state.error = Some(message);
+            }
             state.abandon_request();
         }
         self.publish();

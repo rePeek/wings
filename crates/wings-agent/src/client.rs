@@ -126,6 +126,23 @@ pub(crate) enum ClientCommand {
     },
 }
 
+/// Sends one command and awaits the answer it asks for. Every reply is a
+/// `Result<T, AgentError>`, and a reply that never comes means the runtime is
+/// gone — the handle may have outlived it.
+pub(crate) async fn ask<T>(
+    commands: &async_channel::Sender<ClientCommand>,
+    make: impl FnOnce(oneshot::Sender<Result<T, AgentError>>) -> ClientCommand,
+) -> Result<T, AgentError> {
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(make(reply))
+        .await
+        .map_err(|_| AgentError::new("the agent runtime is gone"))?;
+    answer
+        .await
+        .map_err(|_| AgentError::new("the agent runtime is gone"))?
+}
+
 struct ClientInner {
     commands: async_channel::Sender<ClientCommand>,
     closed: async_channel::Receiver<()>,
@@ -281,45 +298,30 @@ impl AgentClient {
     /// A new agent on a model. Its session is created by the first prompt, so
     /// nothing is spawned until a business needs it.
     pub async fn create(&self, model: ModelConfig) -> Result<Agent, AgentError> {
-        let (reply, answer) = oneshot::channel();
-        self.inner
-            .commands
-            .send(ClientCommand::Create { model, reply })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+        ask(&self.inner.commands, move |reply| ClientCommand::Create {
+            model,
+            reply,
+        })
+        .await
     }
 
     /// The agent for a stored session. It runs on the model and directory Goose
     /// saved with that session, and asking for it twice returns one agent.
     pub async fn open(&self, session: impl Into<String>) -> Result<Agent, AgentError> {
-        let (reply, answer) = oneshot::channel();
-        self.inner
-            .commands
-            .send(ClientCommand::Open {
-                session: SessionId::new(session.into()),
-                reply,
-            })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+        let session = SessionId::new(session.into());
+        ask(&self.inner.commands, move |reply| ClientCommand::Open {
+            session,
+            reply,
+        })
+        .await
     }
 
     /// Asks Goose for the sessions it has stored; the answer is a [`ClientEvent`].
     pub async fn list_sessions(&self) -> Result<(), AgentError> {
-        let (reply, answer) = oneshot::channel();
-        self.inner
-            .commands
-            .send(ClientCommand::ListSessions { reply })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+        ask(&self.inner.commands, |reply| ClientCommand::ListSessions {
+            reply,
+        })
+        .await
     }
 
     /// Stops the runtime and waits for the agent process to be gone.
@@ -647,7 +649,7 @@ impl AgentRuntime {
                 Ok(())
             }
             Err(error) => {
-                self.providers.on_failed(error.clone());
+                self.providers.on_failed(Some(error.clone()));
                 self.connection_lost(Some(AgentError::new(error))).await;
                 Err(AgentError::new("the agent could not be started"))
             }

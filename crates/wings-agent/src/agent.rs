@@ -304,36 +304,24 @@ impl Agent {
     /// is held until the session exists and the model is applied. `Err` means it
     /// never left, so the caller still owns the text.
     pub async fn prompt(&self, prompt: Prompt) -> Result<(), AgentError> {
-        // The handle may outlive the runtime; say so instead of waiting forever.
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        self.lifetime()
-            .commands
-            .send(ClientCommand::Prompt {
-                agent: self.id,
+        let id = self.id;
+        crate::client::ask(&self.lifetime().commands, move |reply| {
+            ClientCommand::Prompt {
+                agent: id,
                 prompt,
                 reply,
-            })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+            }
+        })
+        .await
     }
 
     /// Stops the running turn and drops this agent's permission requests.
     pub async fn cancel(&self) -> Result<(), AgentError> {
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        self.lifetime()
-            .commands
-            .send(ClientCommand::Cancel {
-                agent: self.id,
-                reply,
-            })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+        let id = self.id;
+        crate::client::ask(&self.lifetime().commands, move |reply| {
+            ClientCommand::Cancel { agent: id, reply }
+        })
+        .await
     }
 
     /// Chooses a value by its id; a boolean value arrives as "true"/"false".
@@ -342,20 +330,16 @@ impl Agent {
         config_id: String,
         value: String,
     ) -> Result<(), AgentError> {
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        self.lifetime()
-            .commands
-            .send(ClientCommand::SetConfigChoice {
-                agent: self.id,
+        let id = self.id;
+        crate::client::ask(&self.lifetime().commands, move |reply| {
+            ClientCommand::SetConfigChoice {
+                agent: id,
                 config_id,
                 value,
                 reply,
-            })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+            }
+        })
+        .await
     }
 
     /// Shows a message on this agent's error line.

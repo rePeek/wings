@@ -65,18 +65,14 @@ impl Permissions {
         id: PermissionId,
         selection: Option<String>,
     ) -> Result<(), AgentError> {
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        self.commands
-            .send(ClientCommand::ResolvePermission {
+        crate::client::ask(&self.commands, move |reply| {
+            ClientCommand::ResolvePermission {
                 id,
                 selection,
                 reply,
-            })
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?;
-        answer
-            .await
-            .map_err(|_| AgentError::new("the agent runtime is gone"))?
+            }
+        })
+        .await
     }
 }
 
