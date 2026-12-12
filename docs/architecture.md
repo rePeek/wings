@@ -88,7 +88,9 @@ following.
 Three floating surfaces exist: the permission dialog, Settings and the session
 picker. All are built on the framework dialog layer, so they trap focus, dismiss
 with `Escape` and restore focus. Permission options are whatever the agent
-offered, and the picker lists whatever sessions Goose reports.
+offered. The picker lists the sessions Goose reports in one response and filters
+them by title or id; the agent's cursor is ignored, so an agent that pages its
+history would show only the first page.
 
 Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Ctrl+,` settings (`Cmd+,` on
 macOS), `Enter` send, `Shift+Enter` newline, `Escape` dismiss the topmost overlay

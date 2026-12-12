@@ -10,11 +10,9 @@ use gpui_kit::{
     *,
 };
 
-/// Reports which stored session to open, that a new one is wanted, or that the
-/// next page should be fetched.
+/// Reports which stored session to open, or that a new one is wanted.
 pub(crate) struct SessionPicker {
     sessions: Vec<SessionInfo>,
-    next_cursor: Option<String>,
     error: Option<String>,
     search: Entity<InputState>,
     query: String,
@@ -29,7 +27,6 @@ pub(crate) struct SessionPicker {
 pub(crate) enum PickerEvent {
     Open(String),
     New,
-    More,
 }
 
 impl EventEmitter<PickerEvent> for SessionPicker {}
@@ -37,7 +34,6 @@ impl EventEmitter<PickerEvent> for SessionPicker {}
 impl SessionPicker {
     pub(crate) fn new(
         sessions: Vec<SessionInfo>,
-        next_cursor: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -57,7 +53,6 @@ impl SessionPicker {
         let focus = cx.focus_handle();
         Self {
             sessions,
-            next_cursor,
             error: None,
             search,
             query: String::new(),
@@ -69,14 +64,8 @@ impl SessionPicker {
     }
 
     /// A later listing replaces what the dialog shows without reopening it.
-    pub(crate) fn set_sessions(
-        &mut self,
-        sessions: Vec<SessionInfo>,
-        next_cursor: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionInfo>, cx: &mut Context<Self>) {
         self.sessions = sessions;
-        self.next_cursor = next_cursor;
         self.error = None;
         self.selected = self.selected.min(self.matches().len().saturating_sub(1));
         cx.notify();
@@ -88,8 +77,8 @@ impl SessionPicker {
         cx.notify();
     }
 
-    /// Filters the pages already fetched. ACP has no query parameter, so the
-    /// agent is asked for pages, not for matches.
+    /// Filters what the agent listed. ACP has no query parameter, so this narrows
+    /// what is here rather than asking for matches.
     fn matches(&self) -> Vec<&SessionInfo> {
         let query = self.query.trim().to_lowercase();
         self.sessions
@@ -163,7 +152,6 @@ impl Render for SessionPicker {
         }
 
         let empty = matches.is_empty();
-        let more = self.next_cursor.is_some() && self.query.trim().is_empty();
         div()
             .flex()
             .flex_col()
@@ -190,14 +178,6 @@ impl Render for SessionPicker {
                 )
             })
             .child(rows)
-            .when(more, |this| {
-                this.child(
-                    Button::new("sessions-more")
-                        .ghost()
-                        .label("More…")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::More))),
-                )
-            })
             .child(
                 Button::new("session-new")
                     .ghost()

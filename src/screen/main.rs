@@ -32,7 +32,6 @@ pub(crate) struct MainScreen {
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
     stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
-    stored_cursor: Option<String>,
     _updates: Task<()>,
     _quit: Subscription,
 }
@@ -96,7 +95,6 @@ impl MainScreen {
             picker: None,
             picker_subscription: None,
             stored: Vec::new(),
-            stored_cursor: None,
             _updates: task,
             _quit: quit,
         }
@@ -134,12 +132,8 @@ impl MainScreen {
             .update(cx, |sessions, cx| sessions.receive(event, cx));
         let mut effects = Vec::new();
         for notice in notices {
-            if let SessionsEvent::Listed {
-                sessions,
-                next_cursor,
-            } = &notice
-            {
-                self.store_listing(sessions.clone(), next_cursor.clone(), cx);
+            if let SessionsEvent::Listed(sessions) = &notice {
+                self.store_listing(sessions.clone(), cx);
                 continue;
             }
             if let SessionsEvent::ListFailed(message) = &notice {
@@ -164,15 +158,12 @@ impl MainScreen {
     fn store_listing(
         &mut self,
         stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
-        next_cursor: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.stored = stored;
-        self.stored_cursor = next_cursor;
         if let Some(picker) = self.picker.clone() {
             let stored = self.stored.clone();
-            let cursor = self.stored_cursor.clone();
-            picker.update(cx, |picker, cx| picker.set_sessions(stored, cursor, cx));
+            picker.update(cx, |picker, cx| picker.set_sessions(stored, cx));
         }
     }
 
@@ -270,9 +261,7 @@ impl MainScreen {
             return;
         }
         self.close_settings(window, cx);
-        let picker = cx.new(|cx| {
-            SessionPicker::new(self.stored.clone(), self.stored_cursor.clone(), window, cx)
-        });
+        let picker = cx.new(|cx| SessionPicker::new(self.stored.clone(), window, cx));
         self.picker_subscription =
             Some(
                 cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
@@ -281,7 +270,6 @@ impl MainScreen {
                         this.close_picker(window, cx);
                         this.new_session(window, cx);
                     }
-                    PickerEvent::More => this.more_sessions(cx),
                 }),
             );
         let weak = cx.entity().downgrade();
@@ -295,13 +283,6 @@ impl MainScreen {
             self.chat.update(cx, |chat, cx| chat.show_error(error, cx));
         }
         cx.notify();
-    }
-
-    /// Appends the next page the agent offered.
-    fn more_sessions(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.sessions.update(cx, |sessions, _| sessions.list()) {
-            self.chat.update(cx, |chat, cx| chat.show_error(error, cx));
-        }
     }
 
     fn open_stored(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -924,7 +905,6 @@ mod tests {
     fn listed(request: RequestId) -> BackendEvent {
         BackendEvent::Session(SessionEvent::Listed {
             request,
-            next_cursor: None,
             sessions: vec![
                 SessionInfo::new(SessionId::new("first"), std::path::PathBuf::from("/wings"))
                     .title("First chat"),

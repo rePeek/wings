@@ -38,11 +38,8 @@ pub(crate) enum SessionsEvent {
     CreateFailed,
     /// `session/load` failed; the previous session stays on screen.
     LoadFailed,
-    /// The agent reported a page of the sessions it has stored.
-    Listed {
-        sessions: Vec<SessionInfo>,
-        next_cursor: Option<String>,
-    },
+    /// The agent reported the sessions it has stored.
+    Listed(Vec<SessionInfo>),
     /// A listing failed. The connection is unaffected.
     ListFailed(String),
     /// Goose asks whether a tool may run; the request is answered elsewhere.
@@ -289,19 +286,12 @@ impl Sessions {
                 self.listing = None;
                 vec![SessionsEvent::ListFailed(message)]
             }
-            SessionEvent::Listed {
-                request,
-                sessions,
-                next_cursor,
-            } => {
+            SessionEvent::Listed { request, sessions } => {
                 if self.listing != Some(request) {
                     return vec![];
                 }
                 self.listing = None;
-                vec![SessionsEvent::Listed {
-                    sessions,
-                    next_cursor,
-                }]
+                vec![SessionsEvent::Listed(sessions)]
             }
             SessionEvent::ConfigOptions { id, options } => {
                 if let Some(session) = self.get(&id) {

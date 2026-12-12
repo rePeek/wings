@@ -236,7 +236,6 @@ pub(crate) enum SessionEvent {
     Listed {
         request: RequestId,
         sessions: Vec<SessionInfo>,
-        next_cursor: Option<String>,
     },
 }
 
@@ -883,11 +882,11 @@ async fn dispatch(
                 }))
                 .await
                 .is_ok(),
+            // One page is all the picker shows; the agent's cursor is ignored.
             Ok(response) => tx
                 .send(BackendEvent::Session(SessionEvent::Listed {
                     request,
                     sessions: response.sessions,
-                    next_cursor: response.next_cursor,
                 }))
                 .await
                 .is_ok(),
