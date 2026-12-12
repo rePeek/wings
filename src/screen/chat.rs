@@ -90,6 +90,7 @@ impl ChatScreen {
             SessionState::CreatingSession => Some("Starting the agent…"),
             SessionState::LoadingSession => Some("Loading the session…"),
             SessionState::Prompting => Some("Generating…"),
+            SessionState::Cancelling => Some("Stopping…"),
             SessionState::Disconnected => Some("Disconnected · press Enter to reconnect"),
             SessionState::Idle if !self.state.has_session => {
                 Some("Ask anything to start a session")
@@ -230,12 +231,18 @@ impl ChatScreen {
         let muted = cx.theme().muted_foreground;
         let notice = self.state.error.clone();
         let busy = self.state.state.is_busy();
-        let status = (busy && notice.is_none()).then_some("Generating…");
+        let stopping = self.state.state.is_cancelling();
+        let status = match (busy, stopping, notice.is_none()) {
+            (true, true, true) => Some("Stopping…"),
+            (true, false, true) => Some("Generating…"),
+            _ => None,
+        };
         let action = if busy {
             Button::new("submit")
                 .icon(IconName::Square)
                 .accessibility_label("Stop generating")
                 .tooltip("Stop")
+                .disabled(stopping)
                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
         } else {
             Button::new("submit")
@@ -286,7 +293,7 @@ impl Render for ChatScreen {
 mod tests {
     use super::{ChatScreen, ChatState};
     use crate::chat::Chat;
-    use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent, TurnId};
+    use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent};
     use crate::general::session::{
         Message, MessageContent, MessageId, Role, SessionState, Sessions,
     };
@@ -471,10 +478,20 @@ mod tests {
         let sessions = cx.new(|_| Sessions::new(Backend::from_sender(tx)));
         let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
         // A session already exists, so sending emits a Prompt immediately.
+        sessions.update(cx, |sessions, _| {
+            sessions
+                .load(SessionId::new("session"))
+                .expect("the backend channel is open");
+        });
+        let request = sessions.read_with(cx, |sessions, _| sessions.pending_request());
+        // The load command is not what this test is about.
+        let _ = commands.try_recv();
         let notices = sessions.update(cx, |sessions, cx| {
             sessions.receive(
                 BackendEvent::Session(SessionEvent::Loaded {
+                    request,
                     id: SessionId::new("session"),
+                    options: Vec::new(),
                 }),
                 cx,
             )
@@ -496,14 +513,11 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        assert_eq!(
-            commands.try_recv().unwrap(),
-            Command::Prompt {
-                turn: TurnId::new(1),
-                session: "session".into(),
-                text: "hello".into()
-            }
-        );
+        let Command::Prompt { session, text, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, "session");
+        assert_eq!(text, "hello");
         cx.update(|cx| assert_eq!(screen.read(cx).draft(cx), ""));
     }
 }

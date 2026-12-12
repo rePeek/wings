@@ -24,11 +24,17 @@ pub(crate) enum SessionState {
     CreatingSession,
     LoadingSession,
     Prompting,
+    /// Cancel was sent; the agent has not confirmed the turn ended yet.
+    Cancelling,
 }
 
 impl SessionState {
     pub(crate) fn is_busy(self) -> bool {
-        matches!(self, Self::Prompting)
+        matches!(self, Self::Prompting | Self::Cancelling)
+    }
+
+    pub(crate) fn is_cancelling(self) -> bool {
+        self == Self::Cancelling
     }
 
     /// The composer accepts a prompt only when no operation is already running.
@@ -44,7 +50,6 @@ pub(crate) struct Session {
     state: SessionState,
     error: Option<String>,
     active_turn: Option<TurnId>,
-    turns: u64,
     config_options: Vec<SessionConfigOption>,
 }
 
@@ -53,6 +58,7 @@ impl Session {
         id: SessionId,
         backend: Backend,
         conversation: Conversation,
+        config_options: Vec<SessionConfigOption>,
     ) -> Self {
         Self {
             id,
@@ -61,8 +67,7 @@ impl Session {
             state: SessionState::Idle,
             error: None,
             active_turn: None,
-            turns: 0,
-            config_options: Vec::new(),
+            config_options,
         }
     }
 
@@ -89,8 +94,7 @@ impl Session {
     /// Sends a prompt and records it. `false` means the request never reached
     /// the agent, so the caller must keep the text.
     pub(crate) fn prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        self.turns += 1;
-        let turn = TurnId::new(self.turns);
+        let turn = TurnId::next();
         if let Err(error) = self.backend.prompt(self.id.clone(), turn, text.clone()) {
             self.state = SessionState::Disconnected;
             self.error = Some(error);
@@ -104,11 +108,19 @@ impl Session {
         true
     }
 
+    /// Asks the agent to stop the running turn. The session is not idle until the
+    /// agent confirms it, and a second cancel is not sent.
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_busy() {
+        if self.state != SessionState::Prompting {
             return;
         }
-        let _ = self.backend.cancel(self.id.clone());
+        match self.backend.cancel(self.id.clone()) {
+            Ok(()) => self.state = SessionState::Cancelling,
+            Err(error) => {
+                self.error = Some(error);
+                self.state = SessionState::Disconnected;
+            }
+        }
         cx.notify();
     }
 
@@ -171,6 +183,22 @@ impl Session {
             return false;
         }
         true
+    }
+
+    /// Takes over a reloaded session: the transcript and options the agent just
+    /// reported replace what was there, and the session can answer again.
+    pub(crate) fn restore(
+        &mut self,
+        conversation: Conversation,
+        config_options: Vec<SessionConfigOption>,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversation = conversation;
+        self.config_options = config_options;
+        self.state = SessionState::Idle;
+        self.error = None;
+        self.active_turn = None;
+        cx.notify();
     }
 
     pub(crate) fn config_failed(&mut self, message: String, cx: &mut Context<Self>) {

@@ -28,6 +28,7 @@ pub(crate) struct MainScreen {
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
     stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
+    stored_cursor: Option<String>,
     _updates: Task<()>,
     _quit: Subscription,
 }
@@ -90,6 +91,7 @@ impl MainScreen {
             picker: None,
             picker_subscription: None,
             stored: Vec::new(),
+            stored_cursor: None,
             _updates: task,
             _quit: quit,
         }
@@ -127,8 +129,19 @@ impl MainScreen {
             .update(cx, |sessions, cx| sessions.receive(event, cx));
         let mut effects = Vec::new();
         for notice in notices {
-            if let SessionsEvent::Listed(stored) = &notice {
-                self.store_listing(stored.clone(), cx);
+            if let SessionsEvent::Listed {
+                sessions,
+                next_cursor,
+            } = &notice
+            {
+                self.store_listing(sessions.clone(), next_cursor.clone(), cx);
+                continue;
+            }
+            if let SessionsEvent::ListFailed(message) = &notice {
+                if let Some(picker) = self.picker.clone() {
+                    let message = message.clone();
+                    picker.update(cx, |picker, cx| picker.set_error(message, cx));
+                }
                 continue;
             }
             if let SessionsEvent::Permission(permission) = notice {
@@ -146,12 +159,15 @@ impl MainScreen {
     fn store_listing(
         &mut self,
         stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
+        next_cursor: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.stored = stored;
+        self.stored_cursor = next_cursor;
         if let Some(picker) = self.picker.clone() {
             let stored = self.stored.clone();
-            picker.update(cx, |picker, cx| picker.set_sessions(stored, cx));
+            let cursor = self.stored_cursor.clone();
+            picker.update(cx, |picker, cx| picker.set_sessions(stored, cursor, cx));
         }
     }
 
@@ -231,7 +247,8 @@ impl MainScreen {
             return;
         }
         self.close_settings(window, cx);
-        let picker = cx.new(|_| SessionPicker::new(self.stored.clone()));
+        let picker =
+            cx.new(|_| SessionPicker::new(self.stored.clone(), self.stored_cursor.clone()));
         self.picker_subscription =
             Some(
                 cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
@@ -240,6 +257,7 @@ impl MainScreen {
                         this.close_picker(window, cx);
                         this.new_session(window, cx);
                     }
+                    PickerEvent::More => this.more_sessions(cx),
                 }),
             );
         let weak = cx.entity().downgrade();
@@ -253,6 +271,13 @@ impl MainScreen {
             self.chat.update(cx, |chat, cx| chat.show_error(error, cx));
         }
         cx.notify();
+    }
+
+    /// Appends the next page the agent offered.
+    fn more_sessions(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.sessions.update(cx, |sessions, _| sessions.list()) {
+            self.chat.update(cx, |chat, cx| chat.show_error(error, cx));
+        }
     }
 
     fn open_stored(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,7 +381,7 @@ mod tests {
     use super::MainScreen;
     use crate::general::acp::{
         Backend, BackendEvent, BackendEvents, Command, ConnectionEvent, RequestId, SessionEvent,
-        TurnId, fixtures,
+        fixtures,
     };
     use crate::general::config::Config;
     use crate::general::session::{Message, SessionState as AppState};
@@ -405,7 +430,7 @@ mod tests {
             events,
         };
         if load {
-            harness.opened(SESSION, cx);
+            harness.open_session(SESSION, cx);
         }
         harness
     }
@@ -420,10 +445,33 @@ mod tests {
             cx.run_until_parked();
         }
 
-        fn opened(&self, id: &str, cx: &mut TestAppContext) {
+        /// Opens a session the way the picker does: ask, then answer the request.
+        fn open_session(&self, id: &str, cx: &mut TestAppContext) {
+            let request = self.load(id, cx);
+            self.opened(request, id, cx);
+        }
+
+        /// Starts a load and returns the request that will name its answer.
+        fn load(&self, id: &str, cx: &mut TestAppContext) -> RequestId {
+            let sessions = cx.update(|cx| self.app.read(cx).sessions.clone());
+            sessions.update(cx, |sessions, _| {
+                sessions
+                    .load(SessionId::new(id.to_owned()))
+                    .expect("the backend channel is open")
+            });
+            cx.run_until_parked();
+            let request = cx.update(|cx| sessions.read(cx).pending_request());
+            // The command itself is not what this caller is about.
+            let _ = self.commands.try_recv();
+            request
+        }
+
+        fn opened(&self, request: RequestId, id: &str, cx: &mut TestAppContext) {
             self.send(
                 BackendEvent::Session(SessionEvent::Loaded {
+                    request,
                     id: SessionId::new(id.to_owned()),
+                    options: Vec::new(),
                 }),
                 cx,
             );
@@ -450,15 +498,6 @@ mod tests {
                 Command::New { request } => request,
                 other => panic!("expected a create request, got {other:?}"),
             }
-        }
-
-        /// Starts a load the way a session picker would.
-        fn load(&self, id: &str, cx: &mut TestAppContext) {
-            let sessions = cx.update(|cx| self.app.read(cx).sessions.clone());
-            sessions.update(cx, |sessions, _| {
-                sessions.load(SessionId::new(id.to_owned())).unwrap()
-            });
-            cx.run_until_parked();
         }
 
         fn state(&self, cx: &mut TestAppContext) -> AppState {
@@ -544,14 +583,17 @@ mod tests {
     fn the_composer_sends_what_is_typed(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.type_and_send(cx, "hello");
-        assert_eq!(
-            harness.next(),
-            Command::Prompt {
-                turn: TurnId::new(1),
-                session: SESSION.into(),
-                text: "hello".into()
-            }
-        );
+        let Command::Prompt {
+            turn,
+            session,
+            text,
+        } = harness.next()
+        else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, SESSION);
+        assert_eq!(text, "hello");
+        let _ = turn;
         assert_eq!(harness.state(cx), AppState::Prompting);
         assert_eq!(harness.draft(cx), "");
     }
@@ -606,7 +648,9 @@ mod tests {
     fn running_turn_keeps_the_input_until_it_finishes(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.type_and_send(cx, "first");
-        assert!(matches!(harness.next(), Command::Prompt { .. }));
+        let Command::Prompt { turn, .. } = harness.next() else {
+            panic!("expected a prompt");
+        };
 
         harness.type_and_send(cx, "second");
         cx.update_window(harness.handle, |_, window, cx| {
@@ -615,21 +659,18 @@ mod tests {
         .unwrap();
         assert!(harness.commands.try_recv().is_err());
 
-        harness.send(fixtures::finished(SESSION, TurnId::new(1)), cx);
+        harness.send(fixtures::finished(SESSION, turn), cx);
         assert_eq!(harness.state(cx), AppState::Idle);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("enter", cx);
         })
         .unwrap();
-        assert_eq!(
-            harness.next(),
-            Command::Prompt {
-                turn: TurnId::new(2),
-                session: SESSION.into(),
-                text: "second".into()
-            }
-        );
+        let Command::Prompt { session, text, .. } = harness.next() else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, SESSION);
+        assert_eq!(text, "second");
     }
 
     #[gpui_kit::test]
@@ -724,10 +765,11 @@ mod tests {
         harness.send(history(SESSION, "current answer"), cx);
         assert_eq!(harness.messages(cx).len(), 1);
 
-        harness.load("session-b", cx);
+        let request = harness.load("session-b", cx);
         harness.send(history("session-b", "stale history"), cx);
         harness.send(
             BackendEvent::Session(SessionEvent::LoadFailed {
+                request,
                 id: SessionId::new("session-b"),
                 message: "load failed".into(),
             }),
@@ -746,10 +788,10 @@ mod tests {
         let harness = open(cx);
         harness.send(history(SESSION, "current answer"), cx);
 
-        harness.load("session-b", cx);
+        let request = harness.load("session-b", cx);
         harness.send(history("session-b", "loaded history"), cx);
         assert_eq!(harness.state(cx), AppState::LoadingSession);
-        harness.opened("session-b", cx);
+        harness.opened(request, "session-b", cx);
 
         assert_eq!(harness.state(cx), AppState::Idle);
         let messages = harness.messages(cx);
@@ -761,8 +803,14 @@ mod tests {
     #[gpui_kit::test]
     fn a_load_still_needs_an_agent_command(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.load("session-b", cx);
-        assert_eq!(harness.next(), Command::Load("session-b".into()));
+        let sessions = cx.update(|cx| harness.app.read(cx).sessions.clone());
+        sessions.update(cx, |sessions, _| {
+            sessions.load(SessionId::new("session-b")).unwrap()
+        });
+        assert!(matches!(
+            harness.next(),
+            Command::Load { id, .. } if id == "session-b"
+        ));
     }
 
     #[gpui_kit::test]
@@ -781,21 +829,32 @@ mod tests {
         harness.type_and_send(cx, "hello");
 
         // No session yet, so the draft becomes a session request.
-        harness.create_request();
+        let request = harness.create_request();
         assert_eq!(harness.state(cx), AppState::CreatingSession);
 
-        harness.opened("session", cx);
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("session"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
 
         // The buffered draft is sent as soon as the session exists.
-        assert_eq!(
-            harness.next(),
-            Command::Prompt {
-                turn: TurnId::new(1),
-                session: SESSION.into(),
-                text: "hello".into()
-            }
-        );
+        let Command::Prompt {
+            turn,
+            session,
+            text,
+        } = harness.next()
+        else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, SESSION);
+        assert_eq!(text, "hello");
         assert_eq!(harness.state(cx), AppState::Prompting);
+        harness.send(fixtures::finished(SESSION, turn), cx);
+        assert_eq!(harness.state(cx), AppState::Idle);
     }
 
     #[gpui_kit::test]
@@ -818,21 +877,37 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_message_after_a_dropped_connection_opens_a_new_session(cx: &mut TestAppContext) {
-        let harness = open_with(cx, false);
+    fn a_message_after_a_dropped_connection_resumes_the_session(cx: &mut TestAppContext) {
+        let harness = open(cx);
         harness.disconnected(cx);
 
         harness.type_and_send(cx, "again");
-        harness.create_request();
+        // The session the user was in is loaded again instead of a new one.
+        assert!(matches!(
+            harness.next(),
+            Command::Load { id, .. } if id == SESSION
+        ));
+        let request = cx.update(|cx| harness.app.read(cx).sessions.clone());
+        let request = cx.update(|cx| request.read(cx).pending_request());
+        harness.opened(request, SESSION, cx);
+        let Command::Prompt { session, text, .. } = harness.next() else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, SESSION);
+        assert_eq!(text, "again");
     }
 
-    fn listed() -> BackendEvent {
-        BackendEvent::Session(SessionEvent::Listed(vec![
-            SessionInfo::new(SessionId::new("first"), std::path::PathBuf::from("/wings"))
-                .title("First chat"),
-            SessionInfo::new(SessionId::new("second"), std::path::PathBuf::from("/wings"))
-                .title("Second chat"),
-        ]))
+    fn listed(request: RequestId) -> BackendEvent {
+        BackendEvent::Session(SessionEvent::Listed {
+            request,
+            next_cursor: None,
+            sessions: vec![
+                SessionInfo::new(SessionId::new("first"), std::path::PathBuf::from("/wings"))
+                    .title("First chat"),
+                SessionInfo::new(SessionId::new("second"), std::path::PathBuf::from("/wings"))
+                    .title("Second chat"),
+            ],
+        })
     }
 
     #[gpui_kit::test]
@@ -845,19 +920,24 @@ mod tests {
         })
         .unwrap();
         // Opening the dialog asks the agent for what it has stored.
-        assert_eq!(harness.next(), Command::List);
-        harness.send(listed(), cx);
+        let Command::List { request } = harness.next() else {
+            panic!("expected a listing request");
+        };
+        harness.send(listed(request), cx);
 
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("session-second", cx);
         })
         .unwrap();
-        assert_eq!(harness.next(), Command::Load("second".into()));
+        let Command::Load { request, id } = harness.next() else {
+            panic!("expected a load request");
+        };
+        assert_eq!(id, "second");
         assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
 
         harness.send(history("second", "stored answer"), cx);
-        harness.opened("second", cx);
+        harness.opened(request, "second", cx);
         assert_eq!(harness.state(cx), AppState::Idle);
         assert_eq!(harness.messages(cx)[0].text(), "stored answer");
     }

@@ -144,13 +144,20 @@ impl RequestId {
     }
 }
 
-/// Identifies one prompt turn within a session.
+/// Identifies one prompt turn. Turns are numbered per connection, not per session:
+/// a session entity can be reused or rebuilt, and a turn id must never repeat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TurnId(u64);
 
 impl TurnId {
-    pub(crate) fn new(value: u64) -> Self {
-        Self(value)
+    #[cfg(test)]
+    pub(crate) fn from_after(turn: Self) -> Self {
+        Self(turn.0 + 1000)
+    }
+
+    pub(crate) fn next() -> Self {
+        static TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
     }
 }
 
@@ -168,10 +175,14 @@ pub(crate) enum SessionEvent {
     Created {
         request: RequestId,
         id: SessionId,
+        options: Vec<SessionConfigOption>,
     },
     /// `session/load` succeeded and the history has been streamed.
     Loaded {
+        request: RequestId,
         id: SessionId,
+        /// Options the agent reports up front, before any update arrives.
+        options: Vec<SessionConfigOption>,
     },
     /// Streamed content. Boxed: one notification is far larger than the other
     /// variants and every event crosses a channel.
@@ -187,7 +198,13 @@ pub(crate) enum SessionEvent {
         message: String,
     },
     LoadFailed {
+        request: RequestId,
         id: SessionId,
+        message: String,
+    },
+    /// A listing failed. It says nothing about the connection.
+    ListFailed {
+        request: RequestId,
         message: String,
     },
     /// The agent reported its configuration options (model, thinking effort, …).
@@ -200,7 +217,11 @@ pub(crate) enum SessionEvent {
         id: SessionId,
         message: String,
     },
-    Listed(Vec<SessionInfo>),
+    Listed {
+        request: RequestId,
+        sessions: Vec<SessionInfo>,
+        next_cursor: Option<String>,
+    },
 }
 
 /// What a provider flow reported.
@@ -226,8 +247,13 @@ pub(crate) enum Command {
     New {
         request: RequestId,
     },
-    List,
-    Load(String),
+    List {
+        request: RequestId,
+    },
+    Load {
+        request: RequestId,
+        id: String,
+    },
     Prompt {
         turn: TurnId,
         session: String,
@@ -254,8 +280,10 @@ impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::New { request: a }, Self::New { request: b }) => a == b,
-            (Self::List, Self::List) => true,
-            (Self::Load(a), Self::Load(b)) => a == b,
+            (Self::List { request: a }, Self::List { request: b }) => a == b,
+            (Self::Load { request: ar, id: a }, Self::Load { request: br, id: b }) => {
+                ar == br && a == b
+            }
             (
                 Self::Prompt {
                     turn: at,
@@ -334,15 +362,18 @@ impl Backend {
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn load_session(&self, id: SessionId) -> BackendResult<()> {
+    pub(crate) fn load_session(&self, request: RequestId, id: SessionId) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::Load(id.to_string()))
+            .send_blocking(Command::Load {
+                request,
+                id: id.to_string(),
+            })
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn list_sessions(&self) -> BackendResult<()> {
+    pub(crate) fn list_sessions(&self, request: RequestId) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::List)
+            .send_blocking(Command::List { request })
             .map_err(|_| "Goose is not running".to_owned())
     }
 
@@ -792,18 +823,20 @@ async fn dispatch(
                 .send(BackendEvent::Session(SessionEvent::Created {
                     request,
                     id: SessionId::new(response.session_id.to_string()),
+                    options: response.config_options.unwrap_or_default(),
                 }))
                 .await
                 .is_ok(),
         },
-        Command::Load(id) if !caps.load_session => tx
+        Command::Load { request, id } if !caps.load_session => tx
             .send(BackendEvent::Session(SessionEvent::LoadFailed {
+                request,
                 id: SessionId::new(id),
                 message: "This agent cannot load sessions".to_owned(),
             }))
             .await
             .is_ok(),
-        Command::Load(id) => match connection
+        Command::Load { request, id } => match connection
             .send_request(LoadSessionRequest::new(
                 SessionId::new(id.clone()),
                 cwd.to_path_buf(),
@@ -813,37 +846,47 @@ async fn dispatch(
         {
             Err(error) => tx
                 .send(BackendEvent::Session(SessionEvent::LoadFailed {
+                    request,
                     id: SessionId::new(id),
                     message: error.to_string(),
                 }))
                 .await
                 .is_ok(),
-            Ok(_) => tx
+            Ok(response) => tx
                 .send(BackendEvent::Session(SessionEvent::Loaded {
+                    request,
                     id: SessionId::new(id),
+                    options: response.config_options.unwrap_or_default(),
                 }))
                 .await
                 .is_ok(),
         },
-        Command::List if caps.session_capabilities.list.is_none() => tx
-            .send(BackendEvent::Session(SessionEvent::Listed(Vec::new())))
+        Command::List { request } if caps.session_capabilities.list.is_none() => tx
+            .send(BackendEvent::Session(SessionEvent::ListFailed {
+                request,
+                message: "This agent cannot list sessions".to_owned(),
+            }))
             .await
             .is_ok(),
-        Command::List => match connection
+        Command::List { request } => match connection
             .send_request(ListSessionsRequest::new())
             .block_task()
             .await
         {
+            // A listing failure says nothing about the connection.
             Err(error) => tx
-                .send(BackendEvent::Connection(ConnectionEvent::Failed(
-                    error.to_string(),
-                )))
+                .send(BackendEvent::Session(SessionEvent::ListFailed {
+                    request,
+                    message: error.to_string(),
+                }))
                 .await
                 .is_ok(),
             Ok(response) => tx
-                .send(BackendEvent::Session(SessionEvent::Listed(
-                    response.sessions,
-                )))
+                .send(BackendEvent::Session(SessionEvent::Listed {
+                    request,
+                    sessions: response.sessions,
+                    next_cursor: response.next_cursor,
+                }))
                 .await
                 .is_ok(),
         },
@@ -1107,7 +1150,7 @@ mod goose_tests {
 
 #[cfg(test)]
 mod lifecycle_tests {
-    use super::{Backend, BackendEvent, ConnectionEvent};
+    use super::{Backend, BackendEvent, ConnectionEvent, RequestId};
     use std::time::Duration;
 
     /// End-to-end check of the wiring the window uses. Nothing is spawned until
@@ -1123,7 +1166,7 @@ mod lifecycle_tests {
         );
 
         backend
-            .list_sessions()
+            .list_sessions(RequestId::new(1))
             .expect("the command channel should stay open");
         let first = tokio::time::timeout(Duration::from_secs(60), events.events.recv())
             .await

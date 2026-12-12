@@ -42,13 +42,19 @@ impl Chat {
                 effects.push(ChatEffect::RestoreDraft(text));
             }
         } else {
-            // No session yet: hold the draft until Goose confirms one.
+            // Hold the draft until a session can answer. A connection that dropped
+            // resumes the session the user was in instead of starting another one;
+            // the agent may already have run part of the lost turn.
             self.pending_prompt = Some(text);
-            if self
-                .sessions
-                .update(cx, |sessions, _| sessions.create())
-                .is_err()
-            {
+            let resume = self
+                .active
+                .as_ref()
+                .map(|session| session.read(cx).id().clone());
+            let result = match resume {
+                Some(id) => self.sessions.update(cx, |sessions, _| sessions.load(id)),
+                None => self.sessions.update(cx, |sessions, _| sessions.create()),
+            };
+            if result.is_err() {
                 effects.extend(self.restore_draft());
             }
         }
@@ -118,7 +124,7 @@ impl Chat {
             // Permissions are queued by the module that owns them.
             SessionsEvent::Permission(_) => {}
             // The session picker shows listings, not Chat.
-            SessionsEvent::Listed(_) => {}
+            SessionsEvent::Listed { .. } | SessionsEvent::ListFailed(_) => {}
         }
         cx.notify();
         effects
@@ -184,7 +190,7 @@ impl Chat {
 mod tests {
     use crate::chat::{Chat, ChatEffect};
     use crate::general::acp::{
-        Backend, BackendEvent, Command, ConnectionEvent, RequestId, SessionEvent, TurnId,
+        Backend, BackendEvent, Command, ConnectionEvent, RequestId, SessionEvent,
     };
     use crate::general::session::{SessionState, Sessions};
     use agent_client_protocol::schema::v1::SessionId;
@@ -225,9 +231,19 @@ mod tests {
         }
 
         fn open_session(&self, id: &str, cx: &mut TestAppContext) -> Vec<ChatEffect> {
+            let request = self.sessions.update(cx, |sessions, _| {
+                sessions
+                    .load(SessionId::new(id.to_owned()))
+                    .expect("the backend channel is open");
+                sessions.pending_request()
+            });
+            // The command itself is not what this test is about.
+            let _ = self.commands.try_recv();
             self.feed(
                 BackendEvent::Session(SessionEvent::Loaded {
+                    request,
                     id: SessionId::new(id.to_owned()),
+                    options: Vec::new(),
                 }),
                 cx,
             )
@@ -272,14 +288,11 @@ mod tests {
         assert_eq!(harness.state(cx), SessionState::CreatingSession);
 
         harness.open_session("one", cx);
-        assert_eq!(
-            harness.commands.try_recv().unwrap(),
-            Command::Prompt {
-                turn: TurnId::new(1),
-                session: "one".into(),
-                text: "hello".into()
-            }
-        );
+        let Command::Prompt { session, text, .. } = harness.commands.try_recv().unwrap() else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, "one");
+        assert_eq!(text, "hello");
         assert_eq!(harness.state(cx), SessionState::Prompting);
         assert_eq!(harness.messages(cx), 1);
     }
@@ -349,10 +362,14 @@ mod tests {
         harness.open_session("one", cx);
         harness.send("hello", cx);
         assert_eq!(harness.state(cx), SessionState::Prompting);
+        let Command::Prompt { turn, .. } = harness.commands.try_recv().unwrap() else {
+            panic!("expected a prompt");
+        };
 
+        // A result for a turn this session no longer runs is ignored.
         harness.feed(
             BackendEvent::Session(SessionEvent::Finished {
-                turn: TurnId::new(9999),
+                turn: crate::general::acp::TurnId::from_after(turn),
                 id: SessionId::new("one"),
                 result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
                     agent_client_protocol::schema::v1::StopReason::EndTurn,
@@ -364,15 +381,19 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_disconnected_session_is_kept_until_the_next_prompt(cx: &mut TestAppContext) {
+    fn a_disconnected_session_is_resumed_rather_than_replaced(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session("one", cx);
         harness.feed(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
         assert_eq!(harness.state(cx), SessionState::Disconnected);
 
-        // The transcript stays on screen, but sending opens a new session.
+        // The transcript stays on screen and the same session is loaded again:
+        // the agent may already have run part of the lost turn.
         harness.send("again", cx);
-        harness.create_request();
-        assert_eq!(harness.state(cx), SessionState::CreatingSession);
+        assert!(matches!(
+            harness.commands.try_recv().unwrap(),
+            Command::Load { id, .. } if id == "one"
+        ));
+        assert_eq!(harness.state(cx), SessionState::LoadingSession);
     }
 }

@@ -21,7 +21,9 @@ use crate::general::acp::{
     Backend, BackendEvent, BackendResult, ConnectionEvent, PendingPermission, RequestId,
     SessionEvent,
 };
-use agent_client_protocol::schema::v1::{SessionId, SessionInfo, SessionNotification};
+use agent_client_protocol::schema::v1::{
+    SessionConfigOption, SessionId, SessionInfo, SessionNotification,
+};
 use gpui_kit::*;
 use std::collections::HashMap;
 
@@ -33,8 +35,13 @@ pub(crate) enum SessionsEvent {
     CreateFailed,
     /// `session/load` failed; the previous session stays on screen.
     LoadFailed,
-    /// The agent reported the sessions it has stored.
-    Listed(Vec<SessionInfo>),
+    /// The agent reported a page of the sessions it has stored.
+    Listed {
+        sessions: Vec<SessionInfo>,
+        next_cursor: Option<String>,
+    },
+    /// A listing failed. The connection is unaffected.
+    ListFailed(String),
     /// Goose asks whether a tool may run; the request is answered elsewhere.
     Permission(Box<PendingPermission>),
     /// The connection dropped and every session lost its turn.
@@ -58,12 +65,22 @@ impl PendingKind {
     fn is_loading(&self, id: &SessionId) -> bool {
         matches!(self, Self::Load(loading) if loading == id)
     }
+
+    fn is_new(&self) -> bool {
+        matches!(self, Self::New)
+    }
+
+    fn is_load(&self) -> bool {
+        matches!(self, Self::Load(_))
+    }
 }
 
 pub(crate) struct Sessions {
     backend: Backend,
     sessions: HashMap<SessionId, Entity<Session>>,
     pending: Option<PendingSession>,
+    /// The listing request whose answer is still wanted.
+    listing: Option<RequestId>,
     requests: u64,
     disconnected: bool,
     error: Option<String>,
@@ -75,6 +92,7 @@ impl Sessions {
             backend,
             sessions: HashMap::new(),
             pending: None,
+            listing: None,
             requests: 0,
             disconnected: false,
             error: None,
@@ -134,28 +152,43 @@ impl Sessions {
         Ok(())
     }
 
-    /// Asks Goose to load a session's history. The entity is created only after
-    /// `Loaded` arrives, so the current transcript stays until it succeeds.
-    pub(crate) fn list(&mut self) -> BackendResult<()> {
-        self.backend
-            .list_sessions()
-            .map_err(|error| error.to_string())
-    }
-
+    /// Asks Goose to load a session's history, which is also how a session is
+    /// resumed after the connection dropped.
     pub(crate) fn load(&mut self, id: SessionId) -> BackendResult<()> {
         self.disconnected = false;
         self.error = None;
+        let request = self.next_request();
         self.pending = Some(PendingSession {
-            request: self.next_request(),
+            request,
             kind: PendingKind::Load(id.clone()),
             conversation: Conversation::new(),
         });
-        if let Err(error) = self.backend.load_session(id) {
+        if let Err(error) = self.backend.load_session(request, id) {
             self.pending = None;
             self.disconnected = true;
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn list(&mut self) -> BackendResult<()> {
+        let request = self.next_request();
+        self.listing = Some(request);
+        if let Err(error) = self.backend.list_sessions(request) {
+            self.listing = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The request whose answer is still outstanding, for tests that answer it.
+    #[cfg(test)]
+    pub(crate) fn pending_request(&self) -> RequestId {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.request)
+            .or(self.listing)
+            .expect("an outstanding request")
     }
 
     fn next_request(&mut self) -> RequestId {
@@ -193,33 +226,36 @@ impl Sessions {
         cx: &mut Context<Self>,
     ) -> Vec<SessionsEvent> {
         match event {
-            SessionEvent::Created { request, id } => {
-                let expected = matches!(
-                    &self.pending,
-                    Some(PendingSession {
-                        request: pending,
-                        kind: PendingKind::New,
-                        ..
-                    }) if *pending == request
-                );
-                if !expected {
+            SessionEvent::Created {
+                request,
+                id,
+                options,
+            } => {
+                if !self.expects(request, PendingKind::is_new) {
                     return vec![];
                 }
                 self.pending = None;
-                self.open(id, Conversation::new(), cx).into_iter().collect()
+                self.open(id, Conversation::new(), options, cx)
+                    .into_iter()
+                    .collect()
             }
-            SessionEvent::Loaded { id } => {
-                // A load commits the history streamed while it ran; anything else
-                // opens an empty transcript.
-                let conversation = match self.pending.take() {
-                    Some(PendingSession {
-                        kind: PendingKind::Load(loading),
-                        conversation,
-                        ..
-                    }) if loading == id => conversation,
-                    _ => Conversation::new(),
-                };
-                self.open(id, conversation, cx).into_iter().collect()
+            SessionEvent::Loaded {
+                request,
+                id,
+                options,
+            } => {
+                if !self.expects_load(request, &id) {
+                    return vec![];
+                }
+                // A load commits the history streamed while it ran.
+                let conversation = self
+                    .pending
+                    .take()
+                    .map(|pending| pending.conversation)
+                    .unwrap_or_default();
+                self.open(id, conversation, options, cx)
+                    .into_iter()
+                    .collect()
             }
             SessionEvent::Update(notification) => {
                 self.apply(*notification, cx);
@@ -232,33 +268,45 @@ impl Sessions {
                 vec![]
             }
             SessionEvent::CreateFailed { request, message } => {
-                let expected = matches!(
-                    &self.pending,
-                    Some(PendingSession {
-                        request: pending,
-                        kind: PendingKind::New,
-                        ..
-                    }) if *pending == request
-                );
-                if !expected {
+                if !self.expects(request, PendingKind::is_new) {
                     return vec![];
                 }
                 self.pending = None;
                 self.error = Some(message);
                 vec![SessionsEvent::CreateFailed]
             }
-            SessionEvent::LoadFailed { id, message } => {
-                if matches!(
-                    &self.pending,
-                    Some(PendingSession {
-                        kind: PendingKind::Load(loading),
-                        ..
-                    }) if *loading == id
-                ) {
-                    self.pending = None;
+            SessionEvent::LoadFailed {
+                request,
+                id,
+                message,
+            } => {
+                if !self.expects_load(request, &id) {
+                    return vec![];
                 }
+                self.pending = None;
                 self.error = Some(message);
                 vec![SessionsEvent::LoadFailed]
+            }
+            SessionEvent::ListFailed { request, message } => {
+                if self.listing != Some(request) {
+                    return vec![];
+                }
+                self.listing = None;
+                vec![SessionsEvent::ListFailed(message)]
+            }
+            SessionEvent::Listed {
+                request,
+                sessions,
+                next_cursor,
+            } => {
+                if self.listing != Some(request) {
+                    return vec![];
+                }
+                self.listing = None;
+                vec![SessionsEvent::Listed {
+                    sessions,
+                    next_cursor,
+                }]
             }
             SessionEvent::ConfigOptions { id, options } => {
                 if let Some(session) = self.get(&id) {
@@ -272,22 +320,54 @@ impl Sessions {
                 }
                 vec![]
             }
-            SessionEvent::Listed(sessions) => vec![SessionsEvent::Listed(sessions)],
         }
     }
 
+    /// Whether the pending request is the one this answer belongs to.
+    fn expects(&self, request: RequestId, kind: fn(&PendingKind) -> bool) -> bool {
+        matches!(
+            &self.pending,
+            Some(PendingSession {
+                request: pending,
+                kind: pending_kind,
+                ..
+            }) if *pending == request && kind(pending_kind)
+        )
+    }
+
+    fn expects_load(&self, request: RequestId, id: &SessionId) -> bool {
+        self.expects(request, PendingKind::is_load) && self.pending_load_matches(id)
+    }
+
+    fn pending_load_matches(&self, id: &SessionId) -> bool {
+        matches!(
+            &self.pending,
+            Some(PendingSession {
+                kind: PendingKind::Load(loading),
+                ..
+            }) if loading == id
+        )
+    }
+    /// Opens a session, reusing the entity when this id is already loaded so that
+    /// every owner keeps the same handle across a reload.
     fn open(
         &mut self,
         id: SessionId,
         conversation: Conversation,
+        options: Vec<SessionConfigOption>,
         cx: &mut Context<Self>,
     ) -> Option<SessionsEvent> {
-        let backend = self.backend.clone();
-        let session =
-            cx.new(|_| Session::with_conversation(id.clone(), backend.clone(), conversation));
-        self.sessions.insert(id, session.clone());
         self.disconnected = false;
         self.error = None;
+        if let Some(session) = self.sessions.get(&id).cloned() {
+            session.update(cx, |session, cx| session.restore(conversation, options, cx));
+            return Some(SessionsEvent::Opened(session));
+        }
+        let backend = self.backend.clone();
+        let session = cx.new(|_| {
+            Session::with_conversation(id.clone(), backend.clone(), conversation, options)
+        });
+        self.sessions.insert(id, session.clone());
         Some(SessionsEvent::Opened(session))
     }
 
@@ -329,7 +409,7 @@ impl Sessions {
 
 #[cfg(test)]
 mod tests {
-    use crate::general::acp::{Backend, BackendEvent, Command, RequestId, SessionEvent, TurnId};
+    use crate::general::acp::{Backend, BackendEvent, Command, RequestId, SessionEvent};
     use crate::general::session::{SessionState, Sessions};
     use agent_client_protocol::schema::v1::{
         ConfigOptionUpdate, PromptResponse, SessionConfigOption, SessionConfigOptionValue,
@@ -343,11 +423,27 @@ mod tests {
         (sessions, commands)
     }
 
-    fn opened(sessions: &Entity<Sessions>, id: &str, cx: &mut TestAppContext) {
+    /// Opens a session the way the picker does: ask, then answer the request.
+    fn opened(
+        sessions: &Entity<Sessions>,
+        commands: &async_channel::Receiver<Command>,
+        id: &str,
+        cx: &mut TestAppContext,
+    ) {
+        let request = sessions.update(cx, |sessions, _| {
+            sessions
+                .load(SessionId::new(id.to_owned()))
+                .expect("the backend channel is open");
+            sessions.pending_request()
+        });
+        // The command itself is not what this test is about.
+        let _ = commands.try_recv();
         sessions.update(cx, |sessions, cx| {
             sessions.receive(
                 BackendEvent::Session(SessionEvent::Loaded {
+                    request,
                     id: SessionId::new(id.to_owned()),
+                    options: Vec::new(),
                 }),
                 cx,
             );
@@ -370,8 +466,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn config_options_follow_the_agent(cx: &mut TestAppContext) {
-        let (sessions, _commands) = open(cx);
-        opened(&sessions, "one", cx);
+        let (sessions, commands) = open(cx);
+        opened(&sessions, &commands, "one", cx);
         let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
         assert!(cx.update(|cx| session.read(cx).config_options().is_empty()));
 
@@ -395,7 +491,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_config_change_is_sent_to_the_agent(cx: &mut TestAppContext) {
         let (sessions, commands) = open(cx);
-        opened(&sessions, "one", cx);
+        opened(&sessions, &commands, "one", cx);
         let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
 
         session.update(cx, |session, cx| {
@@ -418,17 +514,19 @@ mod tests {
     #[gpui_kit::test]
     fn a_failed_turn_leaves_the_session_idle(cx: &mut TestAppContext) {
         let (sessions, commands) = open(cx);
-        opened(&sessions, "one", cx);
+        opened(&sessions, &commands, "one", cx);
         let session = cx.update(|cx| sessions.read(cx).get(&SessionId::new("one")).unwrap());
         session.update(cx, |session, cx| {
             session.prompt("hello".into(), cx);
         });
-        commands.try_recv().unwrap();
+        let Command::Prompt { turn, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a prompt");
+        };
 
         sessions.update(cx, |sessions, cx| {
             sessions.receive(
                 BackendEvent::Session(SessionEvent::Finished {
-                    turn: TurnId::new(1),
+                    turn,
                     id: SessionId::new("one"),
                     result: Ok(PromptResponse::new(StopReason::EndTurn)),
                 }),
@@ -443,6 +541,7 @@ mod tests {
                 BackendEvent::Session(SessionEvent::Created {
                     request: RequestId::new(9999),
                     id: SessionId::new("ghost"),
+                    options: Vec::new(),
                 }),
                 cx,
             );
