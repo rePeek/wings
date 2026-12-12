@@ -12,6 +12,7 @@ use agent_client_protocol::schema::v1::{
     SessionConfigSelectOptions, SessionId, SessionUpdate, StopReason,
 };
 use gpui_kit::{Context, EventEmitter};
+use std::rc::Rc;
 
 /// Connection and turn state, as the interface reports it.
 ///
@@ -53,6 +54,8 @@ pub(crate) struct Session {
     error: Option<String>,
     active_turn: Option<TurnId>,
     config_options: Vec<SessionConfigOption>,
+    /// The screen's shape of the options, rebuilt only when they change.
+    config_views: Rc<Vec<ConfigOptionView>>,
     /// A config change is on its way to the agent; prompts wait for it.
     configuring: bool,
 }
@@ -64,6 +67,7 @@ impl Session {
         conversation: Conversation,
         config_options: Vec<SessionConfigOption>,
     ) -> Self {
+        let config_views = Rc::new(views(&config_options));
         Self {
             id,
             backend,
@@ -72,6 +76,7 @@ impl Session {
             error: None,
             active_turn: None,
             config_options,
+            config_views,
             configuring: false,
         }
     }
@@ -137,7 +142,8 @@ impl Session {
     pub(crate) fn apply(&mut self, update: SessionUpdate, cx: &mut Context<Self>) {
         // The agent's own view of its options wins, so the screen never drifts.
         if let SessionUpdate::ConfigOptionUpdate(update) = &update {
-            self.config_options = update.config_options.clone();
+            let options = update.config_options.clone();
+            self.replace_options(options);
         }
         for change in self.conversation.apply(update) {
             cx.emit(change);
@@ -155,9 +161,40 @@ impl Session {
         options: Vec<SessionConfigOption>,
         cx: &mut Context<Self>,
     ) {
-        self.config_options = options;
+        self.replace_options(options);
         self.configuring = false;
         cx.notify();
+    }
+
+    /// The options as the composer shows them.
+    pub(crate) fn config_option_views(&self) -> Rc<Vec<ConfigOptionView>> {
+        self.config_views.clone()
+    }
+
+    /// Chooses a value by its id; a boolean value arrives as "true"/"false".
+    pub(crate) fn set_config_choice(
+        &mut self,
+        config_id: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let option = self
+            .config_options
+            .iter()
+            .find(|option| option.id.to_string() == config_id);
+        let value = match option.map(|option| &option.kind) {
+            Some(SessionConfigKind::Boolean(_)) => {
+                SessionConfigOptionValue::boolean(value == "true")
+            }
+            _ => SessionConfigOptionValue::value_id(value.clone()),
+        };
+        self.set_config_option(config_id, value, cx)
+    }
+
+    /// Replaces the agent's options and the screen's shape of them together.
+    fn replace_options(&mut self, options: Vec<SessionConfigOption>) {
+        self.config_options = options;
+        self.config_views = Rc::new(views(&self.config_options));
     }
 
     /// Asks the agent to change one option. The answer arrives as an update, so
@@ -198,7 +235,7 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         self.conversation = conversation;
-        self.config_options = config_options;
+        self.replace_options(config_options);
         self.state = SessionState::Idle;
         self.error = None;
         self.active_turn = None;
@@ -252,8 +289,7 @@ impl Session {
 }
 
 /// One configuration option as the interface shows it: a name, the value in
-/// effect, and the choices the agent offers. Boolean options become two choices,
-/// so the composer needs a single kind of control.
+/// effect, and the choices the agent offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfigOptionView {
     pub(crate) id: String,
@@ -262,57 +298,37 @@ pub(crate) struct ConfigOptionView {
     pub(crate) choices: Vec<(String, String)>,
 }
 
-impl Session {
-    pub(crate) fn config_option_views(&self) -> Vec<ConfigOptionView> {
-        self.config_options
-            .iter()
-            .map(|option| {
-                let (current, choices) = match &option.kind {
-                    SessionConfigKind::Select(select) => (
-                        select.current_value.to_string(),
-                        select_options(&select.options),
-                    ),
-                    SessionConfigKind::Boolean(boolean) => {
-                        let current = boolean.current_value;
-                        (
-                            current.to_string(),
-                            vec![
-                                ("true".to_owned(), "On".to_owned()),
-                                ("false".to_owned(), "Off".to_owned()),
-                            ],
-                        )
-                    }
-                    _ => (String::new(), Vec::new()),
-                };
-                ConfigOptionView {
-                    id: option.id.to_string(),
-                    name: option.name.clone(),
-                    current,
-                    choices,
+/// What the composer needs to draw each option. Boolean options become two
+/// choices, so the screen needs one kind of control rather than one per ACP shape.
+fn views(config_options: &[SessionConfigOption]) -> Vec<ConfigOptionView> {
+    config_options
+        .iter()
+        .map(|option| {
+            let (current, choices) = match &option.kind {
+                SessionConfigKind::Select(select) => (
+                    select.current_value.to_string(),
+                    select_options(&select.options),
+                ),
+                SessionConfigKind::Boolean(boolean) => {
+                    let current = boolean.current_value;
+                    (
+                        current.to_string(),
+                        vec![
+                            ("true".to_owned(), "On".to_owned()),
+                            ("false".to_owned(), "Off".to_owned()),
+                        ],
+                    )
                 }
-            })
-            .collect()
-    }
-
-    /// Chooses a value by its id; a boolean value arrives as "true"/"false".
-    pub(crate) fn set_config_choice(
-        &mut self,
-        config_id: String,
-        value: String,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let option = self
-            .config_options
-            .iter()
-            .find(|option| option.id.to_string() == config_id);
-        let value = match option.map(|option| &option.kind) {
-            Some(SessionConfigKind::Boolean(_)) => {
-                SessionConfigOptionValue::boolean(value == "true")
+                _ => (String::new(), Vec::new()),
+            };
+            ConfigOptionView {
+                id: option.id.to_string(),
+                name: option.name.clone(),
+                current,
+                choices,
             }
-            _ => SessionConfigOptionValue::value_id(value.clone()),
-        };
-        self.set_config_option(config_id, value, cx)
-    }
+        })
+        .collect()
 }
 
 fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {

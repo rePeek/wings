@@ -352,18 +352,7 @@ impl Backend {
             .name("wings-acp".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
-                runtime.block_on(async move {
-                    if let Err(error) = run(rx, tx.clone()).await {
-                        let _ = tx
-                            .send(BackendEvent::Connection(ConnectionEvent::Failed(
-                                error.to_string(),
-                            )))
-                            .await;
-                    }
-                    let _ = tx
-                        .send(BackendEvent::Connection(ConnectionEvent::Disconnected))
-                        .await;
-                });
+                runtime.block_on(run(rx, tx));
                 // Never hang the window on a lingering task or child process.
                 runtime.shutdown_timeout(std::time::Duration::from_secs(2));
                 closed_tx.close();
@@ -635,32 +624,28 @@ struct DefaultsSaveRequest {
 
 /// Starts the ACP thread. No agent process is spawned until the window asks the
 /// agent for something, so Wings starts instantly and works without Goose.
-async fn run(
-    rx: async_channel::Receiver<Command>,
-    tx: async_channel::Sender<BackendEvent>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Serves commands until the app disconnects or the channel closes. A failed
+/// connection is reported once; the loop then waits for the next command, so a
+/// broken launch never ends the runtime.
+async fn run(rx: async_channel::Receiver<Command>, tx: async_channel::Sender<BackendEvent>) {
     loop {
         let Ok(command) = rx.recv().await else {
-            return Ok(());
+            break;
         };
         if matches!(command, Command::Disconnect) {
-            return Ok(());
+            break;
         }
-        match connect(rx.clone(), tx.clone(), command).await {
-            // The app asked to disconnect.
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let _ = tx
-                    .send(BackendEvent::Connection(ConnectionEvent::Failed(
-                        error.to_string(),
-                    )))
-                    .await;
-                let _ = tx
-                    .send(BackendEvent::Connection(ConnectionEvent::Disconnected))
-                    .await;
-            }
+        if let Err(error) = connect(rx.clone(), tx.clone(), command).await {
+            let _ = tx
+                .send(BackendEvent::Connection(ConnectionEvent::Failed(
+                    error.to_string(),
+                )))
+                .await;
         }
     }
+    let _ = tx
+        .send(BackendEvent::Connection(ConnectionEvent::Disconnected))
+        .await;
 }
 
 /// Connects one agent process and serves commands until it disconnects or fails.

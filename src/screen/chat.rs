@@ -23,7 +23,7 @@ pub(crate) struct ChatState {
     pub(crate) error: Option<SharedString>,
     /// The agent's options as last read. Part of the state so a new value
     /// repaints the composer even when nothing else changed.
-    pub(crate) config: Vec<ConfigOptionView>,
+    pub(crate) config: Rc<Vec<ConfigOptionView>>,
     /// A config change is on its way; the composer waits for it.
     pub(crate) configuring: bool,
 }
@@ -67,7 +67,7 @@ impl ChatScreen {
                 state: SessionState::Idle,
                 has_session: false,
                 error: None,
-                config: Vec::new(),
+                config: Rc::default(),
                 configuring: false,
             },
             _input: input_subscription,
@@ -333,7 +333,7 @@ impl ChatScreen {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .children(options.into_iter().map(|option| {
+            .children(options.iter().cloned().map(|option| {
                 let screen = screen.clone();
                 let current = option
                     .choices
@@ -449,6 +449,7 @@ mod tests {
     use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+    use std::rc::Rc;
 
     fn chat_entity(cx: &mut TestAppContext) -> Entity<Chat> {
         let (tx, _rx) = async_channel::unbounded();
@@ -483,7 +484,7 @@ mod tests {
                             state,
                             has_session: false,
                             error: None,
-                            config: Vec::new(),
+                            config: Rc::default(),
                             configuring: false,
                         },
                         cx,
@@ -495,7 +496,7 @@ mod tests {
                         state: SessionState::Idle,
                         has_session: false,
                         error: None,
-                        config: Vec::new(),
+                        config: Rc::default(),
                         configuring: false,
                     },
                     cx,
@@ -506,7 +507,7 @@ mod tests {
                         state: SessionState::Idle,
                         has_session: true,
                         error: None,
-                        config: Vec::new(),
+                        config: Rc::default(),
                         configuring: false,
                     },
                     cx,

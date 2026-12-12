@@ -26,13 +26,18 @@ impl Permissions {
     pub(crate) fn request(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
         self.pending.push_back(permission);
         if self.active.is_none() {
-            self.active = self.pending.pop_front();
+            self.promote();
         }
         cx.notify();
     }
 
     pub(crate) fn active(&self) -> Option<&PendingPermission> {
         self.active.as_ref()
+    }
+
+    /// Puts the next queued request on screen.
+    fn promote(&mut self) {
+        self.active = self.pending.pop_front();
     }
 
     /// Answers the request with this id, and only that one. A dialog whose
@@ -51,7 +56,7 @@ impl Permissions {
             return;
         };
         permission.select(selection.as_deref());
-        self.active = self.pending.pop_front();
+        self.promote();
         cx.notify();
     }
 
@@ -67,15 +72,13 @@ impl Permissions {
             }
         }
         self.pending = kept;
-        if let Some(permission) = self
-            .active
-            .take()
-            .filter(|permission| permission.session() == session)
-        {
-            permission.select(None);
-            self.active = self.pending.pop_front();
-        } else if self.active.is_none() {
-            self.active = self.pending.pop_front();
+        match self.active.take() {
+            Some(permission) if permission.session() == session => {
+                permission.select(None);
+                self.promote();
+            }
+            Some(permission) => self.active = Some(permission),
+            None => self.promote(),
         }
         cx.notify();
     }

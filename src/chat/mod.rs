@@ -5,7 +5,9 @@
 //! the shared [`Sessions`] collection, and keeps only what is specific to chat.
 
 use crate::general::permission::Permissions;
-use crate::general::session::{Message, Session, SessionState, Sessions, SessionsEvent};
+use crate::general::session::{
+    ConfigOptionView, Message, Session, SessionState, Sessions, SessionsEvent,
+};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -97,10 +99,7 @@ impl Chat {
     }
 
     /// Model, thinking effort and whatever else the agent offers for this session.
-    pub(crate) fn config_options(
-        &self,
-        cx: &App,
-    ) -> Vec<crate::general::session::ConfigOptionView> {
+    pub(crate) fn config_options(&self, cx: &App) -> Rc<Vec<ConfigOptionView>> {
         self.active
             .as_ref()
             .map(|session| session.read(cx).config_option_views())

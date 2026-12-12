@@ -68,14 +68,6 @@ impl PendingKind {
     fn is_loading(&self, id: &SessionId) -> bool {
         matches!(self, Self::Load(loading) if loading == id)
     }
-
-    fn is_new(&self) -> bool {
-        matches!(self, Self::New)
-    }
-
-    fn is_load(&self) -> bool {
-        matches!(self, Self::Load(_))
-    }
 }
 
 pub(crate) struct Sessions {
@@ -234,7 +226,7 @@ impl Sessions {
                 id,
                 options,
             } => {
-                if !self.expects(request, PendingKind::is_new) {
+                if !self.expects_new(request) {
                     return vec![];
                 }
                 self.pending = None;
@@ -271,7 +263,7 @@ impl Sessions {
                 vec![]
             }
             SessionEvent::CreateFailed { request, message } => {
-                if !self.expects(request, PendingKind::is_new) {
+                if !self.expects_new(request) {
                     return vec![];
                 }
                 self.pending = None;
@@ -326,31 +318,25 @@ impl Sessions {
         }
     }
 
-    /// Whether the pending request is the one this answer belongs to.
-    fn expects(&self, request: RequestId, kind: fn(&PendingKind) -> bool) -> bool {
-        matches!(
-            &self.pending,
-            Some(PendingSession {
-                request: pending,
-                kind: pending_kind,
-                ..
-            }) if *pending == request && kind(pending_kind)
-        )
+    /// The request that is still waiting for an answer, if it is this one.
+    fn pending(&self, request: RequestId) -> Option<&PendingSession> {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.request == request)
+    }
+
+    fn expects_new(&self, request: RequestId) -> bool {
+        self.pending(request)
+            .is_some_and(|pending| matches!(pending.kind, PendingKind::New))
     }
 
     fn expects_load(&self, request: RequestId, id: &SessionId) -> bool {
-        self.expects(request, PendingKind::is_load) && self.pending_load_matches(id)
-    }
-
-    fn pending_load_matches(&self, id: &SessionId) -> bool {
         matches!(
-            &self.pending,
-            Some(PendingSession {
-                kind: PendingKind::Load(loading),
-                ..
-            }) if loading == id
+            self.pending(request),
+            Some(pending) if pending.kind.is_loading(id)
         )
     }
+
     /// Opens a session, reusing the entity when this id is already loaded so that
     /// every owner keeps the same handle across a reload.
     fn open(
