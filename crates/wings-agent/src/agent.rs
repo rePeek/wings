@@ -2069,7 +2069,9 @@ mod closing_tests {
     use crate::agent::AgentStatus;
     use crate::agent::TurnOutcome;
     use crate::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use agent_client_protocol::schema::v1::{PromptResponse, SessionId, StopReason};
+    use agent_client_protocol::schema::v1::{
+        ContentChunk, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+    };
 
     /// Releasing an agent while its session is being made must not leave the
     /// session behind: the agent is gone, so the session is closed.
@@ -2122,5 +2124,62 @@ mod closing_tests {
         let snapshot = agent.snapshot();
         assert_eq!(snapshot.completed_turns(), 1, "the turn ended once");
         assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Completed));
+    }
+
+    /// A session released while its history is still streaming, then opened
+    /// again: the second load waits for the first to end, so the two streams
+    /// cannot mix in one transcript.
+    #[tokio::test]
+    async fn a_session_reopened_while_loading_waits_for_the_first_load() {
+        let agents = TestClient::start();
+        let first = agents.request_session("one").await;
+        assert!(matches!(agents.next().await, Command::Load { .. }));
+        // History for the first load, whose agent is about to be released.
+        agents.feed(chunk("one", "old")).await;
+
+        drop(first);
+        let second = agents.request_session("one").await;
+        assert!(
+            agents.commands().try_recv().is_err(),
+            "a second load must not start while the first is still streaming"
+        );
+
+        // More of the first stream arrives while nobody owns it.
+        agents.feed(chunk("one", "old too")).await;
+
+        // The first load ends; only now does the second one start.
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+        assert!(matches!(agents.next().await, Command::Load { .. }));
+
+        agents.feed(chunk("one", "new")).await;
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+        agents.wait_status(&second, AgentStatus::Idle).await;
+
+        let messages = second.snapshot().messages();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.text())
+                .collect::<Vec<_>>(),
+            ["new"],
+            "the released agent's history is not mixed into the new transcript"
+        );
+    }
+
+    fn chunk(session: &str, text: &str) -> BackendEvent {
+        BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+            SessionId::new(session),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
+        ))))
     }
 }

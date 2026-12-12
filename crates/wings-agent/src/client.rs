@@ -403,7 +403,10 @@ pub(crate) enum Outcome {
 /// A session whose history is still being streamed, and the transcript the stream
 /// is collected into.
 struct Loading {
-    agent: AgentId,
+    /// The agent that asked for this history, if it still exists.
+    agent: Option<AgentId>,
+    /// The agent waiting to load the same session once this load ends.
+    waiting: Option<AgentId>,
     transcript: Transcript,
 }
 
@@ -653,8 +656,10 @@ impl AgentRuntime {
 
     /// The agent for a stored session, loading it when it is not loaded yet.
     ///
-    /// At most one agent exists per session: asking twice while the history is
-    /// still loading returns the agent that is already loading it.
+    /// At most one agent exists per session, and at most one load is in flight:
+    /// a second caller joins the load that is running, and a caller whose
+    /// predecessor was released waits for that load to end instead of starting a
+    /// second stream into the same session.
     async fn open(&mut self, session: SessionId) -> Result<Agent, AgentError> {
         if let Some(agent) = self.sessions.get(&session).copied() {
             if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
@@ -670,12 +675,10 @@ impl AgentRuntime {
             // The last handle was dropped while its release is still queued.
             self.release(agent).await;
         }
-        if let Some(loading) = self.loading.get(&session) {
-            let agent = loading.agent;
-            if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
-                return Ok(handle);
-            }
-            self.release(agent).await;
+        if let Some(agent) = self.loading.get(&session).and_then(|loading| loading.agent)
+            && let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle)
+        {
+            return Ok(handle);
         }
 
         let id = self.next_agent();
@@ -684,10 +687,18 @@ impl AgentRuntime {
         if let Some(entry) = self.agents.get_mut(&id) {
             entry.state.set_session_id(session.clone());
         }
+        // A load that is still running cannot be replaced: its history is still
+        // arriving, and it belongs to the session, not to the agent that asked
+        // for it. This one starts when that load ends.
+        if let Some(loading) = self.loading.get_mut(&session) {
+            loading.waiting = Some(id);
+            return Ok(handle);
+        }
         self.loading.insert(
             session.clone(),
             Loading {
-                agent: id,
+                agent: Some(id),
+                waiting: None,
                 transcript: Transcript::new(),
             },
         );
@@ -702,7 +713,6 @@ impl AgentRuntime {
         let Some(entry) = self.agents.remove(&agent) else {
             return;
         };
-        self.loading.retain(|_, loading| loading.agent != agent);
         let session = entry.state.session_id().cloned();
         let Some(session) = session else {
             return;
@@ -713,22 +723,7 @@ impl AgentRuntime {
         self.sessions.remove(&session);
         self.dirs.remove(&session);
         self.queue.cancel_for_session(&session);
-        // Closing is best effort: an agent that cannot close sessions simply
-        // forgets this one.
-        if self
-            .connection
-            .as_ref()
-            .is_some_and(|live| live.supports_close())
-            && let Some(live) = self.connection.as_ref()
-        {
-            let to = live.to().clone();
-            tokio::spawn(async move {
-                let _ = to
-                    .send_request(CloseSessionRequest::new(session))
-                    .block_task()
-                    .await;
-            });
-        }
+        self.close_session(session);
     }
 
     /// Collects history for a session that is still loading; the current
@@ -808,23 +803,21 @@ impl AgentRuntime {
                 session,
                 result,
             } => {
-                // Only the load this agent is waiting for counts; a load whose
-                // agent was released is nobody's.
-                if self.loading.get(&session).map(|loading| loading.agent) != Some(agent) {
+                // Only the load whose agent asked for this history may apply it.
+                let owner = self.loading.get(&session).and_then(|loading| loading.agent);
+                if owner != Some(agent) {
                     return;
                 }
                 let Some(loading) = self.loading.remove(&session) else {
                     return;
                 };
-                if !self.agents.contains_key(&agent) {
-                    return;
-                }
+                let waiting = loading.waiting;
                 match result {
-                    Ok(response) => {
+                    Ok(response) if self.agents.contains_key(&agent) => {
                         self.sessions.insert(session.clone(), agent);
                         let transition = self.agents.get_mut(&agent).map(|entry| {
                             entry.state.restore(
-                                session,
+                                session.clone(),
                                 loading.transcript,
                                 response.config_options.unwrap_or_default(),
                             )
@@ -833,14 +826,22 @@ impl AgentRuntime {
                             self.advance(agent, transition).await;
                         }
                     }
+                    // The agent is gone or the load failed: its history is
+                    // dropped, and whoever waited for the same session starts a
+                    // load of its own — after this one has ended, so the two
+                    // streams cannot mix.
+                    Ok(_) => self.load_again(session, waiting).await,
                     Err(error) => {
-                        let transition = self
-                            .agents
-                            .get_mut(&agent)
-                            .map(|entry| entry.state.abandon(AgentError::from_any(error)));
-                        if let Some(transition) = transition {
-                            self.advance(agent, transition).await;
+                        if self.agents.contains_key(&agent) {
+                            let transition = self
+                                .agents
+                                .get_mut(&agent)
+                                .map(|entry| entry.state.abandon(AgentError::from_any(error)));
+                            if let Some(transition) = transition {
+                                self.advance(agent, transition).await;
+                            }
                         }
+                        self.load_again(session, waiting).await;
                     }
                 }
             }
@@ -896,6 +897,19 @@ impl AgentRuntime {
         }
     }
 
+    /// Starts the load a released agent's successor is waiting for, now that the
+    /// previous load of the same session has ended.
+    async fn load_again(&mut self, session: SessionId, waiting: Option<AgentId>) {
+        let Some(agent) = waiting else {
+            return;
+        };
+        if !self.agents.contains_key(&agent) {
+            return;
+        }
+        let transition = Transition::default().request(Request::LoadSession { session });
+        self.advance(agent, transition).await;
+    }
+
     /// Closes a session the runtime will not keep, when the agent supports it.
     fn close_session(&self, session: SessionId) {
         let Some(live) = self.connection.as_ref() else {
@@ -904,13 +918,12 @@ impl AgentRuntime {
         if !live.supports_close() {
             return;
         }
-        let to = live.to().clone();
-        tokio::spawn(async move {
-            let _ = to
-                .send_request(CloseSessionRequest::new(session))
-                .block_task()
-                .await;
-        });
+        // Submitted here, not from a task: the request is on the wire before
+        // anything this runtime does next, so closing a session cannot be
+        // overtaken by opening it again. Nobody waits for the answer.
+        live.to()
+            .send_request(CloseSessionRequest::new(session))
+            .detach();
     }
 
     /// Waits for the connection task to end and folds in what it queued. After it
@@ -971,14 +984,16 @@ impl AgentRuntime {
             entry.publish(&transition);
         }
         for loading in loading {
-            let Some(entry) = self.agents.get_mut(&loading.agent) else {
-                continue;
-            };
             let error = failure
                 .clone()
                 .unwrap_or_else(|| AgentError::new("the connection dropped"));
-            let transition = entry.state.abandon(error);
-            entry.publish(&transition);
+            for agent in [loading.agent, loading.waiting].into_iter().flatten() {
+                let Some(entry) = self.agents.get_mut(&agent) else {
+                    continue;
+                };
+                let transition = entry.state.abandon(error.clone());
+                entry.publish(&transition);
+            }
         }
     }
 
@@ -1022,7 +1037,11 @@ impl AgentRuntime {
             Request::CreateSession { provider } => {
                 // One create per agent: a second prompt while the first session is
                 // still being made waits for it instead of starting another.
-                if self.loading.values().any(|loading| loading.agent == agent) {
+                if self
+                    .loading
+                    .values()
+                    .any(|loading| loading.agent == Some(agent))
+                {
                     return Err(AgentError::new("the agent is starting a session"));
                 }
                 let request = NewSessionRequest::new(self.working_dir.clone())
@@ -1041,16 +1060,19 @@ impl AgentRuntime {
                     .cloned()
                     .unwrap_or_else(|| self.working_dir.clone());
                 let session = session.clone();
-                // One load per session: a second request replaces the first instead
-                // of streaming the same history twice. The entry also exists when a
+                // One load per session: this request owns the session's entry now,
+                // and collects its history from scratch. The entry also exists when a
                 // disconnected agent resumes, not just for a picked session.
-                self.loading
+                let loading = self
+                    .loading
                     .entry(session.clone())
                     .or_insert_with(|| Loading {
-                        agent,
+                        agent: Some(agent),
+                        waiting: None,
                         transcript: Transcript::new(),
-                    })
-                    .transcript = Transcript::new();
+                    });
+                loading.agent = Some(agent);
+                loading.transcript = Transcript::new();
                 let sent = supported
                     .then(|| to.send_request(LoadSessionRequest::new(session.clone(), dir)));
                 let awaited = Self::await_outcome::<LoadSessionResponse>(sent, mail.clone(), {

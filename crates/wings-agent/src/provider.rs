@@ -98,6 +98,9 @@ struct State {
     request: RequestState,
     device_code: Option<DeviceCode>,
     error: Option<String>,
+    /// Which request owns the answer that is still in flight. A disconnect or a
+    /// newer request moves it on, so a late answer from an older one is dropped.
+    ticket: u64,
 }
 
 impl State {
@@ -215,6 +218,7 @@ impl Providers {
     /// Sends one action and replaces the list with Goose's answer, so a page
     /// never has to guess whether a change took effect.
     async fn run(&self, action: ProviderAction) {
+        let ticket;
         {
             let mut state = self.lock();
             if state.request.is_busy() {
@@ -228,6 +232,10 @@ impl Providers {
                 _ => RequestState::Loading,
             };
             state.error = None;
+            // This request owns the answer that is coming; anything that invalidates
+            // it (a disconnect, a newer request) takes the ticket away.
+            state.ticket += 1;
+            ticket = state.ticket;
         }
         self.publish();
 
@@ -235,6 +243,9 @@ impl Providers {
 
         {
             let mut state = self.lock();
+            if state.ticket != ticket {
+                return;
+            }
             state.request = RequestState::Idle;
             state.device_code = None;
             match result {
@@ -289,6 +300,8 @@ impl State {
             self.request = RequestState::Idle;
             self.device_code = None;
         }
+        // Whatever was in flight no longer owns the answer it will eventually get.
+        self.ticket += 1;
     }
 }
 
@@ -329,7 +342,7 @@ mod tests {
         Defaults, ModelConfig, Provider, Providers, editable_keys, needs_sign_in, uses_api_key,
         visible_in_models,
     };
-    use crate::acp::DeviceCode;
+    use crate::acp::{DeviceCode, ProviderSetup};
     use crate::client::ClientCommand;
 
     #[test]
@@ -525,5 +538,41 @@ mod tests {
         assert!(!snapshot.is_busy());
         assert!(snapshot.device_code().is_none());
         assert!(snapshot.error().is_some());
+    }
+
+    /// A request that started before a disconnect must not overwrite the state
+    /// after it: its answer belongs to a connection that is gone.
+    #[tokio::test]
+    async fn an_answer_from_before_a_disconnect_is_dropped() {
+        let (providers, requests) = super::tests::providers();
+        providers.set_providers(vec![openai()]);
+
+        let refresh = providers.refresh();
+        tokio::pin!(refresh);
+        tokio::select! {
+            _ = &mut refresh => panic!("refresh should wait for the answer"),
+            command = requests.recv() => {
+                let ClientCommand::Providers { reply, .. } = command.unwrap() else {
+                    panic!("expected a provider request")
+                };
+                // The connection drops while the request is in flight.
+                providers.on_disconnected();
+                reply
+                    .send(Ok(ProviderSetup {
+                        providers: Vec::new(),
+                        defaults: Defaults::default(),
+                    }))
+                    .expect("the flow is waiting");
+            }
+        }
+        refresh.await;
+
+        let snapshot = providers.snapshot();
+        assert_eq!(
+            snapshot.providers().len(),
+            1,
+            "the stale answer was dropped"
+        );
+        assert!(!snapshot.is_busy());
     }
 }

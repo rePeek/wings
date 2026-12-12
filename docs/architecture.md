@@ -430,3 +430,22 @@ dispatch loop — the thing that runs the response callbacks — is done, so a t
 answered just before the pipe closed is *finished*, not interrupted. The 2.2.0
 SDK closes the remaining registration window only for its own ordered requests
 (`prepare_request` is not public yet); upgrading is the place to revisit that.
+
+### One load per session, one owner per request
+
+Closing a released session used to be delegated to a task, which could put the
+`session/close` behind a later `session/load` of the same session. It is submitted
+on the runtime task now and the answer is `detach`ed, like every other request the
+runtime does not wait for.
+
+A session whose history is still streaming cannot be replaced: the stream belongs
+to the session, not to the agent that asked for it, and history notifications carry
+no id that could tell two streams apart. A second agent asking for the same session
+while a load is running becomes its *successor*: the load keeps filling the buffer
+it started with, the successor starts its own load when the first one ends, and the
+first one's history is discarded — `Loading` holds both `agent` (who asked, if it
+still exists) and `waiting` (who goes next).
+
+A provider flow carries a ticket. A disconnect or a newer request takes the ticket
+away, so an answer that arrives afterwards is dropped instead of replacing the
+catalog the new connection is building.
