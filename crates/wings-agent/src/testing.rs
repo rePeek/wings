@@ -180,6 +180,16 @@ impl TestClient {
         }
     }
 
+    /// The blocking form of [`Self::load_request`], for tests without an executor.
+    pub fn load_request_blocking(&self) -> RequestId {
+        self.block_on(self.load_request())
+    }
+
+    /// The blocking form of [`Self::create_request`], for tests without an executor.
+    pub fn create_request_blocking(&self) -> RequestId {
+        self.block_on(self.create_request())
+    }
+
     /// Waits until the agent's published state satisfies `reached`.
     pub async fn wait(&self, agent: &Agent, reached: impl Fn(&AgentSnapshot) -> bool) {
         let mut watch = agent.watch();
@@ -201,7 +211,8 @@ impl TestClient {
     }
 
     pub async fn wait_status(&self, agent: &Agent, status: AgentStatus) {
-        self.wait(agent, |snapshot| snapshot.status == status).await;
+        self.wait(agent, |snapshot| snapshot.status() == status)
+            .await;
     }
 
     /// The blocking form of [`Self::wait`], for tests without an executor.

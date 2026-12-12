@@ -3,8 +3,8 @@
 //! crate's own integration tests.
 
 use wings_agent::{
-    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, ConversationChange, Launch,
-    Message, ModelConfig, Prompt,
+    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, Message, ModelConfig,
+    Prompt, TranscriptChange,
 };
 
 #[test]
@@ -33,7 +33,7 @@ fn the_public_api_needs_no_runtime() {
     send::<AgentClient>();
     send::<AgentEvent>();
     send::<AgentSnapshot>();
-    send::<ConversationChange>();
+    send::<TranscriptChange>();
     send::<Message>();
 }
 
@@ -70,15 +70,15 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
             .await
             .expect("the turn should finish")
             .expect("the agent is alive");
-        match event {
-            AgentEvent::TurnFinished => break,
-            AgentEvent::PromptRejected { error, .. } => panic!("the prompt never left: {error}"),
-            _ => {}
+        if let AgentEvent::TurnFinished(outcome) = event {
+            assert!(!outcome.is_failure(), "the turn failed: {outcome:?}");
+            break;
         }
     }
 
     let snapshot = agent.snapshot();
     assert_eq!(snapshot.status(), AgentStatus::Idle);
+    assert!(snapshot.rejection().is_none(), "the prompt was delivered");
     let reply = snapshot
         .messages()
         .iter()

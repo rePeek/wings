@@ -11,8 +11,9 @@ use gpui_kit::{
     },
     *,
 };
-use std::{collections::HashMap, rc::Rc};
-use wings_agent::{AgentStatus, ConfigOptionView, Message};
+use std::collections::HashMap;
+use std::rc::Rc;
+use wings_agent::{AgentStatus, ConfigOptionView, Message, TranscriptChange};
 
 /// Business state supplied by Chat; presentation is derived here.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,12 +57,16 @@ impl ChatScreen {
             }
         });
         let chat_subscription = cx.observe(&chat, |this, _, cx| this.sync_from_chat(cx));
-        // A prompt the agent never received comes back after the fact.
-        let chat_events =
-            cx.subscribe_in(&chat, window, |this, _, event: &ChatEvent, window, cx| {
-                let ChatEvent::RestoreDraft(text) = event;
-                this.restore_draft(text.clone(), window, cx);
-            });
+        // What the agent says about a prompt and about the transcript arrives as
+        // events, so a streamed chunk touches one message instead of the history.
+        let chat_events = cx.subscribe_in(
+            &chat,
+            window,
+            |this, _, event: &ChatEvent, window, cx| match event {
+                ChatEvent::RestoreDraft(text) => this.restore_draft(text.clone(), window, cx),
+                ChatEvent::Transcript(change) => this.apply(*change, cx),
+            },
+        );
         let mut screen = Self {
             chat,
             input,
@@ -79,13 +84,18 @@ impl ChatScreen {
             _chat_events: chat_events,
         };
         // Start in step with the agent the business already holds.
-        screen.sync_from_chat(cx);
+        screen.reload(cx);
+        screen.sync_header(cx);
         screen
     }
 
-    /// Keeps the transcript and the header in step with the chat's snapshot.
+    /// Keeps the header in step with the chat's snapshot. The transcript is not
+    /// touched here: it changes through [`ChatEvent::Transcript`].
     fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
-        self.reload(cx);
+        self.sync_header(cx);
+    }
+
+    fn sync_header(&mut self, cx: &mut Context<Self>) {
         let state = {
             let chat = self.chat.read(cx);
             ChatState {
@@ -97,6 +107,44 @@ impl ChatScreen {
             }
         };
         self.set_state(state, cx);
+    }
+
+    /// Applies what the agent reported, touching the one message it names.
+    fn apply(&mut self, change: TranscriptChange, cx: &mut Context<Self>) {
+        let index = match change {
+            TranscriptChange::Reset => return self.reload(cx),
+            TranscriptChange::Appended { index } | TranscriptChange::Updated { index } => index,
+        };
+        let messages = self.chat.read(cx).messages();
+        let Some(message) = messages.get(index) else {
+            // The change and the transcript disagree, which is what a lost event
+            // leaves behind: read the whole transcript instead of guessing.
+            return self.reload(cx);
+        };
+        if index < self.messages.len() {
+            let view = self.messages[index].clone();
+            if view.read(cx).message != *message {
+                view.update(cx, |view, cx| {
+                    view.message = message.clone();
+                    cx.notify();
+                });
+                self.scroll.update(cx, |scroll, cx| {
+                    scroll.remeasure_items(index..index + 1, cx)
+                });
+            }
+            return;
+        }
+        if index > self.messages.len() {
+            return self.reload(cx);
+        }
+        let scroll = self.scroll.downgrade();
+        let appended = cx.new(|_| MessageView::new(message.clone(), scroll, index));
+        let mut views = self.messages.as_ref().clone();
+        views.push(appended);
+        self.messages = Rc::new(views);
+        self.scroll
+            .update(cx, |scroll, cx| scroll.splice(index..index, 1, cx));
+        cx.notify();
     }
 
     /// Replaces the transcript; message views keep their identity by id.
@@ -166,6 +214,13 @@ impl ChatScreen {
     #[cfg(test)]
     pub(crate) fn draft(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
+    }
+
+    /// How many message views the transcript holds, for tests that check that a
+    /// change replaced the conversation instead of appending to it.
+    #[cfg(test)]
+    pub(crate) fn views(&self) -> usize {
+        self.messages.len()
     }
 
     /// Accepts the draft; Chat clears it once it accepts the prompt.
@@ -368,5 +423,189 @@ impl Render for ChatScreen {
             .text_color(cx.theme().foreground)
             .child(div().flex_1().min_h_0().child(self.render_transcript(cx)))
             .child(self.render_composer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatScreen;
+    use crate::chat::Chat;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+    use wings_agent::testing::{Command, TestClient};
+    use wings_agent::{Message, MessageContent, MessageId, ModelConfig, Role};
+
+    /// A screen showing one empty conversation, and the agent behind it.
+    fn screen(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<ChatScreen>, TestClient) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            // The agent lives on its own thread; let the test wait for it.
+            cx.background_executor().allow_parking();
+        });
+        let agents = TestClient::start();
+        let client = agents.client().clone();
+        let agent = client
+            .block_on(client.create(ModelConfig::default()))
+            .expect("an agent");
+        let chat = cx.new(|cx| Chat::new(client, agent, ModelConfig::default(), cx));
+        let (handle, screen) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                    cx.new(|cx| ChatScreen::new(chat, window, cx))
+                })
+            })
+            .unwrap();
+        (handle, screen, agents)
+    }
+
+    fn messages(count: usize, prefix: &str) -> Vec<Message> {
+        // Ids must differ per transcript, the way real ones do.
+        let base = prefix.bytes().map(u64::from).sum::<u64>() * 1000;
+        (0..count)
+            .map(|ix| Message {
+                id: MessageId::new(base + ix as u64),
+                role: Role::Assistant,
+                content: vec![MessageContent::Text(format!("{prefix}: Message {ix}"))],
+            })
+            .collect()
+    }
+
+    fn first_message(screen: &Entity<ChatScreen>, cx: &gpui_kit::App) -> Entity<MessageView> {
+        screen.read(cx).messages[0].clone()
+    }
+
+    use super::MessageView;
+
+    #[gpui_kit::test]
+    fn transcript_updates_keep_message_identity_and_switch_removes_old_messages(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, screen, _agents) = screen(cx);
+        cx.update(|cx| {
+            screen.update(cx, |screen, cx| {
+                screen.sync(&messages(100, "session-a"), cx)
+            })
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let first = cx.update(|cx| first_message(&screen, cx));
+        let mut updated = messages(100, "session-a");
+        updated[0].content = vec![MessageContent::Text(format!(
+            "{} streamed update",
+            updated[0].text()
+        ))];
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&updated, cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(cx.update(|cx| first_message(&screen, cx)), first);
+        assert!(
+            cx.update(|cx| first.read(cx).message.text())
+                .ends_with("streamed update")
+        );
+
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&messages(1, "session-b"), cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_ne!(cx.update(|cx| first_message(&screen, cx)), first);
+    }
+
+    #[gpui_kit::test]
+    fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext) {
+        let (handle, screen, _agents) = screen(cx);
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&messages(60, "session-a"), cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
+
+        let mut streamed = messages(60, "session-a");
+        streamed.last_mut().unwrap().content = vec![MessageContent::Text(format!(
+            "{} stream",
+            streamed.last().unwrap().text()
+        ))];
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&streamed, cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
+
+        cx.update(|cx| {
+            screen.read(cx).scroll.clone().update(cx, |scroll, cx| {
+                scroll.scroll_to_item(5, cx);
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(!cx.update(|cx| screen.read(cx).scroll.read(cx).is_following_tail()));
+        let reading = cx.update(|cx| screen.read(cx).scroll.read(cx).logical_scroll_top().item_ix);
+
+        let mut more = streamed.clone();
+        more.push(Message {
+            id: MessageId::new(999),
+            role: Role::Assistant,
+            content: vec![MessageContent::Text("more output".into())],
+        });
+        cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&more, cx)));
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(
+            cx.update(|cx| screen.read(cx).scroll.read(cx).logical_scroll_top().item_ix),
+            reading,
+            "reading position must survive streaming output"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_streamed_chunk_touches_one_message(cx: &mut TestAppContext) {
+        let (handle, screen, agents) = screen(cx);
+        let session = agent_client_protocol::schema::v1::SessionId::new("session");
+
+        // Send through the chat, the way the composer does.
+        cx.update(|cx| {
+            screen.read(cx).chat.clone().update(cx, |chat, cx| {
+                chat.send("hello".to_owned(), cx);
+            });
+        });
+        // The prompt goes out from a task; let the window run it.
+        cx.run_until_parked();
+        let request = agents.create_request_blocking();
+        feed(
+            &agents,
+            wings_agent::testing::SessionEvent::Created {
+                request,
+                id: session.clone(),
+                options: Vec::new(),
+            },
+        );
+        assert!(matches!(agents.next_blocking(), Command::Prompt { .. }));
+
+        // The answer streams in two chunks; both extend the one message.
+        for text in ["first", " answer"] {
+            feed(&agents, chunk(&session, text));
+        }
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let views = cx.update(|cx| screen.read(cx).messages.len());
+        assert_eq!(views, 2, "one view for the prompt and one for the answer");
+    }
+
+    fn feed(agents: &TestClient, event: wings_agent::testing::SessionEvent) {
+        agents.feed_blocking(wings_agent::testing::BackendEvent::Session(event));
+    }
+
+    fn chunk(
+        session: &agent_client_protocol::schema::v1::SessionId,
+        text: &str,
+    ) -> wings_agent::testing::SessionEvent {
+        wings_agent::testing::SessionEvent::Update(Box::new(
+            agent_client_protocol::schema::v1::SessionNotification::new(
+                session.clone(),
+                agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::schema::v1::ContentChunk::new(text.to_owned().into()),
+                ),
+            ),
+        ))
     }
 }

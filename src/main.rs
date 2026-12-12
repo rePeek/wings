@@ -25,6 +25,12 @@ fn main() {
             working_dir: std::env::current_dir().ok(),
         })
         .expect("start the agent client");
+        // The first agent belongs to the application, like the client: it is
+        // created once, before any frame draws, and handed to the window.
+        let model = screen::main::initial_model(&client, model);
+        let agent = client
+            .block_on(client.create(model.clone()))
+            .expect("the agent runtime is available at start-up");
         let quit = cx.on_app_quit({
             let client = client.clone();
             move |_| {
@@ -46,10 +52,12 @@ fn main() {
             move |window, cx| {
                 let config = cx.new(|_| config);
                 let client = client.clone();
+                let agent = agent.clone();
+                let model = model.clone();
                 let quit = std::cell::RefCell::new(Some(quit));
                 cx.new(|cx| {
                     let quit = quit.borrow_mut().take().expect("one window");
-                    screen::main::MainScreen::new(client, quit, config, model, window, cx)
+                    screen::main::MainScreen::new(client, agent, quit, config, model, window, cx)
                 })
             },
         )

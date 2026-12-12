@@ -36,6 +36,7 @@ pub(crate) struct MainScreen {
 impl MainScreen {
     pub(crate) fn new(
         client: AgentClient,
+        agent: wings_agent::Agent,
         quit: Subscription,
         config: Entity<Config>,
         model: ModelConfig,
@@ -45,7 +46,6 @@ impl MainScreen {
         // Appearance is applied before anything draws, then remembered.
         config.update(cx, |config, cx| config.apply(window, cx));
 
-        let agent = initial_agent(&client, model.clone());
         let chat = cx.new(|cx| Chat::new(client.clone(), agent, model, cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
@@ -351,17 +351,14 @@ impl Render for MainScreen {
     }
 }
 
-/// The model a new conversation starts on, and the first agent: `model.json`
-/// when it names one, otherwise what Goose considers its default.
-fn initial_agent(client: &AgentClient, model: ModelConfig) -> wings_agent::Agent {
-    let model = if model.is_empty() {
+/// The model a new conversation starts on: `model.json` when it names one,
+/// otherwise what Goose considers its default.
+pub(crate) fn initial_model(client: &AgentClient, model: ModelConfig) -> ModelConfig {
+    if model.is_empty() {
         client.providers().default_model_config().unwrap_or(model)
     } else {
         model
-    };
-    client
-        .block_on(client.create(model))
-        .expect("the agent runtime is available at start-up")
+    }
 }
 
 #[cfg(test)]
@@ -399,8 +396,21 @@ mod tests {
                         Config::with_path(std::env::temp_dir().join("wings-main-test.json"))
                     });
                     let quit = cx.on_app_quit(|_| async {});
+                    // The application creates its first agent before the window,
+                    // so the test does the same.
+                    let agent = client
+                        .block_on(client.create(ModelConfig::default()))
+                        .expect("an agent");
                     cx.new(|cx| {
-                        MainScreen::new(client, quit, config, ModelConfig::default(), window, cx)
+                        MainScreen::new(
+                            client,
+                            agent,
+                            quit,
+                            config,
+                            ModelConfig::default(),
+                            window,
+                            cx,
+                        )
                     })
                 })
             })
@@ -642,6 +652,9 @@ mod tests {
         })
         .unwrap();
         harness.wait_for_status(cx, AgentStatus::Ready);
+        // Dropping the agent that lost its connection closes the session it held,
+        // and nothing else is sent.
+        assert_eq!(harness.next(cx), Command::Close(SESSION.into()));
         assert!(harness.agents.commands().try_recv().is_err());
         assert!(harness.session_id(cx).is_none());
         assert_eq!(harness.draft(cx), "keep me");
@@ -779,6 +792,10 @@ mod tests {
         harness.wait_messages(cx, 1);
         let messages = harness.messages(cx);
         assert_eq!(messages[0].text(), "loaded history");
+        // The screen replaced the previous conversation instead of keeping it.
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).chat_screen.read(cx).views() == 1)
+        });
         assert_eq!(harness.session_id(cx).as_deref(), Some("session-b"));
     }
 

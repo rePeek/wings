@@ -113,3 +113,28 @@ GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
 `cargo test -p wings-agent` needs no UI either. The tests that spawn the real
 agent are ignored like the application's; they are run with `GOOSE_PATH_ROOT`
 (and `GOOSE_PROVIDER`/`GOOSE_MODEL` for the model path), as documented above.
+
+## What changed with the split
+
+The agent crate keeps three things apart that used to blur together:
+
+- **release** — the last `Agent` handle is dropped, and the runtime frees the
+  object, its pending requests and its permission dialogs.
+- **close** — `session/close`, sent on release when the agent advertises it.
+- **delete** — removing stored history. Never done here; it is Goose's file.
+
+A stored session has at most one agent: `client.open()` twice returns the same
+one, and only one `session/load` runs for it. An agent that lost its connection
+goes back to `Loading` before it reloads, so nothing looks idle while its session
+is being fetched.
+
+The model is a transaction, verified against what the agent reports after each
+step, and re-run when a disconnected agent resumes. The prompt is only sent once
+the reported options match what was asked for, and a rejection is published in the
+snapshot (`rejection()`, `rejections()`) instead of being a broadcast event a slow
+subscriber could miss. `TurnFinished(TurnOutcome)` reports how a turn ended, and
+`completed_turns()` makes that visible to a subscriber that had to `Resync`.
+
+The transcript is shared, not copied: `AgentSnapshot::messages()` hands out the
+`Arc` the agent published, so a streamed chunk costs one message view update on
+screen instead of a copy of the history.

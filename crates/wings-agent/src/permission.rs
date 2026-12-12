@@ -168,6 +168,8 @@ impl PermissionQueue {
             description: permission.description(),
             options: permission.options(),
         });
-        let _ = self.snapshot.send(PermissionSnapshot { active });
+        // `send_replace`, not `send`: with no subscriber a `send` would drop the
+        // value and the next reader would not see this request at all.
+        self.snapshot.send_replace(PermissionSnapshot { active });
     }
 }

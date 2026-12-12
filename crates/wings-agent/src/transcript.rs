@@ -1,25 +1,23 @@
-//! Wings' display model of a conversation.
+//! The transcript of one session as a viewer shows it.
 //!
-//! The agent owns session history and persistence. This holds what the window
+//! The agent owns session history and persistence. This holds what a screen
 //! renders: messages from one role, each made of content blocks, so a streamed
 //! answer grows one block instead of one row per chunk.
 //!
 //! Messages are the unit of identity; blocks are the unit of folding.
 //!
-//! `Conversation` holds `Arc<Vec<Message>>` so handing the transcript to a screen is
-//! free. That is not a promise that mutation is free: `Arc::make_mut` copies the
-//! whole vector (and every message in it) whenever another strong reference is
-//! alive. The screen only holds a snapshot for the duration of a reload, so the
-//! count is one on the streaming path. A long-lived holder — a viewer keeping a
-//! snapshot between frames — would turn every streamed chunk into a full copy,
-//! and that is the point where this needs an incremental API instead.
+//! [`Transcript`] holds `Arc<Vec<Message>>` so handing the transcript out is
+//! free: a viewer keeps the same buffer until the next chunk arrives, and the
+//! runtime is the only writer. Mutation goes through `Arc::make_mut`, which copies
+//! only when a viewer still holds the previous buffer — which is exactly when a
+//! copy is needed for that viewer's changed message to be seen.
 
 use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Ids stay unique across conversations so switching sessions cannot resurrect
-/// a view that belonged to the previous transcript.
+/// Ids stay unique across transcripts so switching sessions cannot resurrect a
+/// view that belonged to the previous one.
 static MESSAGE_IDS: AtomicU64 = AtomicU64::new(0);
 
 fn next_message_id() -> MessageId {
@@ -90,10 +88,11 @@ pub enum MessageContent {
     },
 }
 
-/// What changed in a transcript, so the screen can touch one message instead of
-/// walking all of them.
+/// What changed in a transcript, so a screen can touch one message instead of
+/// walking all of them. An index names a position in the transcript as it stands
+/// in the snapshot published with the change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConversationChange {
+pub enum TranscriptChange {
     Appended {
         index: usize,
     },
@@ -130,23 +129,23 @@ impl ToolCard {
 }
 
 #[derive(Clone, Default)]
-pub struct Conversation {
+pub(crate) struct Transcript {
     messages: Arc<Vec<Message>>,
 }
 
-impl Conversation {
-    pub fn new() -> Self {
+impl Transcript {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// The transcript as it currently stands. Cheap: the screen and the session
     /// share one buffer until something changes.
-    pub fn shared(&self) -> Arc<Vec<Message>> {
+    pub(crate) fn shared(&self) -> Arc<Vec<Message>> {
         self.messages.clone()
     }
 
     /// Records what the business sent, with the blocks it sent them as.
-    pub fn push_user_prompt(&mut self, content: &[ContentBlock]) -> ConversationChange {
+    pub(crate) fn push_user_prompt(&mut self, content: &[ContentBlock]) -> TranscriptChange {
         let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
         if blocks.is_empty() {
             // A prompt the screen cannot draw still gets a row, so the turn
@@ -159,17 +158,17 @@ impl Conversation {
             role: Role::User,
             content: blocks,
         });
-        ConversationChange::Appended {
+        TranscriptChange::Appended {
             index: messages.len() - 1,
         }
     }
 
-    pub fn push_stopped(&mut self, replied: bool) -> ConversationChange {
+    pub(crate) fn push_stopped(&mut self, replied: bool) -> TranscriptChange {
         self.push_message(Role::Assistant, MessageContent::Stopped { replied })
     }
 
     /// Applies one agent update and reports what it touched.
-    pub fn apply(&mut self, update: SessionUpdate) -> Vec<ConversationChange> {
+    pub(crate) fn apply(&mut self, update: SessionUpdate) -> Vec<TranscriptChange> {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 self.append(Role::Assistant, Block::Text, chunk.content)
@@ -191,9 +190,9 @@ impl Conversation {
                     output: call.raw_output,
                 }));
                 vec![if opened {
-                    ConversationChange::Appended { index }
+                    TranscriptChange::Appended { index }
                 } else {
-                    ConversationChange::Updated { index }
+                    TranscriptChange::Updated { index }
                 }]
             }
             SessionUpdate::ToolCallUpdate(call) => {
@@ -221,7 +220,7 @@ impl Conversation {
                     if let Some(kind) = call.fields.kind {
                         tool.kind = Some(kind);
                     }
-                    return vec![ConversationChange::Updated { index }];
+                    return vec![TranscriptChange::Updated { index }];
                 }
                 Vec::new()
             }
@@ -229,14 +228,14 @@ impl Conversation {
         }
     }
 
-    fn push_message(&mut self, role: Role, content: MessageContent) -> ConversationChange {
+    fn push_message(&mut self, role: Role, content: MessageContent) -> TranscriptChange {
         let messages = Arc::make_mut(&mut self.messages);
         messages.push(Message {
             id: next_message_id(),
             role,
             content: vec![content],
         });
-        ConversationChange::Appended {
+        TranscriptChange::Appended {
             index: messages.len() - 1,
         }
     }
@@ -267,12 +266,7 @@ impl Conversation {
 
     /// Appends prose to the block being streamed, so a streamed answer grows one
     /// block instead of creating one per chunk.
-    fn append(
-        &mut self,
-        role: Role,
-        block: Block,
-        content: ContentBlock,
-    ) -> Vec<ConversationChange> {
+    fn append(&mut self, role: Role, block: Block, content: ContentBlock) -> Vec<TranscriptChange> {
         let text = match content {
             ContentBlock::Text(text) => text.text,
             other => return self.attach(role, block, other),
@@ -292,19 +286,14 @@ impl Conversation {
             }),
         }
         vec![if opened {
-            ConversationChange::Appended { index }
+            TranscriptChange::Appended { index }
         } else {
-            ConversationChange::Updated { index }
+            TranscriptChange::Updated { index }
         }]
     }
 
     /// Attaches a non-text block as itself, so the screen can say what it is.
-    fn attach(
-        &mut self,
-        role: Role,
-        block: Block,
-        content: ContentBlock,
-    ) -> Vec<ConversationChange> {
+    fn attach(&mut self, role: Role, block: Block, content: ContentBlock) -> Vec<TranscriptChange> {
         let Some(content) = display(content) else {
             return Vec::new();
         };
@@ -312,14 +301,14 @@ impl Conversation {
         let (index, opened) = self.blocks(role);
         self.last_blocks().push(content);
         vec![if opened {
-            ConversationChange::Appended { index }
+            TranscriptChange::Appended { index }
         } else {
-            ConversationChange::Updated { index }
+            TranscriptChange::Updated { index }
         }]
     }
 
     /// The message at `index`, for a screen that only updates what changed.
-    pub fn message(&self, index: usize) -> Option<&Message> {
+    pub(crate) fn message(&self, index: usize) -> Option<&Message> {
         self.messages.get(index)
     }
 }
@@ -350,7 +339,7 @@ fn display(content: ContentBlock) -> Option<MessageContent> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Conversation, MessageContent, Role};
+    use super::{MessageContent, Role, Transcript};
     use agent_client_protocol::schema::v1::{ContentChunk, SessionUpdate};
 
     fn chunk(text: &str) -> SessionUpdate {
@@ -359,7 +348,7 @@ mod tests {
 
     #[test]
     fn streaming_chunks_grow_one_block_not_one_message() {
-        let mut conversation = Conversation::new();
+        let mut conversation = Transcript::new();
         for text in ["hello ", "world", "!"] {
             conversation.apply(chunk(text));
         }
@@ -387,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_user_turn_opens_its_own_message() {
-        let mut conversation = Conversation::new();
+        let mut conversation = Transcript::new();
         conversation.apply(SessionUpdate::UserMessageChunk(ContentChunk::new(
             "hi".into(),
         )));
@@ -403,9 +392,9 @@ mod tests {
 
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
-        let mut first = Conversation::new();
+        let mut first = Transcript::new();
         first.push_user_prompt(&["one".into()]);
-        let mut second = Conversation::new();
+        let mut second = Transcript::new();
         second.push_user_prompt(&["two".into()]);
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
     }
@@ -421,8 +410,8 @@ mod tool_identity_tests {
     #[test]
     fn tool_updates_find_the_card_by_protocol_id() {
         let call = || SessionUpdate::ToolCall(ToolCall::new("shared", "Read"));
-        let mut first = Conversation::new();
-        let mut second = Conversation::new();
+        let mut first = Transcript::new();
+        let mut second = Transcript::new();
         first.apply(call());
         second.apply(call());
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
@@ -447,7 +436,7 @@ mod tool_identity_tests {
 
 #[cfg(test)]
 mod change_tests {
-    use super::{Conversation, ConversationChange};
+    use super::{Transcript, TranscriptChange};
     use agent_client_protocol::schema::v1::{ContentChunk, SessionUpdate};
 
     fn text(text: &str) -> SessionUpdate {
@@ -456,28 +445,28 @@ mod change_tests {
 
     #[test]
     fn a_streamed_answer_reports_one_message_until_the_role_changes() {
-        let mut conversation = Conversation::new();
+        let mut conversation = Transcript::new();
         assert_eq!(
             conversation.apply(text("one")),
-            [ConversationChange::Appended { index: 0 }]
+            [TranscriptChange::Appended { index: 0 }]
         );
         assert_eq!(
             conversation.apply(text(" two")),
-            [ConversationChange::Updated { index: 0 }]
+            [TranscriptChange::Updated { index: 0 }]
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
         conversation.push_user_prompt(&["next".into()]);
         assert_eq!(
             conversation.apply(text("again")),
-            [ConversationChange::Appended { index: 2 }]
+            [TranscriptChange::Appended { index: 2 }]
         );
     }
 }
 
 #[cfg(test)]
 mod structured_tests {
-    use super::{Conversation, MessageContent, ToolCard};
+    use super::{MessageContent, ToolCard, Transcript};
     use agent_client_protocol::schema::v1::{
         ContentBlock, ImageContent, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate,
         ToolCallUpdateFields, ToolKind,
@@ -485,7 +474,7 @@ mod structured_tests {
 
     #[test]
     fn a_tool_call_keeps_its_status_and_structured_values() {
-        let mut conversation = Conversation::new();
+        let mut conversation = Transcript::new();
         let mut call = ToolCall::new("read-1", "Read file");
         call.kind = ToolKind::Read;
         call.raw_input = Some(serde_json::json!({"path": "src/main.rs"}));
@@ -511,7 +500,7 @@ mod structured_tests {
 
     #[test]
     fn an_image_block_stays_identifiable() {
-        let mut conversation = Conversation::new();
+        let mut conversation = Transcript::new();
         conversation.apply(SessionUpdate::AgentMessageChunk(
             agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::Image(
                 ImageContent::new("iVBORw0KGgo=", "image/png"),
@@ -527,23 +516,23 @@ mod structured_tests {
 
 #[cfg(test)]
 mod first_block_tests {
-    use super::{Conversation, ConversationChange};
+    use super::{Transcript, TranscriptChange};
     use agent_client_protocol::schema::v1::{SessionUpdate, ToolCall};
 
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
-        let mut conversation = Conversation::new();
+        let mut conversation = Transcript::new();
         conversation.push_user_prompt(&["please read this".into()]);
         assert_eq!(
             conversation.apply(SessionUpdate::ToolCall(ToolCall::new("read", "Read"))),
-            [ConversationChange::Appended { index: 1 }]
+            [TranscriptChange::Appended { index: 1 }]
         );
     }
 }
 
-impl std::fmt::Debug for Conversation {
+impl std::fmt::Debug for Transcript {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Conversation")
+        f.debug_struct("Transcript")
             .field("messages", &self.messages.len())
             .finish()
     }

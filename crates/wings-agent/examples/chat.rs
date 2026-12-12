@@ -31,24 +31,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     agent.prompt(Prompt::text(text)).await?;
     while let Some(event) = events.recv().await {
         match event {
-            AgentEvent::TurnFinished => break,
-            AgentEvent::PromptRejected { prompt, error } => {
-                eprintln!("the agent did not take the prompt: {error}");
-                eprintln!("it is still yours: {}", prompt.text_content());
-                client.shutdown().await?;
-                return Ok(());
+            AgentEvent::TurnFinished(_) => break,
+            AgentEvent::Resync => {
+                // Events were lost; the snapshot still tells whether the turn is over.
+                if agent.status() == wings_agent::AgentStatus::Idle {
+                    break;
+                }
             }
             _ => {}
         }
     }
 
     // What the turn produced, as the agent published it.
-    for message in agent.snapshot().messages().iter() {
+    let snapshot = agent.snapshot();
+    for message in snapshot.messages().iter() {
         let role = match message.role {
             wings_agent::Role::User => "you",
             wings_agent::Role::Assistant => "agent",
         };
         println!("{role}: {}", message.text());
+    }
+    if let Some(rejection) = snapshot.rejection() {
+        eprintln!("the prompt never left: {}", rejection.error);
+        eprintln!("it is still yours: {}", rejection.prompt.text_content());
     }
 
     client.shutdown().await?;

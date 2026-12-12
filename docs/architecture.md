@@ -55,10 +55,11 @@ compile error rather than a review question.
 - `crates/wings-agent/src/prompt.rs`: `Prompt`, what a business asks for. Content
   blocks are the ACP ones, so a viewer can send an excerpt, an image or a resource
   without a second multimodal format.
-- `crates/wings-agent/src/conversation.rs`: the transcript. `Conversation` merges
-  streamed chunks into `Message`s of content blocks and hands them out as an
-  `Arc`, so one answer is one message however its prose, reasoning and tool calls
-  interleave.
+- `crates/wings-agent/src/transcript.rs`: the transcript, and the one type of
+  it that is public — a `Message`. `Transcript` merges streamed chunks into
+  messages of content blocks and hands them out as an `Arc`, so one answer is one
+  message however its prose, reasoning and tool calls interleave, and reading it
+  costs a refcount. It stays private: a caller reads messages, never the writer.
 - `crates/wings-agent/src/provider.rs`: the model catalog, defaults, sign-in and
   API-key flows. `model_config()` and `default_model_config()` are the whole
   connection between the catalog and an agent: they produce a value, and the
@@ -97,13 +98,13 @@ the person made — and asks for an agent:
 
 ```rust
 let client = AgentClient::start_with(Launch::default())?;
-let model = client.providers().default_model_config()?;
+let model = client.providers().load_default_model().await?;
 let agent = client.create(model).await?;
 
 let mut events = agent.subscribe();
 agent.prompt(Prompt::text("hello")).await?;
 while let Some(event) = events.recv().await {
-    if event == AgentEvent::TurnFinished {
+    if let AgentEvent::TurnFinished(outcome) = event {
         break;
     }
 }
@@ -122,35 +123,76 @@ GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
 `ModelConfig`, an agent consumes one, and both use the same ACP connection. Two
 agents can run on two providers and models over one connection, each with its own
 session and context, and refreshing the catalog or changing a default affects
-neither of them.
+neither of them. `default_model_config` reads what the catalog last reported;
+`load_default_model` asks Goose first when nothing has been read yet.
 
-The agent owns the session lifecycle, so a caller does not create, resume or retry
-a session, and does not know whether `session/new` or `session/load` runs
-underneath. A new session is asked for with the provider in `session/new`'s
-`_meta`, then the model and effort are chosen through the options Goose reports —
-`provider`, `model`, `thinking_effort`, in that order — and only then does the
-first prompt go out. A model that cannot be applied is reported: the prompt comes
-back and later prompts are refused rather than run on another model. An effort the
-agent does not offer is simply not set.
+### One session, one agent
 
-A caller reads `snapshot()` for the state (or awaits `watch()`), and follows
-`subscribe()` for what happened: `ConversationChanged` names the message that
-changed, `StatusChanged` reports the new state, `TurnFinished` ends a turn, and
-`PromptRejected` returns the prompt that never reached the agent together with the
-error, so the caller keeps whatever the user typed. Opening a stored session takes
-no model: it runs on what Goose saved with that session.
+`client.open("session")` is the only way to show a stored session, and asking for
+the same one twice returns the same agent: at most one agent exists per session,
+and at most one `session/load` is in flight for it. A second caller joins the
+load that is already running instead of starting another.
 
+An agent that lost its connection goes back to `Loading` — not straight to
+`session/load` — so no caller sees an idle agent whose session is being reloaded,
+and a prompt waits for the session instead of being refused.
+
+### The model is a transaction
+
+A new session is asked for with the provider in `session/new`'s `_meta`, then the
+model and effort are chosen through the options Goose reports — `provider`,
+`model`, `thinking_effort`, in that order — and only then does the first prompt go
+out. A step counts as applied when the agent *reports* it, not when the request
+was accepted: after each `set_config_option` the reported options are compared
+with what was asked for. A model that cannot be applied is reported and the prompt
+comes back; later prompts are refused rather than run on a model nobody asked for.
+An effort the agent does not offer is skipped and reported, not fatal.
+
+The same transaction re-runs when a disconnected agent resumes its session, and a
+resumed *stored* session takes no model at all: it runs on what Goose saved. A
+choice the caller makes in the composer becomes what that agent wants from then
+on, so it is verified the same way.
+
+### What a caller reads
+
+A caller reads `snapshot()` for the state, or awaits `watch()`. The snapshot is
+published *before* the events that describe it, so a subscriber reacting to an
+event already sees the state it belongs to.
+
+`subscribe()` is the change notification: `TranscriptChanged` names the one
+message that changed, `StatusChanged` reports the new state, and
+`TurnFinished(TurnOutcome)` ends a turn with its outcome. That stream may drop — a
+subscriber that falls behind receives `AgentEvent::Resync` and re-reads the
+snapshot — so the results that must not be lost live in the snapshot instead:
+`rejection()` returns a prompt that never reached the agent (and `rejections()`
+says whether it is new), while `completed_turns()` and `outcome()` say how the
+last turn ended.
+
+### Release, close, delete
+
+The three are kept apart. **Release** is dropping the last `Agent` handle: the
+runtime frees the object, drops its pending requests and permission dialogs, and
+forgets its session id. **Close** is the backend side of that, sent as
+`session/close` when the agent advertises it; an agent that cannot close sessions
+simply forgets the one it had. **Delete** removes the stored history, which is
+Goose's file, not ours — the crate never does it.
+
+The runtime itself lives until `shutdown()`, or until the last `AgentClient` is
+dropped, which asks the runtime to stop and lets the thread finish on its own.
 ## GPUI on top
 
 The application bridges the two without letting either into the other:
 
-- `AgentClient::block_on` runs one call on the agent runtime for a caller without
-  an executor (start-up, a dialog answer).
+- `main` creates the one agent the window opens with, before any frame draws, and
+  hands it to `MainScreen`; no screen blocks the drawing thread. Answering a
+  permission goes through a spawned task, so the dialog closes immediately.
 - `src/follow.rs` waits on the runtime's channels inside `cx.background_spawn`,
   because GPUI expects a window's tasks to be woken on the window thread.
-- `Chat` keeps a copy of the agent snapshot, turns `PromptRejected` into a draft
-  effect, and lets `ChatScreen` diff the transcript by message id.
-
+- `Chat` keeps a copy of the agent snapshot and forwards transcript changes, so
+  `ChatScreen` touches the one message that changed: an appended message builds
+  one view, an updated one repaints and remeasures itself. A `Resync` resets the
+  screen to a full read. Nothing copies the transcript per frame — `Chat` hands
+  out the `Arc` the agent published.
 ## Interface
 
 The window holds one viewer and nothing else: no menu bar, title chrome, status
@@ -214,19 +256,23 @@ runtime and the window are two threads with channels between them, never shared
 state.
 
 The prompt holds its own lifecycle. An agent keeps the prompt it accepted but has
-not delivered, and delivers it when its session arrives. A create or load that
-fails reports `PromptRejected` with the prompt, so the caller puts the text back
-in the composer instead of sending it somewhere else. A prompt that was already
-delivered when the connection dropped is not retried: the agent marks the result
-unknown, because Goose may have run part of the turn.
+not delivered, and delivers it when its session and model are ready. A create,
+load or configuration that fails puts the prompt back in the snapshot's
+`rejection()`, so the caller restores the text instead of sending it somewhere
+else. A prompt that was already delivered when the connection dropped is not
+retried: the agent marks the result unknown, because Goose may have run part of
+the turn.
 
-The model is a value, applied before the first prompt. A new session is asked for
-with the provider in `session/new`'s `_meta`; the model and thinking effort are
+The model is a transaction applied before the first prompt. A new session is asked
+for with the provider in `session/new`'s `_meta`; the model and thinking effort are
 then chosen through the options Goose reports, one at a time, because each change
-must settle before the next and before the prompt. A model that cannot be applied
-is reported and later prompts are refused, so nothing runs on a model nobody asked
-for; a thinking effort the agent does not offer is left alone. A resumed session
-keeps the model and directory Goose stored with it.
+must settle — and be *reported as applied* — before the next and before the
+prompt. A model that cannot be applied is reported and later prompts are refused,
+so nothing runs on a model nobody asked for; a thinking effort the agent does not
+offer is skipped and reported. A resumed session keeps the model and directory
+Goose stored with it; an agent that lost its connection re-applies the model it
+was created on, and a stored session is resumed in the directory the listing
+reported for it, not whatever directory the application happens to be in.
 
 A dropped connection keeps the session id: the next prompt loads that session
 again rather than starting another one, because the agent may already have run
@@ -271,7 +317,9 @@ from an application quit observer. The agent path is one function in
 
 Workspace management, conversation tree, branches, agent pool, multiple concurrent
 turns, PTY/SSH, PDF/Markdown/Perf viewers, plugin system, command palette, JSON
-layout, custom runtime and configurable keybindings. Each one waits until the single-viewer experience is
-stable.
+layout, custom runtime and configurable keybindings. Each one waits until the
+single-viewer experience is stable. Deleting stored sessions is deliberately not
+here either: the crate releases and closes, and the history stays Goose's to
+remove.
 
 See [agent.md](agent.md) for startup, limitations and validation.

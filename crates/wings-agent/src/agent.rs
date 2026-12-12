@@ -1,30 +1,40 @@
-//! One agent: its transcript, its turn state, and the model it runs on.
+//! One agent: its transcript, its turn, and the model it runs on.
 //!
 //! [`Agent`] is a cloneable handle that talks to the agent runtime over channels.
 //! The runtime owns [`AgentState`], which is never shared: every transition
-//! happens on the runtime task and is published as an [`AgentSnapshot`] plus, for
-//! the things a subscriber acts on, an [`AgentEvent`].
+//! happens on the runtime task and is published as an [`AgentSnapshot`] — before
+//! the [`AgentEvent`]s that describe it, so a subscriber that reacts to an event
+//! already reads the state it belongs to.
 //!
 //! An agent can exist before Goose has a session for it, so the session id is
 //! optional and `Ready` means "this object exists, no session yet". Goose owns
 //! persistence; creating and loading a session belong to the client.
+//!
+//! Three things are kept apart on purpose:
+//!
+//! - **release**: the last [`Agent`] handle is dropped, and the runtime frees the
+//!   object (and asks Goose to close the session if it can).
+//! - **close**: the backend session ends, which the ACP agent does on release
+//!   when it advertises `session/close`.
+//! - **delete**: the stored session is removed. The crate never does this; it is
+//!   the backend's stored history, not ours.
 
 use crate::acp::TurnId;
 use crate::client::ClientCommand;
-use crate::conversation::{Conversation, ConversationChange, Message, Role};
 use crate::model::ModelConfig;
 use crate::prompt::Prompt;
+use crate::transcript::{Message, Role, Transcript, TranscriptChange};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
     ContentBlock, PromptResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
     SessionConfigSelectOptions, SessionUpdate, StopReason,
 };
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{broadcast, watch};
 
-/// Wings' own identity for an agent object. It is created with the object, not
-/// by Goose, so an agent can exist before any session does.
+/// An application's own identity for an agent object. It is created with the
+/// object, not by Goose, so an agent can exist before any session does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AgentId(u64);
 
@@ -92,27 +102,69 @@ impl fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-/// What a caller is told about its agent.
-///
-/// `PromptRejected` matters most: the prompt never reached the agent, so the
-/// caller still owns it and may put it back in the composer.
+/// A prompt that never reached the agent. The caller still owns it, so a composer
+/// can put the text back.
 #[derive(Clone, Debug, PartialEq)]
-pub enum AgentEvent {
-    ConversationChanged(ConversationChange),
-    StatusChanged(AgentStatus),
-    PromptRejected { prompt: Prompt, error: AgentError },
-    TurnFinished,
+pub struct PromptRejection {
+    pub prompt: Prompt,
+    pub error: AgentError,
 }
 
-/// What an agent looks like right now. Cheap to read and to hand to a view.
+/// How a turn ended. A turn that failed still ends; the outcome says how.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnOutcome {
+    Completed,
+    /// The agent confirmed it stopped, so the last message may be a partial answer.
+    Cancelled,
+    Failed(AgentError),
+}
+
+impl TurnOutcome {
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    pub fn error(&self) -> Option<&AgentError> {
+        match self {
+            Self::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// What a caller is told about its agent.
+///
+/// This is the *change notification* channel, and it may drop: a subscriber that
+/// falls behind receives [`AgentEvent::Resync`] and recovers from the snapshot.
+/// Results that must not be lost live in the snapshot instead, which is replaced
+/// and never lagged: [`AgentSnapshot::rejection`] returns a prompt that never
+/// left, and [`AgentSnapshot::outcome`] says how the last turn ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentEvent {
+    TranscriptChanged(TranscriptChange),
+    StatusChanged(AgentStatus),
+    TurnFinished(TurnOutcome),
+    /// The subscriber fell behind and lost events. Re-read [`Agent::snapshot`]:
+    /// it is never stale, and `completed_turns` says whether a turn ended while
+    /// the subscriber was away.
+    Resync,
+}
+
+/// What an agent looks like right now. Cheap to read, cheap to clone: the
+/// transcript is shared, and the options are shared until they change.
 #[derive(Clone, Debug)]
 pub struct AgentSnapshot {
-    pub model: ModelConfig,
-    pub status: AgentStatus,
-    pub session_id: Option<String>,
-    pub conversation: Conversation,
-    pub config_options: Arc<Vec<ConfigOptionView>>,
-    pub error: Option<AgentError>,
+    model: ModelConfig,
+    status: AgentStatus,
+    session_id: Option<String>,
+    transcript: Transcript,
+    config_options: Arc<Vec<ConfigOptionView>>,
+    error: Option<AgentError>,
+    rejection: Option<PromptRejection>,
+    /// Counts rejections, so a reader can tell a new one from the same one.
+    rejections: u64,
+    completed_turns: u64,
+    outcome: Option<TurnOutcome>,
 }
 
 impl Default for AgentSnapshot {
@@ -121,14 +173,22 @@ impl Default for AgentSnapshot {
             model: ModelConfig::default(),
             status: AgentStatus::Ready,
             session_id: None,
-            conversation: Conversation::new(),
+            transcript: Transcript::new(),
             config_options: Arc::default(),
             error: None,
+            rejection: None,
+            rejections: 0,
+            completed_turns: 0,
+            outcome: None,
         }
     }
 }
 
 impl AgentSnapshot {
+    pub fn model(&self) -> &ModelConfig {
+        &self.model
+    }
+
     pub fn status(&self) -> AgentStatus {
         self.status
     }
@@ -137,13 +197,15 @@ impl AgentSnapshot {
         self.session_id.as_deref()
     }
 
+    /// The transcript as it stands. Shared with the runtime, so a viewer that
+    /// only reads it costs nothing.
     pub fn messages(&self) -> Arc<Vec<Message>> {
-        self.conversation.shared()
+        self.transcript.shared()
     }
 
     /// One message by position, so a screen can update only what changed.
     pub fn message(&self, index: usize) -> Option<&Message> {
-        self.conversation.message(index)
+        self.transcript.message(index)
     }
 
     pub fn config_options(&self) -> Arc<Vec<ConfigOptionView>> {
@@ -157,6 +219,29 @@ impl AgentSnapshot {
     pub fn error(&self) -> Option<&AgentError> {
         self.error.as_ref()
     }
+
+    /// The last prompt that never reached the agent, if any. A rejection is a
+    /// result, not a notification: it is here even for a subscriber that fell
+    /// behind, and `rejections` says whether it is a new one.
+    pub fn rejection(&self) -> Option<&PromptRejection> {
+        self.rejection.as_ref()
+    }
+
+    /// How many prompts this agent has rejected. Monotonic.
+    pub fn rejections(&self) -> u64 {
+        self.rejections
+    }
+
+    /// How many turns this agent has finished. Monotonic, so a subscriber that
+    /// lost events can tell whether a turn ended while it was away.
+    pub fn completed_turns(&self) -> u64 {
+        self.completed_turns
+    }
+
+    /// The outcome of the most recent finished turn, if any.
+    pub fn outcome(&self) -> Option<&TurnOutcome> {
+        self.outcome.as_ref()
+    }
 }
 
 /// Events from one agent. Dropping the receiver is how a subscriber stops.
@@ -166,26 +251,26 @@ pub struct AgentEventReceiver {
 
 impl AgentEventReceiver {
     /// The next event, or `None` once the agent runtime is gone.
+    ///
+    /// A slow subscriber is not silently dropped: it receives
+    /// [`AgentEvent::Resync`] and continues from the snapshot.
     pub async fn recv(&mut self) -> Option<AgentEvent> {
-        loop {
-            match self.events.recv().await {
-                Ok(event) => return Some(event),
-                // A slow caller missed some events; the snapshot is current, so
-                // it resumes from there instead of replaying them.
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
+        match self.events.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(AgentEvent::Resync),
+            Err(broadcast::error::RecvError::Closed) => None,
         }
     }
 }
 
-/// A cloneable handle to one agent. Cloning it shares the same agent.
+/// A cloneable handle to one agent. Cloning it shares the same agent, and the
+/// runtime frees the agent when the last clone is dropped.
 #[derive(Clone)]
 pub struct Agent {
     id: AgentId,
-    commands: async_channel::Sender<ClientCommand>,
     snapshot: watch::Receiver<AgentSnapshot>,
     events: broadcast::Sender<AgentEvent>,
+    _lifetime: Arc<Lifetime>,
 }
 
 impl Agent {
@@ -206,11 +291,14 @@ impl Agent {
         self.snapshot.borrow().session_id.clone()
     }
 
-    /// Sends a prompt. `Ok` means the agent accepted it, not that the turn
-    /// finished: the answer arrives as events, the outcome as a snapshot.
+    /// Sends a prompt. `Ok` means the agent took it: it has reached Goose, or it
+    /// is held until the session exists and the model is applied. `Err` means it
+    /// never left, so the caller still owns the text.
     pub async fn prompt(&self, prompt: Prompt) -> Result<(), AgentError> {
+        // The handle may outlive the runtime; say so instead of waiting forever.
         let (reply, answer) = tokio::sync::oneshot::channel();
-        self.commands
+        self.lifetime()
+            .commands
             .send(ClientCommand::Prompt {
                 agent: self.id,
                 prompt,
@@ -226,7 +314,8 @@ impl Agent {
     /// Stops the running turn and drops this agent's permission requests.
     pub async fn cancel(&self) -> Result<(), AgentError> {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        self.commands
+        self.lifetime()
+            .commands
             .send(ClientCommand::Cancel {
                 agent: self.id,
                 reply,
@@ -245,7 +334,8 @@ impl Agent {
         value: String,
     ) -> Result<(), AgentError> {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        self.commands
+        self.lifetime()
+            .commands
             .send(ClientCommand::SetConfigChoice {
                 agent: self.id,
                 config_id,
@@ -262,6 +352,7 @@ impl Agent {
     /// Shows a message on this agent's error line.
     pub async fn show_error(&self, message: String) {
         let _ = self
+            .lifetime()
             .commands
             .send(ClientCommand::ShowError {
                 agent: self.id,
@@ -282,17 +373,21 @@ impl Agent {
         self.snapshot.clone()
     }
 
+    fn lifetime(&self) -> &Lifetime {
+        &self._lifetime
+    }
+
     pub(crate) fn new(
         id: AgentId,
-        commands: async_channel::Sender<ClientCommand>,
         snapshot: watch::Receiver<AgentSnapshot>,
         events: broadcast::Sender<AgentEvent>,
+        lifetime: Arc<Lifetime>,
     ) -> Self {
         Self {
             id,
-            commands,
             snapshot,
             events,
+            _lifetime: lifetime,
         }
     }
 }
@@ -303,6 +398,25 @@ impl fmt::Debug for Agent {
             .field("id", &self.id)
             .field("status", &self.status())
             .finish()
+    }
+}
+
+/// What keeps an agent alive: the runtime frees it when the last handle is gone.
+///
+/// Dropping the last handle is the whole release protocol — there is no `close`
+/// to forget and no owner to notify. The runtime frees the object, drops its
+/// pending requests and asks Goose to close the session.
+pub(crate) struct Lifetime {
+    pub(crate) id: AgentId,
+    pub(crate) commands: async_channel::Sender<ClientCommand>,
+}
+
+impl Drop for Lifetime {
+    fn drop(&mut self) {
+        // The runtime may already be gone, which is fine: so is the agent.
+        let _ = self
+            .commands
+            .try_send(ClientCommand::Release { agent: self.id });
     }
 }
 
@@ -330,11 +444,15 @@ pub(crate) enum Action {
     },
 }
 
-/// A transition's two outputs: what to publish, and what to send.
+/// A transition's outputs: what to publish, what to send, and the prompt that has
+/// to go back to the caller.
 #[derive(Debug, Default)]
 pub(crate) struct Transition {
     pub(crate) events: Vec<AgentEvent>,
     pub(crate) actions: Vec<Action>,
+    /// A prompt that never left, and why. Published in the snapshot, so the
+    /// caller keeps the text even if it misses the event stream.
+    pub(crate) rejection: Option<PromptRejection>,
 }
 
 impl Transition {
@@ -348,9 +466,17 @@ impl Transition {
         self
     }
 
+    fn reject(mut self, prompt: Prompt, error: AgentError) -> Self {
+        self.rejection = Some(PromptRejection { prompt, error });
+        self
+    }
+
     pub(crate) fn merge(&mut self, other: Transition) {
         self.events.extend(other.events);
         self.actions.extend(other.actions);
+        if other.rejection.is_some() {
+            self.rejection = other.rejection;
+        }
     }
 }
 
@@ -396,9 +522,14 @@ fn steps(model: &ModelConfig) -> Vec<Step> {
 /// Everything the runtime needs to move one agent forward.
 pub(crate) struct AgentState {
     id: AgentId,
+    /// What the caller asked for: the model this agent must run on, as it last
+    /// changed. A prompt never runs on anything else.
+    requested: ModelConfig,
+    /// What the agent reports it is running on. Informative: the reported options
+    /// are the truth, and this is their shape.
     model: ModelConfig,
     session_id: Option<String>,
-    conversation: Conversation,
+    transcript: Transcript,
     status: AgentStatus,
     active_turn: Option<TurnId>,
     /// A prompt this agent accepted but has not handed to Goose yet.
@@ -415,6 +546,10 @@ pub(crate) struct AgentState {
     /// A prompt handed to the runtime whose send has not succeeded yet, so a
     /// failure can still give it back.
     in_flight_prompt: Option<Prompt>,
+    rejection: Option<PromptRejection>,
+    rejections: u64,
+    completed_turns: u64,
+    outcome: Option<TurnOutcome>,
 }
 
 impl AgentState {
@@ -422,9 +557,10 @@ impl AgentState {
     pub(crate) fn new(id: AgentId, model: ModelConfig) -> Self {
         Self {
             id,
-            model,
+            model: model.clone(),
+            requested: model,
             session_id: None,
-            conversation: Conversation::new(),
+            transcript: Transcript::new(),
             status: AgentStatus::Ready,
             active_turn: None,
             pending_prompt: None,
@@ -434,6 +570,10 @@ impl AgentState {
             error: None,
             model_refused: None,
             in_flight_prompt: None,
+            rejection: None,
+            rejections: 0,
+            completed_turns: 0,
+            outcome: None,
         }
     }
 
@@ -462,9 +602,13 @@ impl AgentState {
             model: self.model.clone(),
             status: self.status,
             session_id: self.session_id.clone(),
-            conversation: self.conversation.clone(),
+            transcript: self.transcript.clone(),
             config_options: self.config_views.clone(),
             error: self.error.clone(),
+            rejection: self.rejection.clone(),
+            rejections: self.rejections,
+            completed_turns: self.completed_turns,
+            outcome: self.outcome.clone(),
         }
     }
 
@@ -512,29 +656,36 @@ impl AgentState {
         self.replace_options(config_options);
         self.error = None;
         self.active_turn = None;
-        self.pending_config = steps(&self.model);
+        self.model_refused = None;
+        self.pending_config = steps(&self.requested);
         transition.merge(self.status_transition(AgentStatus::Idle));
         transition.merge(self.configure());
         transition
     }
 
     /// `session/load` finished: the history streamed while it ran replaces what
-    /// was on screen. A resumed session keeps the model Goose stored for it.
+    /// was on screen. A resumed session keeps the model Goose stored for it; an
+    /// agent that lost its connection re-applies the model it was created on.
     pub(crate) fn restore(
         &mut self,
         id: String,
-        conversation: Conversation,
+        transcript: Transcript,
         config_options: Vec<SessionConfigOption>,
     ) -> Transition {
         self.session_id = Some(id);
-        self.conversation = conversation;
+        self.transcript = transcript;
         self.replace_options(config_options);
         self.error = None;
         self.active_turn = None;
+        self.pending_config = if self.applied() {
+            Vec::new()
+        } else {
+            steps(&self.requested)
+        };
         let mut transition =
-            Transition::default().event(AgentEvent::ConversationChanged(ConversationChange::Reset));
+            Transition::default().event(AgentEvent::TranscriptChanged(TranscriptChange::Reset));
         transition.merge(self.status_transition(AgentStatus::Idle));
-        transition.merge(self.flush());
+        transition.merge(self.configure());
         transition
     }
 
@@ -545,6 +696,10 @@ impl AgentState {
         let mut transition = Transition::default();
         loop {
             let Some(step) = self.pending_config.first().cloned() else {
+                // Every step was applied, so the held prompt may go out.
+                if self.applied() {
+                    self.model_refused = None;
+                }
                 transition.merge(self.flush());
                 return transition;
             };
@@ -589,15 +744,39 @@ impl AgentState {
             .map(|option| option.current.as_str())
     }
 
-    /// A configuration answer arrived: the step it answered is done, and the
-    /// next one may follow.
+    /// Whether the reported options say the caller's model is in effect. An
+    /// effort the agent does not offer is not part of it.
+    fn applied(&self) -> bool {
+        steps(&self.requested)
+            .iter()
+            .all(|step| !step.required || self.current_choice(step.id) == Some(step.value.as_str()))
+    }
+
+    /// A configuration answer arrived: the step it answered is checked against
+    /// what the agent reports, not against the request having been sent.
     pub(crate) fn set_config_options(&mut self, options: Vec<SessionConfigOption>) -> Transition {
+        let step = self.pending_config.first().cloned();
         self.replace_options(options);
-        // A change that worked is the way out of a model that did not.
-        self.model_refused = None;
+        self.sync_model();
         let mut transition = self.status_transition(AgentStatus::Idle);
-        if !self.pending_config.is_empty() {
-            self.pending_config.remove(0);
+        let Some(step) = step else {
+            // A choice the caller made, not part of the model transaction.
+            transition.merge(self.configure());
+            return transition;
+        };
+        self.pending_config.remove(0);
+        if self.current_choice(step.id) != Some(step.value.as_str()) {
+            let reported = self.current_choice(step.id).unwrap_or("nothing").to_owned();
+            let error = AgentError::new(format!(
+                "the agent reports {} '{reported}' after being asked for '{}'",
+                step.id, step.value
+            ));
+            if step.required {
+                transition.merge(self.refuse_model(error));
+                return transition;
+            }
+            // An effort the agent does not honor is reported, not fatal.
+            self.error = Some(error);
         }
         transition.merge(self.configure());
         transition
@@ -626,6 +805,9 @@ impl AgentState {
     }
 
     /// Chooses a value by its id; a boolean value arrives as "true"/"false".
+    ///
+    /// A choice about the model becomes what this agent wants from now on, so the
+    /// same verification applies to it as to the model it was created with.
     pub(crate) fn set_config_choice(
         &mut self,
         config_id: String,
@@ -641,11 +823,22 @@ impl AgentState {
             .config_options
             .iter()
             .find(|option| option.id.to_string() == config_id);
-        let value = match option.map(|option| &option.kind) {
-            Some(SessionConfigKind::Boolean(_)) => {
-                SessionConfigOptionValue::boolean(value == "true")
+        let boolean = matches!(
+            option.map(|option| &option.kind),
+            Some(SessionConfigKind::Boolean(_))
+        );
+        match config_id.as_str() {
+            "provider" => self.requested.provider_id = value.clone(),
+            "model" => self.requested.model_id = value.clone(),
+            "thinking_effort" => {
+                self.requested.thinking_effort = (!value.is_empty()).then(|| value.clone());
             }
-            _ => SessionConfigOptionValue::value_id(value),
+            _ => {}
+        }
+        let value = if boolean {
+            SessionConfigOptionValue::boolean(value == "true")
+        } else {
+            SessionConfigOptionValue::value_id(value)
         };
         let mut transition = self.status_transition(AgentStatus::Configuring);
         transition = transition.action(Action::SetConfigOption {
@@ -660,6 +853,7 @@ impl AgentState {
     /// back to the caller, so it is never sent into a different session.
     pub(crate) fn abandon(&mut self, error: AgentError) -> Transition {
         self.error = Some(error.clone());
+        self.pending_config.clear();
         let status = if self.session_id.is_some() {
             AgentStatus::Disconnected
         } else {
@@ -667,13 +861,14 @@ impl AgentState {
         };
         let mut transition = self.status_transition(status);
         if let Some(prompt) = self.pending_prompt.take() {
-            transition = transition.event(AgentEvent::PromptRejected { prompt, error });
+            transition.merge(self.rejection(prompt, error));
         }
         transition
     }
 
     /// The connection is gone: the transcript stays readable, but nothing can be
-    /// approved or answered. A turn that was running has an unknown result.
+    /// approved or answered. A prompt that was never delivered goes back; the
+    /// model is applied again on the session that replaces this one.
     pub(crate) fn disconnect(&mut self, error: Option<AgentError>) -> Transition {
         if self.status.is_busy() {
             self.error = Some(AgentError::new(
@@ -682,9 +877,16 @@ impl AgentState {
         } else if let Some(error) = error {
             self.error = Some(error);
         }
+        self.pending_config.clear();
+        self.model_refused = None;
         self.active_turn = None;
         self.in_flight_prompt = None;
-        self.status_transition(AgentStatus::Disconnected)
+        let mut transition = self.status_transition(AgentStatus::Disconnected);
+        if let Some(prompt) = self.pending_prompt.take() {
+            let error = AgentError::new("the connection dropped; the prompt was not sent");
+            transition.merge(self.rejection(prompt, error));
+        }
+        transition
     }
 
     /// Asks the agent to stop the running turn. The agent is not idle until the
@@ -706,10 +908,11 @@ impl AgentState {
         if let SessionUpdate::ConfigOptionUpdate(update) = &update {
             let options = update.config_options.clone();
             self.replace_options(options);
+            self.sync_model();
         }
         let mut transition = Transition::default();
-        for change in self.conversation.apply(update) {
-            transition = transition.event(AgentEvent::ConversationChanged(change));
+        for change in self.transcript.apply(update) {
+            transition = transition.event(AgentEvent::TranscriptChanged(change));
         }
         transition
     }
@@ -731,20 +934,27 @@ impl AgentState {
         }
         self.active_turn = None;
         let mut transition = Transition::default();
-        match result {
-            Err(error) => self.error = Some(AgentError::from_any(error)),
+        let outcome = match result {
+            Err(error) => {
+                let error = AgentError::from_any(error);
+                self.error = Some(error.clone());
+                TurnOutcome::Failed(error)
+            }
             Ok(response) if response.stop_reason == StopReason::Cancelled => {
                 let replied = self
-                    .conversation
+                    .transcript
                     .shared()
                     .last()
                     .is_some_and(|message| message.role != Role::User);
-                let change = self.conversation.push_stopped(replied);
-                transition = transition.event(AgentEvent::ConversationChanged(change));
+                let change = self.transcript.push_stopped(replied);
+                transition = transition.event(AgentEvent::TranscriptChanged(change));
+                TurnOutcome::Cancelled
             }
-            Ok(_) => {}
-        }
-        transition = transition.event(AgentEvent::TurnFinished);
+            Ok(_) => TurnOutcome::Completed,
+        };
+        self.completed_turns += 1;
+        self.outcome = Some(outcome.clone());
+        transition = transition.event(AgentEvent::TurnFinished(outcome));
         transition.merge(self.status_transition(AgentStatus::Idle));
         transition
     }
@@ -758,13 +968,14 @@ impl AgentState {
                 let prompt = self.in_flight_prompt.take();
                 let mut transition = self.status_transition(AgentStatus::Disconnected);
                 if let Some(prompt) = prompt {
-                    transition = transition.event(AgentEvent::PromptRejected { prompt, error });
+                    transition.merge(self.rejection(prompt, error));
                 }
                 transition
             }
             Action::CreateSession { .. } | Action::LoadSession { .. } => self.refuse(error),
             Action::SetConfigOption { .. } | Action::Cancel { .. } => {
                 self.error = Some(error);
+                self.pending_config.clear();
                 self.status_transition(AgentStatus::Disconnected)
             }
         }
@@ -779,8 +990,8 @@ impl AgentState {
         let Some(prompt) = self.in_flight_prompt.take() else {
             return Transition::default();
         };
-        let change = self.conversation.push_user_prompt(prompt.content());
-        Transition::default().event(AgentEvent::ConversationChanged(change))
+        let change = self.transcript.push_user_prompt(prompt.content());
+        Transition::default().event(AgentEvent::TranscriptChanged(change))
     }
 
     fn status_transition(&mut self, status: AgentStatus) -> Transition {
@@ -820,7 +1031,7 @@ impl AgentState {
 
     fn request_new(&mut self, prompt: Prompt) -> Result<Transition, AgentError> {
         self.pending_prompt = Some(prompt);
-        let provider = self.model.provider().map(str::to_owned);
+        let provider = self.requested.provider().map(str::to_owned);
         let mut transition = self.status_transition(AgentStatus::Creating);
         transition = transition.action(Action::CreateSession { provider });
         Ok(transition)
@@ -836,12 +1047,31 @@ impl AgentState {
         Ok(transition)
     }
 
+    /// Loads this agent's stored session again, keeping any prompt it holds.
+    ///
+    /// The status moves to `Loading` before the request goes out, so a caller can
+    /// see that the agent is recovering rather than idle, and a second request is
+    /// refused instead of racing the first.
+    pub(crate) fn resume(&mut self) -> Transition {
+        let Some(session) = self.session_id.clone() else {
+            return Transition::default();
+        };
+        if self.status != AgentStatus::Disconnected {
+            return Transition::default();
+        }
+        self.pending_config = steps(&self.requested);
+        let mut transition = self.status_transition(AgentStatus::Loading);
+        transition = transition.action(Action::LoadSession { session });
+        transition
+    }
+
     /// Reports a prompt that never left and leaves the agent able to retry.
     fn refuse(&mut self, error: AgentError) -> Transition {
         self.error = Some(error.clone());
+        self.pending_config.clear();
         let mut transition = self.status_transition(AgentStatus::Disconnected);
         if let Some(prompt) = self.pending_prompt.take() {
-            transition = transition.event(AgentEvent::PromptRejected { prompt, error });
+            transition.merge(self.rejection(prompt, error));
         }
         transition
     }
@@ -854,9 +1084,19 @@ impl AgentState {
         self.error = Some(error.clone());
         let mut transition = self.status_transition(AgentStatus::Idle);
         if let Some(prompt) = self.pending_prompt.take() {
-            transition = transition.event(AgentEvent::PromptRejected { prompt, error });
+            transition.merge(self.rejection(prompt, error));
         }
         transition
+    }
+
+    /// Records a prompt that never left, so a reader of the snapshot keeps it.
+    fn rejection(&mut self, prompt: Prompt, error: AgentError) -> Transition {
+        self.rejection = Some(PromptRejection {
+            prompt: prompt.clone(),
+            error: error.clone(),
+        });
+        self.rejections += 1;
+        Transition::default().reject(prompt, error)
     }
 
     /// Keeps the options and the composer's shape of them together.
@@ -864,51 +1104,95 @@ impl AgentState {
         self.config_options = options;
         self.config_views = Arc::new(views(&self.config_options));
     }
+
+    /// Keeps the reported model in step with the options, and clears a refusal
+    /// once the agent reports the model the caller asked for.
+    fn sync_model(&mut self) {
+        if let Some(provider) = self.current_choice("provider") {
+            self.model.provider_id = provider.to_owned();
+        }
+        if let Some(model) = self.current_choice("model") {
+            self.model.model_id = model.to_owned();
+        }
+        if let Some(effort) = self.current_choice("thinking_effort") {
+            self.model.thinking_effort = Some(effort.to_owned());
+        }
+        if self.model_refused.is_some() && self.applied() {
+            self.model_refused = None;
+        }
+    }
 }
 
-/// One agent the runtime holds: its state and the subscribers that follow it.
+/// One agent the runtime holds: its state and the channels its handles read.
+///
+/// The entry never owns a handle: an entry that did would keep its own agent
+/// alive and nothing would ever be released. It keeps a weak reference instead,
+/// and hands out handles that keep the agent alive until the last one is dropped.
 pub(crate) struct AgentEntry {
     pub(crate) state: AgentState,
     snapshot: watch::Sender<AgentSnapshot>,
     events: broadcast::Sender<AgentEvent>,
-    handle: Agent,
+    lifetime: Weak<Lifetime>,
 }
 
 impl AgentEntry {
+    /// A new agent and the handle its creator receives. The handle must be
+    /// returned: it is what keeps the entry from being released immediately.
     pub(crate) fn new(
         id: AgentId,
         model: ModelConfig,
         commands: async_channel::Sender<ClientCommand>,
-    ) -> Self {
+    ) -> (Self, Agent) {
         Self::with_state(AgentState::new(id, model), commands)
     }
 
-    pub(crate) fn loading(id: AgentId, commands: async_channel::Sender<ClientCommand>) -> Self {
+    pub(crate) fn loading(
+        id: AgentId,
+        commands: async_channel::Sender<ClientCommand>,
+    ) -> (Self, Agent) {
         Self::with_state(AgentState::loading(id), commands)
     }
 
-    fn with_state(state: AgentState, commands: async_channel::Sender<ClientCommand>) -> Self {
-        let (snapshot, snapshot_rx) = watch::channel(state.snapshot());
+    fn with_state(
+        state: AgentState,
+        commands: async_channel::Sender<ClientCommand>,
+    ) -> (Self, Agent) {
+        let (snapshot, receiver) = watch::channel(state.snapshot());
         let (events, _) = broadcast::channel(256);
-        let handle = Agent::new(state.id(), commands, snapshot_rx, events.clone());
-        Self {
+        let lifetime = Arc::new(Lifetime {
+            id: state.id(),
+            commands: commands.clone(),
+        });
+        let handle = Agent::new(state.id(), receiver, events.clone(), lifetime.clone());
+        let entry = Self {
             state,
             snapshot,
             events,
-            handle,
-        }
+            lifetime: Arc::downgrade(&lifetime),
+        };
+        (entry, handle)
     }
 
-    pub(crate) fn handle(&self) -> Agent {
-        self.handle.clone()
+    /// A handle for an agent someone is still holding, or `None` when the last
+    /// one was dropped and the entry is waiting to be released.
+    pub(crate) fn handle(&self) -> Option<Agent> {
+        let lifetime = self.lifetime.upgrade()?;
+        Some(Agent::new(
+            self.state.id(),
+            self.snapshot.subscribe(),
+            self.events.clone(),
+            lifetime,
+        ))
     }
 
-    /// Publishes what a transition produced. Actions are sent by the runtime.
+    /// Publishes what a transition produced: the state first, then the events, so
+    /// a subscriber that reacts to an event already reads the state it describes.
+    /// Actions are sent by the runtime.
     pub(crate) fn publish(&self, transition: &Transition) {
+        self.snapshot.send_replace(self.state.snapshot());
         for event in &transition.events {
             let _ = self.events.send(event.clone());
         }
-        let _ = self.snapshot.send(self.state.snapshot());
     }
 }
 
@@ -969,6 +1253,7 @@ fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)>
         _ => Vec::new(),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use crate::acp::TurnId;
@@ -981,15 +1266,14 @@ mod tests {
     use agent_client_protocol::schema::v1::{
         PromptResponse, SessionConfigOptionValue, SessionId, StopReason,
     };
-    use std::sync::{Arc, Mutex};
 
-    fn rejected(events: &Arc<Mutex<Vec<AgentEvent>>>) -> Option<(String, String)> {
-        let events = events.lock().expect("events");
-        events.iter().find_map(|event| match event {
-            AgentEvent::PromptRejected { prompt, error } => {
-                Some((prompt.text_content(), error.message().to_owned()))
-            }
-            _ => None,
+    fn rejected(agent: &crate::Agent) -> Option<(String, String)> {
+        let snapshot = agent.snapshot();
+        snapshot.rejection().map(|rejection| {
+            (
+                rejection.prompt.text_content(),
+                rejection.error.message().to_owned(),
+            )
         })
     }
 
@@ -1036,7 +1320,7 @@ mod tests {
     async fn the_first_prompt_creates_a_session_and_is_sent_when_it_exists() {
         let agents = TestClient::start();
         let agent = agents.create().await;
-        let events = agents.record(&agent);
+        let _events = agents.record(&agent);
 
         agents.prompt(&agent, "hello").await;
         let request = agents.create_request().await;
@@ -1061,7 +1345,7 @@ mod tests {
         assert_eq!(agent.session_id().as_deref(), Some("one"));
         assert_eq!(agent.snapshot().messages().len(), 1);
         assert!(
-            events
+            _events
                 .lock()
                 .expect("events")
                 .iter()
@@ -1073,7 +1357,7 @@ mod tests {
     async fn a_prompt_that_could_not_be_delivered_goes_back_to_the_caller() {
         let agents = TestClient::start();
         let agent = agents.create().await;
-        let events = agents.record(&agent);
+        let _events = agents.record(&agent);
 
         agents.prompt(&agent, "keep me").await;
         let request = agents.create_request().await;
@@ -1086,7 +1370,7 @@ mod tests {
         agents.wait_status(&agent, AgentStatus::Ready).await;
 
         assert_eq!(
-            rejected(&events),
+            rejected(&agent),
             Some(("keep me".to_owned(), "no provider".to_owned()))
         );
         assert_eq!(
@@ -1103,7 +1387,7 @@ mod tests {
     async fn a_prompt_the_runtime_never_took_comes_back_as_an_event() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let events = agents.record(&agent);
+        let _events = agents.record(&agent);
         // The runtime is gone, so the prompt never reaches the agent.
         agents.commands().close();
 
@@ -1114,7 +1398,7 @@ mod tests {
 
         agents.wait_status(&agent, AgentStatus::Disconnected).await;
         assert_eq!(
-            rejected(&events).map(|(text, _)| text),
+            rejected(&agent).map(|(text, _)| text),
             Some("keep me".to_owned())
         );
         assert_eq!(
@@ -1323,7 +1607,7 @@ mod tests {
     async fn a_model_the_session_does_not_offer_is_not_replaced_by_the_default() {
         let agents = TestClient::start();
         let agent = agents.create_with(model("openai", "gpt-5", None)).await;
-        let events = agents.record(&agent);
+        let _events = agents.record(&agent);
         agents.prompt(&agent, "keep me").await;
         let Command::New { request, .. } = agents.next().await else {
             panic!("expected a create request");
@@ -1338,7 +1622,7 @@ mod tests {
             }))
             .await;
         agents.wait_status(&agent, AgentStatus::Idle).await;
-        let (_, error) = rejected(&events).expect("the prompt came back");
+        let (_, error) = rejected(&agent).expect("the prompt came back");
         assert!(error.contains("no model option"), "{error}");
         assert!(
             agents.commands().try_recv().is_err(),
@@ -1354,7 +1638,7 @@ mod tests {
     async fn a_rejected_model_is_reported_and_refuses_later_prompts() {
         let agents = TestClient::start();
         let agent = agents.create_with(model("openai", "gpt-5", None)).await;
-        let events = agents.record(&agent);
+        let _events = agents.record(&agent);
         agents.prompt(&agent, "keep me").await;
         let Command::New { request, .. } = agents.next().await else {
             panic!("expected a create request");
@@ -1381,7 +1665,7 @@ mod tests {
             }))
             .await;
         agents.wait_status(&agent, AgentStatus::Idle).await;
-        let (_, error) = rejected(&events).expect("the prompt came back");
+        let (_, error) = rejected(&agent).expect("the prompt came back");
         assert!(error.contains("no such model"), "{error}");
         assert!(agent.prompt(Prompt::text("again")).await.is_err());
     }
@@ -1572,7 +1856,7 @@ mod tests {
     async fn a_prompt_that_never_left_a_dropped_connection_comes_back() {
         let agents = TestClient::start();
         let agent = agents.create().await;
-        let events = agents.record(&agent);
+        let _events = agents.record(&agent);
         agents.prompt(&agent, "keep me").await;
         agents.create_request().await;
 
@@ -1581,7 +1865,7 @@ mod tests {
             .await;
         agents.wait_status(&agent, AgentStatus::Ready).await;
         assert_eq!(
-            rejected(&events).map(|(text, _)| text),
+            rejected(&agent).map(|(text, _)| text),
             Some("keep me".to_owned())
         );
         assert!(agent.snapshot().error().is_some());
@@ -1595,7 +1879,7 @@ mod tests {
         agents.feed(unknown).await;
         unknown_reply.assert_cancelled();
 
-        agents.open_session("one").await;
+        let _agent = agents.open_session("one").await;
         let (known, mut known_reply) = fixtures::permission("one");
         agents.feed(known).await;
         let active = wait_permission(&permissions, |snapshot| snapshot.active.is_some()).await;
@@ -1637,5 +1921,154 @@ mod tests {
             }
         }
         panic!("the permission queue did not reach the expected state");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_releases_the_agent() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+
+        drop(agent);
+
+        // Releasing closes the session the agent was holding.
+        assert_eq!(agents.next().await, Command::Close("one".into()));
+    }
+
+    #[tokio::test]
+    async fn opening_the_same_session_twice_returns_one_agent() {
+        let agents = TestClient::start();
+        let first = agents.client().open("one").await.expect("an agent");
+        let second = agents.client().open("one").await.expect("the same agent");
+
+        assert_eq!(first.id(), second.id());
+        let Command::Load { request, .. } = agents.next().await else {
+            panic!("expected one load request");
+        };
+        assert!(
+            agents.commands().try_recv().is_err(),
+            "the second open joins the load instead of starting another"
+        );
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                request,
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+        agents.wait_status(&first, AgentStatus::Idle).await;
+        assert_eq!(first.id(), second.id());
+    }
+
+    #[tokio::test]
+    async fn a_model_the_agent_does_not_report_is_refused() {
+        let agents = TestClient::start();
+        let agent = agents.create_with(model("openai", "gpt-5", None)).await;
+        agents.prompt(&agent, "keep me").await;
+        let Command::New { request, .. } = agents.next().await else {
+            panic!("expected a create request");
+        };
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5-mini", &["gpt-5", "gpt-5-mini"]),
+                ],
+            }))
+            .await;
+        assert!(matches!(
+            agents.next().await,
+            Command::SetConfigOption { .. }
+        ));
+
+        // The change is accepted, but the agent keeps reporting another model.
+        agents
+            .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5-mini", &["gpt-5", "gpt-5-mini"]),
+                ],
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+        let (_, error) = rejected(&agent).expect("the prompt came back");
+        assert!(error.contains("gpt-5-mini"), "{error}");
+        assert!(agents.commands().try_recv().is_err(), "no prompt is sent");
+        assert!(agent.prompt(Prompt::text("again")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_agent_reports_loading_before_it_reloads() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        agents
+            .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+
+        // Asking for the session again moves it to `Loading` first, so no caller
+        // sees an idle agent whose session is still being reloaded.
+        let again = agents.client().open("one").await.expect("the agent");
+        assert_eq!(again.id(), agent.id());
+        assert_eq!(again.status(), AgentStatus::Loading);
+        let Command::Load { id, .. } = agents.next().await else {
+            panic!("expected a load request");
+        };
+        assert_eq!(id, "one");
+    }
+
+    #[tokio::test]
+    async fn a_slow_subscriber_is_told_to_resync() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        let mut events = agent.subscribe();
+
+        // More changes than the event channel holds, while nobody reads them.
+        for ix in 0..300 {
+            agents.feed(history("one", &format!(" {ix}"))).await;
+        }
+        let told = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Some(AgentEvent::Resync) => return true,
+                    Some(_) => continue,
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .expect("an event");
+        assert!(told, "a subscriber that fell behind is told so");
+        // The snapshot is current regardless, which is how it recovers.
+        assert_eq!(agent.snapshot().messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_finished_turn_reports_its_outcome_in_the_snapshot() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        agents.prompt(&agent, "hello").await;
+        let Command::Prompt { turn, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Finished {
+                turn,
+                id: SessionId::new("one"),
+                result: Err(agent_client_protocol::Error::internal_error()),
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.completed_turns(), 1);
+        assert!(
+            snapshot
+                .outcome()
+                .is_some_and(|outcome| outcome.is_failure())
+        );
     }
 }

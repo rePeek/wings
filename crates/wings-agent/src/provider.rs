@@ -144,8 +144,20 @@ impl Providers {
     }
 
     /// The model Goose itself considers the default.
+    ///
+    /// This reads what the catalog last reported and never talks to Goose, so it
+    /// is safe to call while drawing. Use [`Self::load_default_model`] when the
+    /// answer has to be current.
     pub fn default_model_config(&self) -> Option<ModelConfig> {
         self.snapshot().default_model_config()
+    }
+
+    /// The default model, asking Goose first if the catalog has never been read.
+    pub async fn load_default_model(&self) -> Option<ModelConfig> {
+        if self.snapshot().providers.is_empty() {
+            self.refresh().await;
+        }
+        self.default_model_config()
     }
 
     pub async fn refresh(&self) {
@@ -240,7 +252,9 @@ impl Providers {
     }
 
     fn publish(&self) {
-        let _ = self.snapshot.send(self.lock().snapshot());
+        // `send_replace`, not `send`: with no subscriber a `send` would drop the
+        // value and the next reader would see the state before this change.
+        self.snapshot.send_replace(self.lock().snapshot());
     }
 
     #[cfg(test)]

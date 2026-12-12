@@ -83,7 +83,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn opening_settings_does_not_focus_search(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            // The provider catalog is published from the agent runtime.s thread;
+            // the window follows it through a background task.
+            cx.background_executor().allow_parking();
+        });
         let (handle, _) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Empty))

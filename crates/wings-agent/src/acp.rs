@@ -279,6 +279,7 @@ pub enum Command {
         value: SessionConfigOptionValue,
     },
     Cancel(String),
+    Close(String),
     Providers(ProviderRequest),
     Disconnect,
 }
@@ -343,6 +344,7 @@ impl PartialEq for Command {
                 },
             ) => a == b && ac == bc && av == bv,
             (Self::Cancel(a), Self::Cancel(b)) => a == b,
+            (Self::Close(a), Self::Close(b)) => a == b,
             (Self::Disconnect, Self::Disconnect) => true,
             _ => false,
         }
@@ -447,6 +449,15 @@ impl Backend {
     pub(crate) async fn cancel(&self, id: SessionId) -> BackendResult<()> {
         self.commands
             .send(Command::Cancel(id.to_string()))
+            .await
+            .map_err(|_| "Goose is not running".to_owned())
+    }
+
+    /// Asks the agent to free a session. An agent that does not support closing
+    /// sessions simply keeps it, which is why this cannot fail the caller.
+    pub(crate) async fn close_session(&self, id: SessionId) -> BackendResult<()> {
+        self.commands
+            .send(Command::Close(id.to_string()))
             .await
             .map_err(|_| "Goose is not running".to_owned())
     }
@@ -820,6 +831,14 @@ async fn dispatch(
         Command::Disconnect => true,
         Command::Cancel(id) => connection
             .send_notification(CancelNotification::new(SessionId::new(id)))
+            .is_ok(),
+        // Closing is optional in ACP: an agent that does not advertise it keeps the
+        // session and the client forgets it.
+        Command::Close(_) if caps.session_capabilities.close.is_none() => true,
+        Command::Close(id) => connection
+            .send_request(CloseSessionRequest::new(SessionId::new(id)))
+            .block_task()
+            .await
             .is_ok(),
         Command::Providers(request) => {
             let connection = connection.clone();

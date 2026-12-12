@@ -16,22 +16,18 @@
 mod acp;
 mod agent;
 mod client;
-mod conversation;
 mod model;
 mod permission;
 mod prompt;
 mod provider;
+mod transcript;
 
-pub use acp::{
-    ConfigKey, Defaults, DeviceCode, Launch, PermissionId, Provider, ProviderAction, ProviderSetup,
-};
+pub use acp::{ConfigKey, Defaults, DeviceCode, Launch, PermissionId, Provider};
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus, ConfigOptionView,
+    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus,
+    ConfigOptionView, TurnOutcome,
 };
 pub use client::{AgentClient, ClientEvent, ClientEventReceiver, SessionSummary};
-pub use conversation::{
-    Conversation, ConversationChange, Message, MessageContent, MessageId, Role, ToolCard,
-};
 pub use model::ModelConfig;
 pub use permission::{PermissionSnapshot, PermissionView, Permissions};
 pub use prompt::Prompt;
@@ -39,6 +35,7 @@ pub use provider::{
     Providers, ProvidersSnapshot, RequestState, editable_keys, needs_sign_in, uses_api_key,
     visible_in_models,
 };
+pub use transcript::{Message, MessageContent, MessageId, Role, ToolCard, TranscriptChange};
 
 /// A client over channels instead of a Goose process, for tests in this crate
 /// and for an application's own tests (enable the `testing` feature).
