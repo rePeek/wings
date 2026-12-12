@@ -964,4 +964,34 @@ mod tests {
         assert_eq!(harness.state(cx), AppState::Prompting);
         assert!(harness.commands.try_recv().is_err());
     }
+
+    #[gpui_kit::test]
+    fn a_streamed_chunk_keeps_the_views_it_does_not_touch(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "first");
+        let Command::Prompt { turn, .. } = harness.next() else {
+            panic!("expected a prompt");
+        };
+        harness.send(history(SESSION, "answer one"), cx);
+        harness.send(fixtures::finished(SESSION, turn), cx);
+        harness.type_and_send(cx, "second");
+        let _ = harness.next();
+        harness.send(history(SESSION, "answer "), cx);
+
+        let untouched = cx.update(|cx| {
+            let screen = harness.app.read(cx).chat_screen.read(cx);
+            assert_eq!(screen.views().len(), 4);
+            screen.views()[..3].to_vec()
+        });
+
+        harness.send(history(SESSION, "two"), cx);
+        cx.update(|cx| {
+            let screen = harness.app.read(cx).chat_screen.read(cx);
+            assert_eq!(screen.views().len(), 4);
+            for (index, view) in untouched.iter().enumerate() {
+                assert_eq!(&screen.views()[index], view, "view {index} was rebuilt");
+            }
+            assert_eq!(screen.views()[3].read(cx).message.text(), "answer two");
+        });
+    }
 }

@@ -74,6 +74,20 @@ pub(crate) enum MessageContent {
     },
 }
 
+/// What changed in a transcript, so the screen can touch one message instead of
+/// walking all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConversationChange {
+    Appended {
+        index: usize,
+    },
+    Updated {
+        index: usize,
+    },
+    /// The whole transcript was replaced.
+    Reset,
+}
+
 /// Which prose block a streamed chunk extends.
 #[derive(Clone, Copy)]
 enum Block {
@@ -107,15 +121,16 @@ impl Conversation {
         self.messages.clone()
     }
 
-    pub(crate) fn push_user(&mut self, text: String) {
-        self.push_message(Role::User, MessageContent::Text(text));
+    pub(crate) fn push_user(&mut self, text: String) -> ConversationChange {
+        self.push_message(Role::User, MessageContent::Text(text))
     }
 
-    pub(crate) fn push_stopped(&mut self, replied: bool) {
-        self.push_message(Role::Assistant, MessageContent::Stopped { replied });
+    pub(crate) fn push_stopped(&mut self, replied: bool) -> ConversationChange {
+        self.push_message(Role::Assistant, MessageContent::Stopped { replied })
     }
 
-    pub(crate) fn apply(&mut self, update: SessionUpdate) {
+    /// Applies one agent update and reports what it touched.
+    pub(crate) fn apply(&mut self, update: SessionUpdate) -> Vec<ConversationChange> {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 self.append(Role::Assistant, Block::Text, chunk.content)
@@ -137,10 +152,14 @@ impl Conversation {
                             .unwrap_or_default(),
                         result: call.raw_output.map(|value| value.to_string()),
                         failed: call.status == ToolCallStatus::Failed,
-                    }))
+                    }));
+                vec![ConversationChange::Updated {
+                    index: self.messages.len() - 1,
+                }]
             }
             SessionUpdate::ToolCallUpdate(call) => {
-                for message in Rc::make_mut(&mut self.messages).iter_mut() {
+                let messages = Rc::make_mut(&mut self.messages);
+                for (index, message) in messages.iter_mut().enumerate() {
                     let Some(MessageContent::Tool(tool)) =
                         message.content.iter_mut().find(|content| {
                             matches!(content, MessageContent::Tool(tool) if tool.tool_call_id == call.tool_call_id)
@@ -160,19 +179,24 @@ impl Conversation {
                     if let Some(status) = call.fields.status {
                         tool.failed = status == ToolCallStatus::Failed;
                     }
-                    return;
+                    return vec![ConversationChange::Updated { index }];
                 }
+                Vec::new()
             }
-            _ => {}
+            _ => Vec::new(),
         }
     }
 
-    fn push_message(&mut self, role: Role, content: MessageContent) {
-        Rc::make_mut(&mut self.messages).push(Message {
+    fn push_message(&mut self, role: Role, content: MessageContent) -> ConversationChange {
+        let messages = Rc::make_mut(&mut self.messages);
+        messages.push(Message {
             id: next_message_id(),
             role,
             content: vec![content],
         });
+        ConversationChange::Appended {
+            index: messages.len() - 1,
+        }
     }
 
     /// The blocks of the message being streamed, opening a message if the last
@@ -194,11 +218,21 @@ impl Conversation {
 
     /// Appends prose to the block being streamed, so a streamed answer grows one
     /// block instead of creating one per chunk.
-    fn append(&mut self, role: Role, block: Block, content: ContentBlock) {
+    fn append(
+        &mut self,
+        role: Role,
+        block: Block,
+        content: ContentBlock,
+    ) -> Vec<ConversationChange> {
         let text = match content {
             ContentBlock::Text(text) => text.text,
             other => format!("{other:?}"),
         };
+        let opened = self.messages.last().map(|message| message.role) != Some(role)
+            || self
+                .messages
+                .last()
+                .is_some_and(|message| message.content.is_empty());
         let blocks = self.blocks(role);
         let same = match (block, blocks.last_mut()) {
             (Block::Text, Some(MessageContent::Text(existing))) => Some(existing),
@@ -212,6 +246,17 @@ impl Conversation {
                 Block::Thinking => MessageContent::Thinking(text),
             }),
         }
+        let index = self.messages.len() - 1;
+        vec![if opened {
+            ConversationChange::Appended { index }
+        } else {
+            ConversationChange::Updated { index }
+        }]
+    }
+
+    /// The message at `index`, for a screen that only updates what changed.
+    pub(crate) fn message(&self, index: usize) -> Option<&Message> {
+        self.messages.get(index)
     }
 }
 
@@ -307,5 +352,35 @@ mod tool_identity_tests {
             &first.shared()[0].content[0],
             MessageContent::Tool(tool) if !tool.failed
         ));
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::{Conversation, ConversationChange};
+    use agent_client_protocol::schema::v1::{ContentChunk, SessionUpdate};
+
+    fn text(text: &str) -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into()))
+    }
+
+    #[test]
+    fn a_streamed_answer_reports_one_message_until_the_role_changes() {
+        let mut conversation = Conversation::new();
+        assert_eq!(
+            conversation.apply(text("one")),
+            [ConversationChange::Appended { index: 0 }]
+        );
+        assert_eq!(
+            conversation.apply(text(" two")),
+            [ConversationChange::Updated { index: 0 }]
+        );
+        assert_eq!(conversation.shared()[0].text(), "one two");
+
+        conversation.push_user("next".into());
+        assert_eq!(
+            conversation.apply(text("again")),
+            [ConversationChange::Appended { index: 2 }]
+        );
     }
 }

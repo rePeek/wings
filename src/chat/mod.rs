@@ -151,6 +151,12 @@ impl Chat {
             .filter(|session| !session.read(cx).is_disconnected())
     }
 
+    /// The session this screen shows, if any. It may be disconnected and kept for
+    /// its transcript.
+    pub(crate) fn active_session(&self) -> Option<Entity<Session>> {
+        self.active.clone()
+    }
+
     pub(crate) fn messages(&self, cx: &App) -> Rc<Vec<Message>> {
         self.active
             .as_ref()

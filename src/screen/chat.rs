@@ -1,7 +1,7 @@
 use super::message::{self, MessageView};
 use crate::chat::{Chat, ChatEffect};
-use crate::general::session::Message;
 use crate::general::session::SessionState;
+use crate::general::session::{ConversationChange, Message, Session};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
@@ -23,15 +23,17 @@ pub(crate) struct ChatState {
 }
 
 /// Conversation screen: transcript list plus composer. It observes [`Chat`] and
-/// never talks to the agent or the ACP channel directly.
+/// follows the session it shows, so a streamed chunk touches one message view.
 pub(crate) struct ChatScreen {
     chat: Entity<Chat>,
     input: Entity<TextareaState>,
+    session: Option<Entity<Session>>,
     messages: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
     state: ChatState,
     _input: Subscription,
     _chat: Subscription,
+    _session: Option<Subscription>,
 }
 
 impl ChatScreen {
@@ -52,6 +54,7 @@ impl ChatScreen {
         Self {
             chat,
             input,
+            session: None,
             messages: Rc::new(Vec::new()),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             state: ChatState {
@@ -61,12 +64,30 @@ impl ChatScreen {
             },
             _input: input_subscription,
             _chat: chat_subscription,
+            _session: None,
         }
     }
 
+    /// Keeps the followed session current and the header state fresh. The
+    /// transcript itself is reloaded only when the session changes.
     fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
-        let messages = self.chat.read(cx).messages(cx);
-        self.sync(&messages, cx);
+        let active = self.chat.read(cx).active_session();
+        let switched = active != self.session;
+        if switched {
+            self._session = active.as_ref().map(|session| {
+                let session = session.clone();
+                cx.subscribe(
+                    &session,
+                    |this, session, change: &ConversationChange, cx| {
+                        this.apply_change(&session, *change, cx)
+                    },
+                )
+            });
+            self.session = active;
+        }
+        if switched {
+            self.reload(cx);
+        }
         let state = {
             let chat = self.chat.read(cx);
             ChatState {
@@ -76,6 +97,61 @@ impl ChatScreen {
             }
         };
         self.set_state(state, cx);
+    }
+
+    /// One message changed: touch only that view.
+    fn apply_change(
+        &mut self,
+        session: &Entity<Session>,
+        change: ConversationChange,
+        cx: &mut Context<Self>,
+    ) {
+        let index = match change {
+            ConversationChange::Appended { index } => {
+                let Some(message) = session.read(cx).message(index).cloned() else {
+                    return;
+                };
+                let scroll = self.scroll.downgrade();
+                let view = cx.new(|_| MessageView::new(message, scroll, index));
+                let mut messages = (*self.messages).clone();
+                messages.push(view);
+                self.messages = Rc::new(messages);
+                self.scroll.update(cx, |scroll, cx| {
+                    cx.notify();
+                    scroll.splice(index..index, 1, cx);
+                });
+                cx.notify();
+                return;
+            }
+            ConversationChange::Updated { index } => index,
+            ConversationChange::Reset => {
+                self.reload(cx);
+                return;
+            }
+        };
+        let Some(message) = session.read(cx).message(index).cloned() else {
+            return;
+        };
+        let Some(view) = self.messages.get(index).cloned() else {
+            return;
+        };
+        if view.read(cx).message == message {
+            return;
+        }
+        view.update(cx, |view, cx| {
+            view.message = message;
+            cx.notify();
+        });
+        self.scroll.update(cx, |scroll, cx| {
+            scroll.remeasure_items(index..index + 1, cx);
+        });
+        cx.notify();
+    }
+
+    /// Replaces the transcript wholesale; used when the shown session changes.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let messages = self.chat.read(cx).messages(cx);
+        self.sync(&messages, cx);
     }
 
     pub(crate) fn set_state(&mut self, state: ChatState, cx: &mut Context<Self>) {
@@ -136,6 +212,11 @@ impl ChatScreen {
                 ChatEffect::RestoreDraft(text) => self.restore_draft(text, window, cx),
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn views(&self) -> &[Entity<MessageView>] {
+        &self.messages
     }
 
     #[cfg(test)]

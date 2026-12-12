@@ -14,7 +14,9 @@ mod session;
 
 #[cfg(test)]
 pub(crate) use conversation::MessageId;
-pub(crate) use conversation::{Conversation, Message, MessageContent, Role, ToolCard};
+pub(crate) use conversation::{
+    Conversation, ConversationChange, Message, MessageContent, Role, ToolCard,
+};
 pub(crate) use session::{Session, SessionState};
 
 use crate::general::acp::{

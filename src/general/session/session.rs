@@ -4,14 +4,14 @@
 //! optional. Connection state belongs to the ACP backend; creating and loading
 //! a session belong to [`super::Sessions`].
 
-use super::conversation::Conversation;
+use super::conversation::{Conversation, ConversationChange};
 use crate::general::acp::{Backend, TurnId};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
     PromptResponse, SessionConfigOption, SessionConfigOptionValue, SessionId, SessionUpdate,
     StopReason,
 };
-use gpui_kit::Context;
+use gpui_kit::{Context, EventEmitter};
 
 /// Connection and turn state, as the interface reports it.
 ///
@@ -42,6 +42,8 @@ impl SessionState {
         matches!(self, Self::Idle | Self::Disconnected)
     }
 }
+
+impl EventEmitter<ConversationChange> for Session {}
 
 pub(crate) struct Session {
     id: SessionId,
@@ -91,6 +93,11 @@ impl Session {
         &self.conversation
     }
 
+    /// One message by position, so a screen can update only what changed.
+    pub(crate) fn message(&self, index: usize) -> Option<&super::conversation::Message> {
+        self.conversation.message(index)
+    }
+
     /// Sends a prompt and records it. `false` means the request never reached
     /// the agent, so the caller must keep the text.
     pub(crate) fn prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
@@ -102,7 +109,7 @@ impl Session {
             return false;
         }
         self.active_turn = Some(turn);
-        self.conversation.push_user(text);
+        cx.emit(self.conversation.push_user(text));
         self.state = SessionState::Prompting;
         cx.notify();
         true
@@ -129,7 +136,9 @@ impl Session {
         if let SessionUpdate::ConfigOptionUpdate(update) = &update {
             self.config_options = update.config_options.clone();
         }
-        self.conversation.apply(update);
+        for change in self.conversation.apply(update) {
+            cx.emit(change);
+        }
         cx.notify();
     }
 
@@ -198,6 +207,7 @@ impl Session {
         self.state = SessionState::Idle;
         self.error = None;
         self.active_turn = None;
+        cx.emit(ConversationChange::Reset);
         cx.notify();
     }
 
@@ -227,7 +237,7 @@ impl Session {
                     .shared()
                     .last()
                     .is_some_and(|message| message.role != super::conversation::Role::User);
-                self.conversation.push_stopped(replied);
+                cx.emit(self.conversation.push_stopped(replied));
             }
             Ok(_) => {}
         }
