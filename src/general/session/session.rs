@@ -6,7 +6,7 @@
 //! a session belong to [`super::Sessions`].
 
 use super::conversation::{Conversation, RowKind};
-use crate::general::acp::{Backend, PendingPermission};
+use crate::general::acp::{Backend, PendingPermission, TurnId};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{PromptResponse, SessionId, SessionUpdate, StopReason};
 use gpui_kit::Context;
@@ -44,6 +44,8 @@ pub(crate) struct Session {
     error: Option<String>,
     pending_permissions: VecDeque<PendingPermission>,
     active_permission: Option<PendingPermission>,
+    active_turn: Option<TurnId>,
+    turns: u64,
 }
 
 impl Session {
@@ -60,6 +62,8 @@ impl Session {
             error: None,
             pending_permissions: VecDeque::new(),
             active_permission: None,
+            active_turn: None,
+            turns: 0,
         }
     }
 
@@ -90,12 +94,15 @@ impl Session {
     /// Sends a prompt and records it. `false` means the request never reached
     /// the agent, so the caller must keep the text.
     pub(crate) fn prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        if let Err(error) = self.backend.prompt(self.id.clone(), text.clone()) {
+        self.turns += 1;
+        let turn = TurnId::new(self.turns);
+        if let Err(error) = self.backend.prompt(self.id.clone(), turn, text.clone()) {
             self.state = SessionState::Disconnected;
             self.error = Some(error);
             cx.notify();
             return false;
         }
+        self.active_turn = Some(turn);
         self.conversation.push_user(text);
         self.state = SessionState::Prompting;
         cx.notify();
@@ -117,7 +124,18 @@ impl Session {
         cx.notify();
     }
 
-    pub(crate) fn finish(&mut self, result: Result<PromptResponse, Error>, cx: &mut Context<Self>) {
+    /// One turn finished. A late result for a turn that was already replaced
+    /// must not touch the newer one.
+    pub(crate) fn finish(
+        &mut self,
+        turn: TurnId,
+        result: Result<PromptResponse, Error>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_turn != Some(turn) {
+            return;
+        }
+        self.active_turn = None;
         self.state = SessionState::Idle;
         match result {
             Err(error) => self.error = Some(error.to_string()),
@@ -156,6 +174,7 @@ impl Session {
     /// The connection is gone: the transcript stays readable, but the session
     /// can no longer answer and holds no pending permission.
     pub(crate) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.active_turn = None;
         self.state = SessionState::Disconnected;
         self.active_permission = None;
         self.pending_permissions.clear();

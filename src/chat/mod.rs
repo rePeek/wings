@@ -107,6 +107,8 @@ impl Chat {
             SessionsEvent::CreateFailed | SessionsEvent::Disconnected => {
                 effects.extend(self.restore_draft());
             }
+            // A failed load leaves the previous session and transcript alone.
+            SessionsEvent::LoadFailed => {}
         }
         cx.notify();
         effects
@@ -184,8 +186,11 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use crate::chat::{Chat, ChatEffect};
-    use crate::general::acp::{Backend, BackendEvent, BackendOperation, Command};
+    use crate::general::acp::{
+        Backend, BackendEvent, Command, ConnectionEvent, RequestId, SessionEvent, TurnId,
+    };
     use crate::general::session::{SessionState, Sessions};
+    use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::{AppContext, Entity, TestAppContext};
 
     struct Harness {
@@ -222,6 +227,23 @@ mod tests {
             })
         }
 
+        fn open_session(&self, id: &str, cx: &mut TestAppContext) -> Vec<ChatEffect> {
+            self.feed(
+                BackendEvent::Session(SessionEvent::Loaded {
+                    id: SessionId::new(id.to_owned()),
+                }),
+                cx,
+            )
+        }
+
+        /// Reads the create request the way a second window would have to.
+        fn create_request(&self) -> RequestId {
+            match self.commands.try_recv().expect("a create request") {
+                Command::New { request } => request,
+                other => panic!("expected a create request, got {other:?}"),
+            }
+        }
+
         fn send(&self, text: &str, cx: &mut TestAppContext) -> Vec<ChatEffect> {
             self.chat.update(cx, |chat, cx| chat.send(text.into(), cx))
         }
@@ -249,13 +271,14 @@ mod tests {
             harness.send("hello", cx).as_slice(),
             [ChatEffect::ClearDraft]
         ));
-        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+        harness.create_request();
         assert_eq!(harness.state(cx), SessionState::CreatingSession);
 
-        harness.feed(BackendEvent::Loaded("one".into()), cx);
+        harness.open_session("one", cx);
         assert_eq!(
             harness.commands.try_recv().unwrap(),
             Command::Prompt {
+                turn: TurnId::new(1),
                 session: "one".into(),
                 text: "hello".into()
             }
@@ -268,9 +291,9 @@ mod tests {
     fn a_dropped_connection_returns_the_waiting_draft(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.send("keep me", cx);
-        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+        harness.create_request();
 
-        let effects = harness.feed(BackendEvent::Disconnected, cx);
+        let effects = harness.feed(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
         assert_eq!(restored(&effects), Some("keep me"));
         assert_eq!(harness.state(cx), SessionState::Disconnected);
     }
@@ -279,22 +302,39 @@ mod tests {
     fn a_failed_create_returns_the_draft(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.send("keep me", cx);
-        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+        let request = harness.create_request();
 
         let effects = harness.feed(
-            BackendEvent::Error {
-                operation: BackendOperation::NewSession,
+            BackendEvent::Session(SessionEvent::CreateFailed {
+                request,
                 message: "no provider".into(),
-            },
+            }),
             cx,
         );
         assert_eq!(restored(&effects), Some("keep me"));
     }
 
     #[gpui_kit::test]
+    fn a_create_for_another_request_is_ignored(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.send("keep me", cx);
+        harness.create_request();
+
+        let effects = harness.feed(
+            BackendEvent::Session(SessionEvent::CreateFailed {
+                request: RequestId::new(9999),
+                message: "stale".into(),
+            }),
+            cx,
+        );
+        assert!(effects.is_empty());
+        assert_eq!(harness.state(cx), SessionState::CreatingSession);
+    }
+
+    #[gpui_kit::test]
     fn a_failed_delivery_restores_the_accepted_text(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.feed(BackendEvent::Loaded("one".into()), cx);
+        harness.open_session("one", cx);
         // The backend channel is gone, so the prompt never reaches the agent.
         harness.commands.close();
 
@@ -307,15 +347,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_stale_turn_result_does_not_finish_the_current_one(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_session("one", cx);
+        harness.send("hello", cx);
+        assert_eq!(harness.state(cx), SessionState::Prompting);
+
+        harness.feed(
+            BackendEvent::Session(SessionEvent::Finished {
+                turn: TurnId::new(9999),
+                id: SessionId::new("one"),
+                result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
+                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                )),
+            }),
+            cx,
+        );
+        assert_eq!(harness.state(cx), SessionState::Prompting);
+    }
+
+    #[gpui_kit::test]
     fn a_disconnected_session_is_kept_until_the_next_prompt(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.feed(BackendEvent::Loaded("one".into()), cx);
-        harness.feed(BackendEvent::Disconnected, cx);
+        harness.open_session("one", cx);
+        harness.feed(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
         assert_eq!(harness.state(cx), SessionState::Disconnected);
 
         // The transcript stays on screen, but sending opens a new session.
         harness.send("again", cx);
-        assert_eq!(harness.commands.try_recv().unwrap(), Command::New);
+        harness.create_request();
         assert_eq!(harness.state(cx), SessionState::CreatingSession);
     }
 }

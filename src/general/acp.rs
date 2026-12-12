@@ -134,50 +134,102 @@ pub(crate) type BackendResult<T> = Result<T, String>;
 // Backend handle and events.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackendOperation {
-    Connect,
-    NewSession,
-    LoadSession,
-    ListSessions,
-    Cancel,
+/// Identifies one create request, so a late answer cannot be mistaken for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RequestId(u64);
+
+impl RequestId {
+    pub(crate) fn new(value: u64) -> Self {
+        Self(value)
+    }
 }
 
-/// Lifecycle and protocol events around the ACP payloads, which stay SDK types.
-pub(crate) enum BackendEvent {
-    Loading(String),
-    Loaded(String),
-    Update(SessionNotification),
-    Sessions(
+/// Identifies one prompt turn within a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TurnId(u64);
+
+impl TurnId {
+    pub(crate) fn new(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+/// What the connection itself reported.
+pub(crate) enum ConnectionEvent {
+    /// The agent process is gone. Sessions keep their transcript but cannot answer.
+    Disconnected,
+    /// The connection could not be established, or a command never left the process.
+    Failed(String),
+}
+
+/// What happened to a session or to one of its turns.
+pub(crate) enum SessionEvent {
+    /// `session/new` succeeded; `request` is the create request that asked for it.
+    Created {
+        request: RequestId,
+        id: SessionId,
+    },
+    /// `session/load` succeeded and the history has been streamed.
+    Loaded {
+        id: SessionId,
+    },
+    /// Streamed content. Boxed: one notification is far larger than the other
+    /// variants and every event crosses a channel.
+    Update(Box<SessionNotification>),
+    /// One prompt turn finished; `turn` says which one.
+    Finished {
+        turn: TurnId,
+        id: SessionId,
+        result: Result<PromptResponse, Error>,
+    },
+    CreateFailed {
+        request: RequestId,
+        message: String,
+    },
+    LoadFailed {
+        id: SessionId,
+        message: String,
+    },
+    Listed(
         #[expect(
             dead_code,
-            reason = "Session picker removed; no UI consumes session listings yet"
+            reason = "Session picker removed; listings are not shown yet"
         )]
         Vec<SessionInfo>,
     ),
-    Permission(PendingPermission),
-    Finished(String, Result<PromptResponse, Error>),
-    Error {
-        operation: BackendOperation,
-        message: String,
-    },
-    Disconnected,
+}
+
+/// What a provider flow reported.
+pub(crate) enum ProviderEvent {
+    /// Goose's provider sign-in code arrives as an extension notification.
     DeviceCode(DeviceCode),
 }
 
-/// Internal command-queue item. Constructed only by [`Backend`], so upper
-/// layers never hold an ACP channel themselves.
+/// Everything the agent thread reports, grouped by who acts on it.
+/// Boxed: a session event is far larger than a connection event, and every
+/// event crosses a channel.
+/// A permission request is the largest payload here, so it is boxed: every event
+/// crosses a channel and the others are much smaller.
+pub(crate) enum BackendEvent {
+    Connection(ConnectionEvent),
+    Session(SessionEvent),
+    Provider(ProviderEvent),
+    Permission(Box<PendingPermission>),
+}
+
 #[derive(Debug)]
 pub(crate) enum Command {
-    New,
+    New {
+        request: RequestId,
+    },
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Session picker removed; ACP listing retained")
     )]
     List,
-    #[expect(dead_code, reason = "Session picker removed; ACP loading retained")]
     Load(String),
     Prompt {
+        turn: TurnId,
         session: String,
         text: String,
     },
@@ -196,19 +248,21 @@ pub(crate) struct ProviderRequest {
 impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::New, Self::New) => true,
+            (Self::New { request: a }, Self::New { request: b }) => a == b,
             (Self::List, Self::List) => true,
             (Self::Load(a), Self::Load(b)) => a == b,
             (
                 Self::Prompt {
+                    turn: at,
                     session: a,
                     text: b,
                 },
                 Self::Prompt {
+                    turn: bt,
                     session: c,
                     text: d,
                 },
-            ) => a == c && b == d,
+            ) => at == bt && a == c && b == d,
             (Self::Cancel(a), Self::Cancel(b)) => a == b,
             (Self::Disconnect, Self::Disconnect) => true,
             _ => false,
@@ -240,13 +294,14 @@ impl Backend {
                 runtime.block_on(async move {
                     if let Err(error) = run(rx, tx.clone()).await {
                         let _ = tx
-                            .send(BackendEvent::Error {
-                                operation: BackendOperation::Connect,
-                                message: error.to_string(),
-                            })
+                            .send(BackendEvent::Connection(ConnectionEvent::Failed(
+                                error.to_string(),
+                            )))
                             .await;
                     }
-                    let _ = tx.send(BackendEvent::Disconnected).await;
+                    let _ = tx
+                        .send(BackendEvent::Connection(ConnectionEvent::Disconnected))
+                        .await;
                 });
                 // Never hang the window on a lingering task or child process.
                 runtime.shutdown_timeout(std::time::Duration::from_secs(2));
@@ -256,13 +311,12 @@ impl Backend {
         (Backend { commands }, BackendEvents { events, closed })
     }
 
-    pub(crate) fn new_session(&self) -> BackendResult<()> {
+    pub(crate) fn new_session(&self, request: RequestId) -> BackendResult<()> {
         self.commands
-            .send_blocking(Command::New)
+            .send_blocking(Command::New { request })
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    #[expect(dead_code, reason = "Session picker removed; ACP loading retained")]
     pub(crate) fn load_session(&self, id: SessionId) -> BackendResult<()> {
         self.commands
             .send_blocking(Command::Load(id.to_string()))
@@ -279,9 +333,10 @@ impl Backend {
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    pub(crate) fn prompt(&self, id: SessionId, text: String) -> BackendResult<()> {
+    pub(crate) fn prompt(&self, id: SessionId, turn: TurnId, text: String) -> BackendResult<()> {
         self.commands
             .send_blocking(Command::Prompt {
+                turn,
                 session: id.to_string(),
                 text,
             })
@@ -516,12 +571,13 @@ async fn run(
             Ok(()) => return Ok(()),
             Err(error) => {
                 let _ = tx
-                    .send(BackendEvent::Error {
-                        operation: BackendOperation::Connect,
-                        message: error.to_string(),
-                    })
+                    .send(BackendEvent::Connection(ConnectionEvent::Failed(
+                        error.to_string(),
+                    )))
                     .await;
-                let _ = tx.send(BackendEvent::Disconnected).await;
+                let _ = tx
+                    .send(BackendEvent::Connection(ConnectionEvent::Disconnected))
+                    .await;
             }
         }
     }
@@ -542,7 +598,9 @@ async fn connect(
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
                 updates
-                    .send(BackendEvent::Update(notification))
+                    .send(BackendEvent::Session(SessionEvent::Update(Box::new(
+                        notification,
+                    ))))
                     .await
                     .map_err(Error::into_internal_error)
             },
@@ -555,7 +613,11 @@ async fn connect(
                     && let Ok(notification) =
                         serde_json::from_value::<DeviceCode>(notification.params)
                 {
-                    let _ = devices.send(BackendEvent::DeviceCode(notification)).await;
+                    let _ = devices
+                        .send(BackendEvent::Provider(ProviderEvent::DeviceCode(
+                            notification,
+                        )))
+                        .await;
                 }
                 Ok(())
             },
@@ -565,10 +627,10 @@ async fn connect(
             async move |request: RequestPermissionRequest, responder, _cx| {
                 let (reply, response) = oneshot::channel();
                 permissions
-                    .send(BackendEvent::Permission(PendingPermission {
+                    .send(BackendEvent::Permission(Box::new(PendingPermission {
                         request,
                         reply,
-                    }))
+                    })))
                     .await
                     .map_err(Error::into_internal_error)?;
                 // Dropping a pending permission (disconnect or window close) denies it.
@@ -603,25 +665,8 @@ async fn serve(
         if matches!(command, Command::Disconnect) {
             return Ok(());
         }
-        let operation = match &command {
-            Command::New => BackendOperation::NewSession,
-            Command::Load(_) => BackendOperation::LoadSession,
-            Command::List => BackendOperation::ListSessions,
-            Command::Cancel(_) => BackendOperation::Cancel,
-            // Prompt failures are reported by Finished, not Error.
-            Command::Prompt { .. } | Command::Disconnect | Command::Providers(_) => {
-                BackendOperation::Connect
-            }
-        };
-        if let Some(error) = dispatch(&connection, &cwd, &caps, command, &tx).await
-            && tx
-                .send(BackendEvent::Error {
-                    operation,
-                    message: error.to_string(),
-                })
-                .await
-                .is_err()
-        {
+        // A failed command reports itself and never tears down the connection.
+        if !dispatch(&connection, &cwd, &caps, command, &tx).await {
             return Ok(());
         }
         match rx.recv().await {
@@ -631,88 +676,116 @@ async fn serve(
     }
 }
 
-fn unsupported(message: &str) -> Error {
-    Error::invalid_params().data(message)
-}
-
 async fn dispatch(
     connection: &ConnectionTo<Agent>,
     cwd: &std::path::Path,
     caps: &AgentCapabilities,
     command: Command,
     tx: &async_channel::Sender<BackendEvent>,
-) -> Option<Error> {
+) -> bool {
     match command {
-        Command::Disconnect => None,
+        Command::Disconnect => true,
         Command::Cancel(id) => connection
             .send_notification(CancelNotification::new(SessionId::new(id)))
-            .err(),
+            .is_ok(),
         Command::Providers(request) => {
             let connection = connection.clone();
             tokio::spawn(async move {
                 let result = apply_providers(&connection, request.action).await;
                 let _ = request.reply.send(result).await;
             });
-            None
+            true
         }
-        Command::Prompt { session, text } => {
+        Command::Prompt {
+            turn,
+            session,
+            text,
+        } => {
             let request = PromptRequest::new(SessionId::new(session.clone()), vec![text.into()]);
             let future = connection.send_request(request);
             let tx = tx.clone();
             tokio::spawn(async move {
                 let result = future.block_task().await;
-                let _ = tx.send(BackendEvent::Finished(session, result)).await;
+                let _ = tx
+                    .send(BackendEvent::Session(SessionEvent::Finished {
+                        turn,
+                        id: SessionId::new(session),
+                        result,
+                    }))
+                    .await;
             });
-            None
+            true
         }
-        Command::New => match connection
+        Command::New { request } => match connection
             .send_request(NewSessionRequest::new(cwd.to_path_buf()))
             .block_task()
             .await
         {
-            Err(error) => Some(error),
-            Ok(response) => {
-                let _ = tx
-                    .send(BackendEvent::Loaded(response.session_id.to_string()))
-                    .await;
-                None
-            }
-        },
-        Command::Load(_) if !caps.load_session => {
-            Some(unsupported("This agent cannot load sessions"))
-        }
-        Command::Load(id) => {
-            if tx.send(BackendEvent::Loading(id.clone())).await.is_err() {
-                return None;
-            }
-            match connection
-                .send_request(LoadSessionRequest::new(
-                    SessionId::new(id.clone()),
-                    cwd.to_path_buf(),
-                ))
-                .block_task()
+            Err(error) => tx
+                .send(BackendEvent::Session(SessionEvent::CreateFailed {
+                    request,
+                    message: error.to_string(),
+                }))
                 .await
-            {
-                Err(error) => Some(error),
-                Ok(_) => {
-                    let _ = tx.send(BackendEvent::Loaded(id)).await;
-                    None
-                }
-            }
-        }
-        Command::List if caps.session_capabilities.list.is_none() => {
-            Some(unsupported("This agent cannot list sessions"))
-        }
+                .is_ok(),
+            Ok(response) => tx
+                .send(BackendEvent::Session(SessionEvent::Created {
+                    request,
+                    id: SessionId::new(response.session_id.to_string()),
+                }))
+                .await
+                .is_ok(),
+        },
+        Command::Load(id) if !caps.load_session => tx
+            .send(BackendEvent::Session(SessionEvent::LoadFailed {
+                id: SessionId::new(id),
+                message: "This agent cannot load sessions".to_owned(),
+            }))
+            .await
+            .is_ok(),
+        Command::Load(id) => match connection
+            .send_request(LoadSessionRequest::new(
+                SessionId::new(id.clone()),
+                cwd.to_path_buf(),
+            ))
+            .block_task()
+            .await
+        {
+            Err(error) => tx
+                .send(BackendEvent::Session(SessionEvent::LoadFailed {
+                    id: SessionId::new(id),
+                    message: error.to_string(),
+                }))
+                .await
+                .is_ok(),
+            Ok(_) => tx
+                .send(BackendEvent::Session(SessionEvent::Loaded {
+                    id: SessionId::new(id),
+                }))
+                .await
+                .is_ok(),
+        },
+        Command::List if caps.session_capabilities.list.is_none() => tx
+            .send(BackendEvent::Session(SessionEvent::Listed(Vec::new())))
+            .await
+            .is_ok(),
         Command::List => match connection
             .send_request(ListSessionsRequest::new())
             .block_task()
             .await
         {
-            Err(error) => Some(error),
-            Ok(response) => {
-                let _ = tx.send(BackendEvent::Sessions(response.sessions)).await;
-                None
-            }
+            Err(error) => tx
+                .send(BackendEvent::Connection(ConnectionEvent::Failed(
+                    error.to_string(),
+                )))
+                .await
+                .is_ok(),
+            Ok(response) => tx
+                .send(BackendEvent::Session(SessionEvent::Listed(
+                    response.sessions,
+                )))
+                .await
+                .is_ok(),
         },
     }
 }
@@ -777,8 +850,12 @@ impl PendingPermission {
 pub(crate) mod fixtures {
     use super::*;
 
-    pub(crate) fn finished(session: &str) -> BackendEvent {
-        BackendEvent::Finished(session.into(), Ok(PromptResponse::new(StopReason::EndTurn)))
+    pub(crate) fn finished(session: &str, turn: TurnId) -> BackendEvent {
+        BackendEvent::Session(SessionEvent::Finished {
+            turn,
+            id: SessionId::new(session.to_owned()),
+            result: Ok(PromptResponse::new(StopReason::EndTurn)),
+        })
     }
 
     pub(crate) struct PermissionReply(oneshot::Receiver<RequestPermissionResponse>);
@@ -818,7 +895,7 @@ pub(crate) mod fixtures {
         );
         let (reply, response) = oneshot::channel();
         (
-            BackendEvent::Permission(PendingPermission { request, reply }),
+            BackendEvent::Permission(Box::new(PendingPermission { request, reply })),
             PermissionReply(response),
         )
     }
@@ -975,7 +1052,7 @@ mod goose_tests {
 
 #[cfg(test)]
 mod lifecycle_tests {
-    use super::{Backend, BackendEvent};
+    use super::{Backend, BackendEvent, ConnectionEvent};
     use std::time::Duration;
 
     /// End-to-end check of the wiring the window uses. Nothing is spawned until
@@ -1000,11 +1077,11 @@ mod lifecycle_tests {
         assert!(
             matches!(
                 first,
-                BackendEvent::Sessions(_) | BackendEvent::Error { .. }
+                BackendEvent::Session(_) | BackendEvent::Connection(_)
             ),
             "expected sessions or a startup error"
         );
-        if let BackendEvent::Error { message: error, .. } = &first {
+        if let BackendEvent::Connection(ConnectionEvent::Failed(error)) = &first {
             eprintln!("agent reported: {error}");
         }
 

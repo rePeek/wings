@@ -2,7 +2,7 @@ use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
 use super::settings::SettingsScreen;
 use crate::chat::{Chat, ChatEffect};
-use crate::general::acp::{Backend, BackendEvent, BackendEvents};
+use crate::general::acp::{Backend, BackendEvent, BackendEvents, ConnectionEvent, ProviderEvent};
 use crate::general::keys::{Dismiss, NewSession, OpenSettings};
 use crate::general::provider::Providers;
 use crate::general::session::Sessions;
@@ -55,7 +55,11 @@ impl MainScreen {
                 }
             }
             let _ = owner.update_in(cx, |this, window, cx| {
-                this.route_event(BackendEvent::Disconnected, window, cx);
+                this.route_event(
+                    BackendEvent::Connection(ConnectionEvent::Disconnected),
+                    window,
+                    cx,
+                );
             });
         });
 
@@ -76,16 +80,20 @@ impl MainScreen {
     fn route_event(&mut self, event: BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Providers own their own sign-in codes and connection state.
         match &event {
-            BackendEvent::DeviceCode(code) => {
+            BackendEvent::Provider(ProviderEvent::DeviceCode(code)) => {
                 let code = code.clone();
                 self.providers.update(cx, |providers, cx| {
                     providers.set_device_code(Some(code), cx)
                 });
                 return;
             }
-            BackendEvent::Disconnected => self
+            BackendEvent::Connection(ConnectionEvent::Disconnected) => self
                 .providers
                 .update(cx, |providers, cx| providers.on_disconnected(cx)),
+            BackendEvent::Connection(ConnectionEvent::Failed(message)) => {
+                self.providers
+                    .update(cx, |providers, cx| providers.on_failed(message.clone(), cx));
+            }
             _ => {}
         }
 
@@ -250,15 +258,17 @@ impl Render for MainScreen {
 mod tests {
     use super::MainScreen;
     use crate::general::acp::{
-        Backend, BackendEvent, BackendEvents, BackendOperation, Command, fixtures,
+        Backend, BackendEvent, BackendEvents, Command, ConnectionEvent, RequestId, SessionEvent,
+        TurnId, fixtures,
     };
-    use crate::general::session::Row;
-    use crate::general::session::SessionState as AppState;
+    use crate::general::session::{Row, SessionState as AppState};
     use agent_client_protocol::schema::v1::{
         ContentChunk, SessionId, SessionNotification, SessionUpdate,
     };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
+
+    const SESSION: &str = "session";
 
     struct Harness {
         handle: AnyWindowHandle,
@@ -294,7 +304,7 @@ mod tests {
             events,
         };
         if load {
-            harness.send(BackendEvent::Loaded("session".into()), cx);
+            harness.opened(SESSION, cx);
         }
         harness
     }
@@ -309,6 +319,19 @@ mod tests {
             cx.run_until_parked();
         }
 
+        fn opened(&self, id: &str, cx: &mut TestAppContext) {
+            self.send(
+                BackendEvent::Session(SessionEvent::Loaded {
+                    id: SessionId::new(id.to_owned()),
+                }),
+                cx,
+            );
+        }
+
+        fn disconnected(&self, cx: &mut TestAppContext) {
+            self.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        }
+
         fn next(&self) -> Command {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
             loop {
@@ -318,6 +341,23 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "no command within 1s");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+        }
+
+        /// The create request the window sent, so the test can answer it.
+        fn create_request(&self) -> RequestId {
+            match self.next() {
+                Command::New { request } => request,
+                other => panic!("expected a create request, got {other:?}"),
+            }
+        }
+
+        /// Starts a load the way a session picker would.
+        fn load(&self, id: &str, cx: &mut TestAppContext) {
+            let sessions = cx.update(|cx| self.app.read(cx).sessions.clone());
+            sessions.update(cx, |sessions, _| {
+                sessions.load(SessionId::new(id.to_owned())).unwrap()
+            });
+            cx.run_until_parked();
         }
 
         fn state(&self, cx: &mut TestAppContext) -> AppState {
@@ -338,6 +378,15 @@ mod tests {
             })
         }
 
+        fn session_id(&self, cx: &mut TestAppContext) -> Option<SessionId> {
+            cx.update(|cx| {
+                self.app
+                    .read(cx)
+                    .chat
+                    .read_with(cx, |chat, cx| chat.id(cx).cloned())
+            })
+        }
+
         fn draft(&self, cx: &mut TestAppContext) -> String {
             cx.update(|cx| self.app.read(cx).chat_screen.read(cx).draft(cx))
         }
@@ -353,10 +402,10 @@ mod tests {
     }
 
     fn history(session: &str, text: &str) -> BackendEvent {
-        BackendEvent::Update(SessionNotification::new(
+        BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
             SessionId::new(session.to_owned()),
             SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
-        ))
+        ))))
     }
 
     #[gpui_kit::test]
@@ -397,7 +446,8 @@ mod tests {
         assert_eq!(
             harness.next(),
             Command::Prompt {
-                session: "session".into(),
+                turn: TurnId::new(1),
+                session: SESSION.into(),
                 text: "hello".into()
             }
         );
@@ -408,8 +458,8 @@ mod tests {
     #[gpui_kit::test]
     fn escape_keeps_the_next_permission_visible(cx: &mut TestAppContext) {
         let harness = open(cx);
-        let (first, mut first_reply) = fixtures::permission("session");
-        let (second, mut second_reply) = fixtures::permission("session");
+        let (first, mut first_reply) = fixtures::permission(SESSION);
+        let (second, mut second_reply) = fixtures::permission(SESSION);
         harness.send(first, cx);
         harness.send(second, cx);
         cx.update_window(harness.handle, |_, window, cx| {
@@ -432,20 +482,20 @@ mod tests {
 
     #[gpui_kit::test]
     fn restoring_a_failed_prompt_preserves_new_input(cx: &mut TestAppContext) {
-        let harness = open(cx);
-        harness.send(BackendEvent::Disconnected, cx);
+        let harness = open_with(cx, false);
+        harness.disconnected(cx);
         harness.type_and_send(cx, "original");
-        assert_eq!(harness.next(), Command::New);
+        let request = harness.create_request();
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.input("next draft", cx);
         })
         .unwrap();
         harness.send(
-            BackendEvent::Error {
-                operation: BackendOperation::NewSession,
+            BackendEvent::Session(SessionEvent::CreateFailed {
+                request,
                 message: "failed".into(),
-            },
+            }),
             cx,
         );
         assert_eq!(harness.draft(cx), "original\n\nnext draft");
@@ -464,7 +514,7 @@ mod tests {
         .unwrap();
         assert!(harness.commands.try_recv().is_err());
 
-        harness.send(fixtures::finished("session"), cx);
+        harness.send(fixtures::finished(SESSION, TurnId::new(1)), cx);
         assert_eq!(harness.state(cx), AppState::Idle);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -474,7 +524,8 @@ mod tests {
         assert_eq!(
             harness.next(),
             Command::Prompt {
-                session: "session".into(),
+                turn: TurnId::new(2),
+                session: SESSION.into(),
                 text: "second".into()
             }
         );
@@ -490,13 +541,13 @@ mod tests {
             window.click("submit", cx);
         })
         .unwrap();
-        assert_eq!(harness.next(), Command::Cancel("session".into()));
+        assert_eq!(harness.next(), Command::Cancel(SESSION.into()));
     }
 
     #[gpui_kit::test]
     fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
         let harness = open(cx);
-        let (event, mut reply) = fixtures::permission("session");
+        let (event, mut reply) = fixtures::permission(SESSION);
         harness.send(event, cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -515,7 +566,7 @@ mod tests {
         harness.type_and_send(cx, "hello");
         assert!(matches!(harness.next(), Command::Prompt { .. }));
 
-        let (event, mut reply) = fixtures::permission("session");
+        let (event, mut reply) = fixtures::permission(SESSION);
         harness.send(event, cx);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -541,8 +592,8 @@ mod tests {
     #[gpui_kit::test]
     fn pending_permissions_are_answered_one_at_a_time(cx: &mut TestAppContext) {
         let harness = open(cx);
-        let (first, mut first_reply) = fixtures::permission("session");
-        let (second, mut second_reply) = fixtures::permission("session");
+        let (first, mut first_reply) = fixtures::permission(SESSION);
+        let (second, mut second_reply) = fixtures::permission(SESSION);
         harness.send(first, cx);
         harness.send(second, cx);
         second_reply.assert_pending();
@@ -569,16 +620,16 @@ mod tests {
     #[gpui_kit::test]
     fn a_failed_load_keeps_the_current_conversation(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.send(history("session", "current answer"), cx);
+        harness.send(history(SESSION, "current answer"), cx);
         assert_eq!(harness.rows(cx).len(), 1);
 
-        harness.send(BackendEvent::Loading("session-b".into()), cx);
+        harness.load("session-b", cx);
         harness.send(history("session-b", "stale history"), cx);
         harness.send(
-            BackendEvent::Error {
-                operation: BackendOperation::LoadSession,
+            BackendEvent::Session(SessionEvent::LoadFailed {
+                id: SessionId::new("session-b"),
                 message: "load failed".into(),
-            },
+            }),
             cx,
         );
 
@@ -586,38 +637,31 @@ mod tests {
         let rows = harness.rows(cx);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "current answer");
-        assert_eq!(
-            cx.update(|cx| harness
-                .app
-                .read(cx)
-                .chat
-                .read_with(cx, |chat, cx| chat.id(cx).cloned())),
-            Some(SessionId::new("session"))
-        );
+        assert_eq!(harness.session_id(cx), Some(SessionId::new(SESSION)));
     }
 
     #[gpui_kit::test]
     fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.send(history("session", "current answer"), cx);
+        harness.send(history(SESSION, "current answer"), cx);
 
-        harness.send(BackendEvent::Loading("session-b".into()), cx);
+        harness.load("session-b", cx);
         harness.send(history("session-b", "loaded history"), cx);
         assert_eq!(harness.state(cx), AppState::LoadingSession);
-        harness.send(BackendEvent::Loaded("session-b".into()), cx);
+        harness.opened("session-b", cx);
 
         assert_eq!(harness.state(cx), AppState::Idle);
         let rows = harness.rows(cx);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "loaded history");
-        assert_eq!(
-            cx.update(|cx| harness
-                .app
-                .read(cx)
-                .chat
-                .read_with(cx, |chat, cx| chat.id(cx).cloned())),
-            Some(SessionId::new("session-b"))
-        );
+        assert_eq!(harness.session_id(cx), Some(SessionId::new("session-b")));
+    }
+
+    #[gpui_kit::test]
+    fn a_load_still_needs_an_agent_command(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.load("session-b", cx);
+        assert_eq!(harness.next(), Command::Load("session-b".into()));
     }
 
     #[gpui_kit::test]
@@ -627,13 +671,7 @@ mod tests {
             .unwrap();
         assert_eq!(harness.state(cx), AppState::Idle);
         assert!(harness.commands.try_recv().is_err());
-        assert!(cx.update(|cx| {
-            harness
-                .app
-                .read(cx)
-                .chat
-                .read_with(cx, |chat, cx| chat.id(cx).is_none())
-        }));
+        assert!(harness.session_id(cx).is_none());
     }
 
     #[gpui_kit::test]
@@ -642,20 +680,17 @@ mod tests {
         harness.type_and_send(cx, "hello");
 
         // No session yet, so the draft becomes a session request.
-        assert_eq!(harness.next(), Command::New);
+        harness.create_request();
         assert_eq!(harness.state(cx), AppState::CreatingSession);
 
-        harness
-            .events
-            .send_blocking(BackendEvent::Loaded("session".into()))
-            .unwrap();
-        cx.run_until_parked();
+        harness.opened("session", cx);
 
         // The buffered draft is sent as soon as the session exists.
         assert_eq!(
             harness.next(),
             Command::Prompt {
-                session: "session".into(),
+                turn: TurnId::new(1),
+                session: SESSION.into(),
                 text: "hello".into()
             }
         );
@@ -666,21 +701,16 @@ mod tests {
     fn a_failed_session_start_returns_the_draft(cx: &mut TestAppContext) {
         let harness = open_with(cx, false);
         harness.type_and_send(cx, "keep me");
-        assert_eq!(harness.next(), Command::New);
+        let request = harness.create_request();
 
-        harness
-            .events
-            .send_blocking(BackendEvent::Error {
-                operation: BackendOperation::NewSession,
+        harness.send(
+            BackendEvent::Session(SessionEvent::CreateFailed {
+                request,
                 message: "no provider".into(),
-            })
-            .unwrap();
-        cx.run_until_parked();
-        harness
-            .events
-            .send_blocking(BackendEvent::Disconnected)
-            .unwrap();
-        cx.run_until_parked();
+            }),
+            cx,
+        );
+        harness.disconnected(cx);
 
         assert_eq!(harness.state(cx), AppState::Disconnected);
         assert_eq!(harness.draft(cx), "keep me");
@@ -689,13 +719,9 @@ mod tests {
     #[gpui_kit::test]
     fn a_message_after_a_dropped_connection_opens_a_new_session(cx: &mut TestAppContext) {
         let harness = open_with(cx, false);
-        harness
-            .events
-            .send_blocking(BackendEvent::Disconnected)
-            .unwrap();
-        cx.run_until_parked();
+        harness.disconnected(cx);
 
         harness.type_and_send(cx, "again");
-        assert_eq!(harness.next(), Command::New);
+        harness.create_request();
     }
 }

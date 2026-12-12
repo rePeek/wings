@@ -86,10 +86,21 @@ impl Providers {
     }
 
     pub(crate) fn on_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.abandon_request();
+        cx.notify();
+    }
+
+    /// A connection failure ends whatever the page was waiting for.
+    pub(crate) fn on_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        self.abandon_request();
+        cx.notify();
+    }
+
+    fn abandon_request(&mut self) {
         if self.state.is_busy() {
             self.state = RequestState::Idle;
             self.device_code = None;
-            cx.notify();
         }
     }
 

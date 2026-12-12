@@ -287,8 +287,9 @@ impl Render for ChatScreen {
 mod tests {
     use super::{ChatScreen, ChatState};
     use crate::chat::Chat;
-    use crate::general::acp::{Backend, BackendEvent, Command};
+    use crate::general::acp::{Backend, BackendEvent, Command, SessionEvent, TurnId};
     use crate::general::session::{Row, RowKind, SessionState, Sessions};
+    use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
@@ -453,7 +454,12 @@ mod tests {
         let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
         // A session already exists, so sending emits a Prompt immediately.
         let notices = sessions.update(cx, |sessions, cx| {
-            sessions.receive(BackendEvent::Loaded("session".into()), cx)
+            sessions.receive(
+                BackendEvent::Session(SessionEvent::Loaded {
+                    id: SessionId::new("session"),
+                }),
+                cx,
+            )
         });
         chat.update(cx, |chat, cx| {
             for notice in notices {
@@ -475,6 +481,7 @@ mod tests {
         assert_eq!(
             commands.try_recv().unwrap(),
             Command::Prompt {
+                turn: TurnId::new(1),
                 session: "session".into(),
                 text: "hello".into()
             }
