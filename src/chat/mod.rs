@@ -76,7 +76,13 @@ impl Chat {
         }
     }
 
-    #[expect(dead_code, reason = "Session picker removed; ACP loading retained")]
+    pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(session) = self.active.clone() {
+            session.update(cx, |session, cx| session.show_error(message, cx));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn load_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
         if self
             .sessions
@@ -111,6 +117,8 @@ impl Chat {
             SessionsEvent::LoadFailed => {}
             // Permissions are queued by the module that owns them.
             SessionsEvent::Permission(_) => {}
+            // The session picker shows listings, not Chat.
+            SessionsEvent::Listed(_) => {}
         }
         cx.notify();
         effects

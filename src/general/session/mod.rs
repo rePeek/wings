@@ -21,7 +21,7 @@ use crate::general::acp::{
     Backend, BackendEvent, BackendResult, ConnectionEvent, PendingPermission, RequestId,
     SessionEvent,
 };
-use agent_client_protocol::schema::v1::{SessionId, SessionNotification};
+use agent_client_protocol::schema::v1::{SessionId, SessionInfo, SessionNotification};
 use gpui_kit::*;
 use std::collections::HashMap;
 
@@ -33,6 +33,8 @@ pub(crate) enum SessionsEvent {
     CreateFailed,
     /// `session/load` failed; the previous session stays on screen.
     LoadFailed,
+    /// The agent reported the sessions it has stored.
+    Listed(Vec<SessionInfo>),
     /// Goose asks whether a tool may run; the request is answered elsewhere.
     Permission(Box<PendingPermission>),
     /// The connection dropped and every session lost its turn.
@@ -134,6 +136,12 @@ impl Sessions {
 
     /// Asks Goose to load a session's history. The entity is created only after
     /// `Loaded` arrives, so the current transcript stays until it succeeds.
+    pub(crate) fn list(&mut self) -> BackendResult<()> {
+        self.backend
+            .list_sessions()
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn load(&mut self, id: SessionId) -> BackendResult<()> {
         self.disconnected = false;
         self.error = None;
@@ -264,7 +272,7 @@ impl Sessions {
                 }
                 vec![]
             }
-            SessionEvent::Listed(_) => vec![],
+            SessionEvent::Listed(sessions) => vec![SessionsEvent::Listed(sessions)],
         }
     }
 

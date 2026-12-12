@@ -200,13 +200,7 @@ pub(crate) enum SessionEvent {
         id: SessionId,
         message: String,
     },
-    Listed(
-        #[expect(
-            dead_code,
-            reason = "Session picker removed; listings are not shown yet"
-        )]
-        Vec<SessionInfo>,
-    ),
+    Listed(Vec<SessionInfo>),
 }
 
 /// What a provider flow reported.
@@ -232,10 +226,6 @@ pub(crate) enum Command {
     New {
         request: RequestId,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Session picker removed; ACP listing retained")
-    )]
     List,
     Load(String),
     Prompt {
@@ -350,10 +340,6 @@ impl Backend {
             .map_err(|_| "Goose is not running".to_owned())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Session picker removed; ACP listing retained")
-    )]
     pub(crate) fn list_sessions(&self) -> BackendResult<()> {
         self.commands
             .send_blocking(Command::List)

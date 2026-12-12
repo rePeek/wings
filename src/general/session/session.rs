@@ -133,6 +133,11 @@ impl Session {
         &self.config_options
     }
 
+    pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        cx.notify();
+    }
+
     pub(crate) fn set_config_options(
         &mut self,
         options: Vec<SessionConfigOption>,

@@ -1,13 +1,15 @@
 use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
+use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
 use crate::chat::{Chat, ChatEffect};
 use crate::general::acp::{Backend, BackendEvent, BackendEvents, ConnectionEvent, ProviderEvent};
 use crate::general::config::Config;
-use crate::general::keys::{Dismiss, NewSession, OpenSettings};
+use crate::general::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use crate::general::permission::Permissions;
 use crate::general::provider::Providers;
 use crate::general::session::{Sessions, SessionsEvent};
+use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::{component::WindowExt, *};
 
 /// Root of the application: assembles the chat, owns overlay lifecycles, routes
@@ -23,6 +25,9 @@ pub(crate) struct MainScreen {
     settings: Option<Entity<SettingsScreen>>,
     permission: Option<Entity<PermissionDialog>>,
     permission_subscription: Option<Subscription>,
+    picker: Option<Entity<SessionPicker>>,
+    picker_subscription: Option<Subscription>,
+    stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
     _updates: Task<()>,
     _quit: Subscription,
 }
@@ -82,6 +87,9 @@ impl MainScreen {
             settings: None,
             permission: None,
             permission_subscription: None,
+            picker: None,
+            picker_subscription: None,
+            stored: Vec::new(),
             _updates: task,
             _quit: quit,
         }
@@ -119,6 +127,10 @@ impl MainScreen {
             .update(cx, |sessions, cx| sessions.receive(event, cx));
         let mut effects = Vec::new();
         for notice in notices {
+            if let SessionsEvent::Listed(stored) = &notice {
+                self.store_listing(stored.clone(), cx);
+                continue;
+            }
             if let SessionsEvent::Permission(permission) = notice {
                 self.permissions
                     .update(cx, |permissions, cx| permissions.request(*permission, cx));
@@ -128,6 +140,19 @@ impl MainScreen {
         }
         self.apply_draft(effects, window, cx);
         self.sync_permission(window, cx);
+    }
+
+    /// Keeps the picker in step with the newest listing.
+    fn store_listing(
+        &mut self,
+        stored: Vec<agent_client_protocol::schema::v1::SessionInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stored = stored;
+        if let Some(picker) = self.picker.clone() {
+            let stored = self.stored.clone();
+            picker.update(cx, |picker, cx| picker.set_sessions(stored, cx));
+        }
     }
 
     fn apply_draft(
@@ -199,6 +224,51 @@ impl MainScreen {
         self.show_next_permission(window, cx);
     }
 
+    /// Lists the sessions Goose has stored and shows them. The dialog opens right
+    /// away so the request is visible even before the answer arrives.
+    fn open_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() || self.permission.is_some() {
+            return;
+        }
+        self.close_settings(window, cx);
+        let picker = cx.new(|_| SessionPicker::new(self.stored.clone()));
+        self.picker_subscription =
+            Some(
+                cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
+                    PickerEvent::Open(id) => this.open_stored(id.clone(), window, cx),
+                    PickerEvent::New => {
+                        this.close_picker(window, cx);
+                        this.new_session(window, cx);
+                    }
+                }),
+            );
+        let weak = cx.entity().downgrade();
+        SessionPicker::open(picker.clone(), window, cx, move |window, cx| {
+            if let Some(owner) = weak.upgrade() {
+                owner.update(cx, |this, cx| this.close_picker(window, cx));
+            }
+        });
+        self.picker = Some(picker);
+        if let Err(error) = self.sessions.update(cx, |sessions, _| sessions.list()) {
+            self.chat.update(cx, |chat, cx| chat.show_error(error, cx));
+        }
+        cx.notify();
+    }
+
+    fn open_stored(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_picker(window, cx);
+        self.chat.update(cx, |chat, cx| {
+            chat.load_conversation(SessionId::new(id), cx)
+        });
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            self.picker_subscription = None;
+            window.close_dialog(cx);
+        }
+    }
+
     fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
@@ -252,6 +322,10 @@ impl MainScreen {
             self.resolve_permission(None, window, cx);
             return;
         }
+        if self.picker.is_some() {
+            self.close_picker(window, cx);
+            return;
+        }
         if self.settings.is_some() {
             self.close_settings(window, cx);
             return;
@@ -270,6 +344,9 @@ impl Render for MainScreen {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &OpenSessions, window, cx| this.open_sessions(window, cx)),
+            )
             .child(self.chat_screen.clone())
     }
 }
@@ -284,7 +361,7 @@ mod tests {
     use crate::general::config::Config;
     use crate::general::session::{Message, SessionState as AppState};
     use agent_client_protocol::schema::v1::{
-        ContentChunk, SessionId, SessionNotification, SessionUpdate,
+        ContentChunk, SessionId, SessionInfo, SessionNotification, SessionUpdate,
     };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
@@ -747,5 +824,64 @@ mod tests {
 
         harness.type_and_send(cx, "again");
         harness.create_request();
+    }
+
+    fn listed() -> BackendEvent {
+        BackendEvent::Session(SessionEvent::Listed(vec![
+            SessionInfo::new(SessionId::new("first"), std::path::PathBuf::from("/wings"))
+                .title("First chat"),
+            SessionInfo::new(SessionId::new("second"), std::path::PathBuf::from("/wings"))
+                .title("Second chat"),
+        ]))
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_lists_stored_sessions_and_loads_one(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // Opening the dialog asks the agent for what it has stored.
+        assert_eq!(harness.next(), Command::List);
+        harness.send(listed(), cx);
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("session-second", cx);
+        })
+        .unwrap();
+        assert_eq!(harness.next(), Command::Load("second".into()));
+        assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
+
+        harness.send(history("second", "stored answer"), cx);
+        harness.opened("second", cx);
+        assert_eq!(harness.state(cx), AppState::Idle);
+        assert_eq!(harness.messages(cx)[0].text(), "stored answer");
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_picker_without_cancelling_the_turn(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        assert!(matches!(harness.next(), Command::Prompt { .. }));
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::general::keys::OpenSessions), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        harness.next();
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| harness.app.read(cx).picker.is_none()));
+        assert_eq!(harness.state(cx), AppState::Prompting);
+        assert!(harness.commands.try_recv().is_err());
     }
 }
