@@ -483,6 +483,7 @@ mod tests {
     use crate::general::acp::{
         Backend, Command, Defaults, Provider, ProviderAction, ProviderSetup,
     };
+    use crate::general::config::Config;
     use crate::general::provider::Providers;
     use crate::screen::settings::SettingsScreen;
     use gpui_kit::test::TestWindowExt;
@@ -512,7 +513,10 @@ mod tests {
         let (handle, _) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                    cx.new(|cx| SettingsScreen::new(providers.clone(), cx))
+                    let config = cx.new(|_| {
+                        Config::with_path(std::env::temp_dir().join("wings-models-test.json"))
+                    });
+                    cx.new(|cx| SettingsScreen::new(providers.clone(), config, cx))
                 })
             })
             .unwrap();

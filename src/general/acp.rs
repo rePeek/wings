@@ -428,9 +428,14 @@ const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/devic
 
 /// Goose requires an absolute root; never fall back to the user's global config.
 fn agent_config() -> AcpAgentConfig {
-    let root = std::env::current_dir()
-        .expect("resolve Wings project directory")
-        .join(".wings/goose");
+    let root = std::env::var_os("WINGS_GOOSE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let legacy = std::env::current_dir()
+                .ok()
+                .map(|dir| dir.join(".wings/goose"));
+            super::config::goose_root(legacy, super::config::data_dir().join("goose"))
+        });
     AcpAgentConfig::new("goose")
         .arg("acp")
         .env("GOOSE_PATH_ROOT", root.to_string_lossy().into_owned())
@@ -1024,16 +1029,11 @@ mod goose_tests {
         let config = agent_config();
         assert_eq!(config.command().to_string_lossy(), "goose");
         assert_eq!(config.arguments(), ["acp".to_owned()]);
-        assert_eq!(
-            config.environment().get("GOOSE_PATH_ROOT"),
-            Some(
-                &std::env::current_dir()
-                    .unwrap()
-                    .join(".wings/goose")
-                    .to_string_lossy()
-                    .into_owned()
-            )
-        );
+        // The root is absolute and points at a goose directory; which directory it
+        // is depends on whether this checkout still has the old one.
+        let root = config.environment().get("GOOSE_PATH_ROOT").expect("a root");
+        assert!(std::path::Path::new(root).is_absolute(), "{root}");
+        assert!(root.ends_with("goose"), "{root}");
         assert_eq!(
             config
                 .environment()

@@ -1,6 +1,7 @@
 mod appearance;
 mod models;
 
+use crate::general::config::Config;
 use crate::general::provider::Providers;
 use gpui_kit::{component::setting::Settings, *};
 use models::ModelsScreen;
@@ -8,17 +9,23 @@ use models::ModelsScreen;
 /// Settings content; the application owns the dialog lifecycle.
 pub(crate) struct SettingsScreen {
     models: Entity<ModelsScreen>,
+    config: Entity<Config>,
     focus: FocusHandle,
     initial_focus_pending: bool,
 }
 
 impl SettingsScreen {
-    pub(crate) fn new(providers: Entity<Providers>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        providers: Entity<Providers>,
+        config: Entity<Config>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let models = cx.new(|_| ModelsScreen::new(providers.clone()));
         cx.observe(&providers, |_, _, cx| cx.notify()).detach();
         cx.observe(&models, |_, _, cx| cx.notify()).detach();
         Self {
             models,
+            config,
             focus: cx.focus_handle(),
             initial_focus_pending: true,
         }
@@ -37,7 +44,7 @@ impl Render for SettingsScreen {
             Settings::new("wings-settings")
                 .sidebar_width(window.rem_size() * 12.)
                 .page(models)
-                .page(appearance::page()),
+                .page(appearance::page(self.config.clone())),
         )
     }
 }
@@ -71,6 +78,7 @@ impl SettingsScreen {
 mod tests {
     use super::SettingsScreen;
     use crate::general::acp::Backend;
+    use crate::general::config::Config;
     use crate::general::provider::Providers;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Empty, TestAppContext, WindowOptions};
@@ -85,7 +93,9 @@ mod tests {
             .unwrap();
         let (tx, _requests) = async_channel::unbounded();
         let providers = cx.new(|_| Providers::new(Backend::from_sender(tx)));
-        let screen = cx.new(|cx| SettingsScreen::new(providers, cx));
+        let config =
+            cx.new(|_| Config::with_path(std::env::temp_dir().join("wings-settings-test.json")));
+        let screen = cx.new(|cx| SettingsScreen::new(providers, config, cx));
         cx.update_window(handle, |_, window, cx| {
             SettingsScreen::open(screen.clone(), window, cx, |_, _| {});
             window.render_frame(cx);

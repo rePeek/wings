@@ -3,6 +3,7 @@ use super::permission::{PermissionDialog, PermissionEvent};
 use super::settings::SettingsScreen;
 use crate::chat::{Chat, ChatEffect};
 use crate::general::acp::{Backend, BackendEvent, BackendEvents, ConnectionEvent, ProviderEvent};
+use crate::general::config::Config;
 use crate::general::keys::{Dismiss, NewSession, OpenSettings};
 use crate::general::permission::Permissions;
 use crate::general::provider::Providers;
@@ -15,6 +16,7 @@ pub(crate) struct MainScreen {
     backend: Backend,
     sessions: Entity<Sessions>,
     permissions: Entity<Permissions>,
+    config: Entity<Config>,
     chat: Entity<Chat>,
     providers: Entity<Providers>,
     chat_screen: Entity<ChatScreen>,
@@ -29,12 +31,15 @@ impl MainScreen {
     pub(crate) fn new(
         backend: Backend,
         events: BackendEvents,
+        config: Entity<Config>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let BackendEvents { events, closed } = events;
 
         let sessions = cx.new(|_| Sessions::new(backend.clone()));
+        // Appearance is applied before anything draws, then remembered.
+        config.update(cx, |config, cx| config.apply(window, cx));
         let permissions = cx.new(|_| Permissions::new());
         let providers = cx.new(|_| Providers::new(backend.clone()));
         let chat = cx.new(|cx| Chat::new(sessions.clone(), cx));
@@ -70,6 +75,7 @@ impl MainScreen {
             backend,
             sessions,
             permissions,
+            config,
             chat,
             providers,
             chat_screen,
@@ -217,7 +223,7 @@ impl MainScreen {
         }
 
         let providers = self.providers.clone();
-        let settings = cx.new(|cx| SettingsScreen::new(providers, cx));
+        let settings = cx.new(|cx| SettingsScreen::new(providers, self.config.clone(), cx));
         let weak = cx.entity().downgrade();
         SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
             if let Some(owner) = weak.upgrade() {
@@ -275,6 +281,7 @@ mod tests {
         Backend, BackendEvent, BackendEvents, Command, ConnectionEvent, RequestId, SessionEvent,
         TurnId, fixtures,
     };
+    use crate::general::config::Config;
     use crate::general::session::{Message, SessionState as AppState};
     use agent_client_protocol::schema::v1::{
         ContentChunk, SessionId, SessionNotification, SessionUpdate,
@@ -307,7 +314,10 @@ mod tests {
         let (handle, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                    cx.new(|cx| MainScreen::new(backend, backend_events, window, cx))
+                    let config = cx.new(|_| {
+                        Config::with_path(std::env::temp_dir().join("wings-main-test.json"))
+                    });
+                    cx.new(|cx| MainScreen::new(backend, backend_events, config, window, cx))
                 })
             })
             .unwrap();
