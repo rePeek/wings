@@ -453,7 +453,7 @@ impl Render for ChatScreen {
 mod tests {
     use super::{ChatScreen, ChatState};
     use crate::agent::testing::{TestClient, prompt_text};
-    use crate::agent::{AgentStatus, Message, MessageContent, MessageId, Role};
+    use crate::agent::{AgentStatus, Message, MessageContent, MessageId, ModelConfig, Role};
     use crate::chat::Chat;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
@@ -462,7 +462,7 @@ mod tests {
     fn chat_entity(cx: &mut TestAppContext) -> (Entity<Chat>, TestClient) {
         let agents = TestClient::open(cx);
         let agent = agents.create(cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
         (chat, agents)
     }
 
@@ -643,7 +643,7 @@ mod tests {
         let agents = TestClient::open(cx);
         // A session already exists, so sending emits a prompt immediately.
         let agent = agents.open_session("session", cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat, window, cx))
@@ -679,7 +679,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let agents = TestClient::open(cx);
         let agent = agents.create(cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat, window, cx))
@@ -711,6 +711,7 @@ mod tests {
 #[cfg(test)]
 mod config_tests {
     use super::ChatScreen;
+    use crate::agent::ModelConfig;
     use crate::agent::testing::{BackendEvent, SessionEvent, TestClient};
     use crate::chat::Chat;
     use agent_client_protocol::schema::v1::{
@@ -754,7 +755,7 @@ mod config_tests {
             }),
             cx,
         );
-        let chat = cx.new(|cx| Chat::new(agent.clone(), cx));
+        let chat = cx.new(|cx| Chat::new(agent.clone(), ModelConfig::default(), cx));
         let (handle, screen) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ChatScreen::new(chat.clone(), window, cx))

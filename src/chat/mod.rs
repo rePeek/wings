@@ -5,7 +5,9 @@
 //! only what is specific to chat: which agent the window shows, when the draft is
 //! cleared, and when a rejected prompt goes back into the composer.
 
-use crate::agent::{Agent, AgentError, AgentEvent, AgentStatus, ConfigOptionView, Message, Prompt};
+use crate::agent::{
+    Agent, AgentError, AgentEvent, AgentStatus, ConfigOptionView, Message, ModelConfig, Prompt,
+};
 use agent_client_protocol::schema::v1::SessionId;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -28,6 +30,9 @@ impl EventEmitter<ChatEvent> for Chat {}
 
 pub(crate) struct Chat {
     agent: Agent,
+    /// The model the next conversation is created on: what `model.json` says,
+    /// updated when someone chooses another model in the composer.
+    model: ModelConfig,
     /// The agent a picker asked for. It is shown only once its history has
     /// loaded, so a failed load leaves the current conversation on screen.
     loading: Option<Agent>,
@@ -37,11 +42,12 @@ pub(crate) struct Chat {
 }
 
 impl Chat {
-    pub(crate) fn new(agent: Agent, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(agent: Agent, model: ModelConfig, cx: &mut Context<Self>) -> Self {
         let events = Self::follow(&agent, cx);
         let observe = Self::repaint(&agent, cx);
         Self {
             agent,
+            model,
             loading: None,
             _events: events,
             _observe: observe,
@@ -66,20 +72,22 @@ impl Chat {
         cx.notify();
     }
 
+    /// A new conversation on the model this chat is set to.
     pub(crate) fn new_conversation(&mut self, cx: &mut Context<Self>) {
         if !self.state(cx).is_ready() {
             return;
         }
-        let options = self.agent.options(cx);
         let client = self.agent.client();
-        let agent = client.update(cx, |client, cx| client.create(options, cx));
+        let model = self.model.clone();
+        let agent = client.update(cx, |client, cx| client.create(model, cx));
         self.adopt(agent, cx);
     }
 
+    /// Shows a stored session. It keeps the model and directory Goose saved with
+    /// it, so no model is passed here.
     pub(crate) fn load_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        let options = self.agent.options(cx);
         let client = self.agent.client();
-        let agent = client.update(cx, |client, cx| client.open(id, options, cx));
+        let agent = client.update(cx, |client, cx| client.open(id, cx));
         // The session is already on screen; nothing has to be loaded.
         if agent.state() == self.agent.state() {
             self.adopt(agent, cx);
@@ -108,6 +116,13 @@ impl Chat {
         // turn runs, and a prompt waits while a change is in flight.
         if self.state(cx) != AgentStatus::Idle {
             return;
+        }
+        // A choice made here is what the next conversation starts on too.
+        match config_id.as_str() {
+            "provider" => self.model.provider_id = value.clone(),
+            "model" => self.model.model_id = value.clone(),
+            "thinking_effort" => self.model.thinking_effort = Some(value.clone()),
+            _ => {}
         }
         self.agent.set_config_choice(config_id, value, cx);
         cx.notify();
@@ -207,16 +222,66 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::{Chat, ChatEffect, ChatEvent};
-    use crate::agent::AgentStatus;
     use crate::agent::testing::{BackendEvent, Command, SessionEvent, TestClient};
+    use crate::agent::{AgentStatus, ModelConfig};
+    use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::{AppContext, TestAppContext};
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    fn model() -> ModelConfig {
+        ModelConfig {
+            provider_id: "openai".into(),
+            model_id: "gpt-5".into(),
+            thinking_effort: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_conversation_starts_on_the_model_the_chat_holds(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.create_with(model(), cx);
+        let chat = cx.new(|cx| Chat::new(agent, model(), cx));
+
+        chat.update(cx, |chat, cx| chat.send("hello".into(), cx));
+        // The provider goes with the session request; the model follows it.
+        assert!(matches!(
+            agents.next(),
+            Command::New { provider: Some(provider), .. } if provider == "openai"
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn a_model_chosen_here_is_what_the_next_conversation_starts_on(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.open_session("one", cx);
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
+
+        chat.update(cx, |chat, cx| {
+            chat.set_config_choice("provider".into(), "openai".into(), cx)
+        });
+        assert!(matches!(agents.next(), Command::SetConfigOption { .. }));
+        // The change completes, so the chat is idle again.
+        agents.feed(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+
+        chat.update(cx, |chat, cx| chat.new_conversation(cx));
+        chat.update(cx, |chat, cx| chat.send("hello".into(), cx));
+        assert!(matches!(
+            agents.next(),
+            Command::New { provider: Some(provider), .. } if provider == "openai"
+        ));
+    }
+
     fn open(cx: &mut TestAppContext) -> (TestClient, gpui_kit::Entity<Chat>) {
         let agents = TestClient::open(cx);
         let agent = agents.create(cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
         (agents, chat)
     }
 
@@ -286,7 +351,7 @@ mod tests {
     fn a_new_conversation_starts_empty_without_asking_the_agent(cx: &mut TestAppContext) {
         let agents = TestClient::open(cx);
         let agent = agents.open_session("one", cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
 
         chat.update(cx, |chat, cx| chat.new_conversation(cx));
         assert!(chat.read_with(cx, |chat, cx| chat.id(cx)).is_none());
@@ -304,7 +369,7 @@ mod tests {
     fn a_failed_delivery_restores_the_accepted_text(cx: &mut TestAppContext) {
         let agents = TestClient::open(cx);
         let agent = agents.open_session("one", cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
         // The backend channel is gone, so the prompt never reaches the agent.
         agents.commands.close();
 
@@ -327,7 +392,7 @@ mod tests {
     fn a_busy_agent_refuses_a_second_prompt(cx: &mut TestAppContext) {
         let agents = TestClient::open(cx);
         let agent = agents.open_session("one", cx);
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        let chat = cx.new(|cx| Chat::new(agent, ModelConfig::default(), cx));
 
         chat.update(cx, |chat, cx| chat.send("first".into(), cx));
         assert!(matches!(agents.next(), Command::Prompt { .. }));
@@ -340,7 +405,7 @@ mod tests {
     fn cancelling_goes_through_the_agent(cx: &mut TestAppContext) {
         let agents = TestClient::open(cx);
         let agent = agents.open_session("one", cx);
-        let chat = cx.new(|cx| Chat::new(agent.clone(), cx));
+        let chat = cx.new(|cx| Chat::new(agent.clone(), ModelConfig::default(), cx));
 
         chat.update(cx, |chat, cx| chat.send("hello".into(), cx));
         assert!(matches!(agents.next(), Command::Prompt { .. }));

@@ -11,13 +11,15 @@ use super::acp::{
     Backend, BackendEvent, BackendEvents, BackendResult, ConnectionEvent, PendingPermission,
     ProviderEvent, RequestId, SessionEvent,
 };
-use super::agent::{Agent, AgentError, AgentId, AgentOptions, AgentState, AgentStatus};
+use super::agent::{Agent, AgentError, AgentId, AgentState, AgentStatus};
 use super::conversation::Conversation;
+use super::model::ModelConfig;
 use super::permission::Permissions;
 use super::provider::Providers;
 use agent_client_protocol::schema::v1::{SessionId, SessionInfo, SessionNotification};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Subscription, Task};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// What the client reports to the application itself, rather than to one agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +58,8 @@ impl PendingKind {
 /// The shared agent service: one per application, independent of any window.
 pub(crate) struct AgentClient {
     backend: Backend,
+    /// Where a new session works. A business does not have to know this.
+    working_dir: std::path::PathBuf,
     /// The agents this client handed out.
     agents: HashMap<AgentId, Entity<AgentState>>,
     /// Goose's session id for each agent that has one. An index, not a second
@@ -78,6 +82,7 @@ impl AgentClient {
         let permissions = cx.new(|_| Permissions::new());
         Self {
             backend,
+            working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             agents: HashMap::new(),
             sessions: HashMap::new(),
             pending: HashMap::new(),
@@ -132,37 +137,31 @@ impl AgentClient {
         client
     }
 
-    /// A new agent with no session. It creates one the first time it is asked
-    /// to prompt, so nothing is spawned until a business needs it.
-    pub(crate) fn create(&mut self, options: AgentOptions, cx: &mut Context<Self>) -> Agent {
+    /// A new agent on a model. The session is created the first time the agent is
+    /// asked to prompt, so nothing is spawned until a business needs it.
+    pub(crate) fn create(&mut self, model: ModelConfig, cx: &mut Context<Self>) -> Agent {
         let id = self.next_agent();
-        let state = self.spawn_agent(id, options, false, cx);
+        let state = self.spawn_agent(id, Some(model), false, cx);
         Agent::new(id, cx.entity(), state)
     }
 
-    /// The agent for a stored session. One session id maps to one agent state,
-    /// so a second caller gets the same handle instead of a second copy.
-    pub(crate) fn open(
-        &mut self,
-        id: SessionId,
-        options: AgentOptions,
-        cx: &mut Context<Self>,
-    ) -> Agent {
+    /// The agent for a stored session. It runs on the model and directory Goose
+    /// saved with that session; one session id maps to one agent state, so a
+    /// second caller gets the same handle instead of a second copy.
+    pub(crate) fn open(&mut self, id: SessionId, cx: &mut Context<Self>) -> Agent {
         if let Some(agent) = self.agent_for_session(&id) {
             let state = self.agent_state(agent).expect("a registered agent");
             // A session that lost its connection is loaded again so it can
             // answer; one that is still live is shown as it is.
             if state.read(cx).status() == AgentStatus::Disconnected {
-                let working_dir = options.working_dir().to_path_buf();
-                let _ = self.resume_agent(agent, id, working_dir);
+                let _ = self.resume_agent(agent, id);
             }
             return Agent::new(agent, cx.entity(), state);
         }
 
         let agent = self.next_agent();
-        let working_dir = options.working_dir().to_path_buf();
-        let state = self.spawn_agent(agent, options, true, cx);
-        if let Err(error) = self.load_session(agent, id, working_dir) {
+        let state = self.spawn_agent(agent, None, true, cx);
+        if let Err(error) = self.load_session(agent, id) {
             state.update(cx, |state, cx| state.abandon(error, cx));
         }
         Agent::new(agent, cx.entity(), state)
@@ -195,12 +194,14 @@ impl AgentClient {
     // Requests an agent makes about itself.
     // -----------------------------------------------------------------------
 
-    /// `session/new` for an agent that has no session yet.
+    /// `session/new` for an agent that has no session yet. The client's working
+    /// directory and the agent's provider go with the request.
     pub(crate) fn start_agent(
         &mut self,
         agent: AgentId,
-        working_dir: std::path::PathBuf,
+        provider: Option<String>,
     ) -> Result<(), AgentError> {
+        let working_dir = self.working_dir.clone();
         let request = self.next_request();
         self.pending.insert(
             request,
@@ -210,7 +211,7 @@ impl AgentClient {
                 conversation: Conversation::new(),
             },
         );
-        if let Err(error) = self.backend.new_session(request, working_dir) {
+        if let Err(error) = self.backend.new_session(request, working_dir, provider) {
             self.pending.remove(&request);
             return Err(AgentError::new(error));
         }
@@ -218,13 +219,8 @@ impl AgentClient {
     }
 
     /// `session/load` for an agent resuming the session it already had.
-    pub(crate) fn resume_agent(
-        &mut self,
-        agent: AgentId,
-        id: SessionId,
-        working_dir: std::path::PathBuf,
-    ) -> Result<(), AgentError> {
-        self.load_session(agent, id, working_dir)
+    pub(crate) fn resume_agent(&mut self, agent: AgentId, id: SessionId) -> Result<(), AgentError> {
+        self.load_session(agent, id)
     }
 
     /// Stops the agent's turn and drops the permission requests that belong to
@@ -436,7 +432,7 @@ impl AgentClient {
     fn spawn_agent(
         &mut self,
         id: AgentId,
-        options: AgentOptions,
+        model: Option<ModelConfig>,
         loading: bool,
         cx: &mut Context<Self>,
     ) -> Entity<AgentState> {
@@ -444,21 +440,17 @@ impl AgentClient {
         let backend = self.backend.clone();
         let state = cx.new(|_| {
             if loading {
-                AgentState::loading(id, client, backend, options)
+                AgentState::loading(id, client, backend)
             } else {
-                AgentState::new(id, client, backend, options)
+                AgentState::new(id, client, backend, model.unwrap_or_default())
             }
         });
         self.agents.insert(id, state.clone());
         state
     }
 
-    fn load_session(
-        &mut self,
-        agent: AgentId,
-        id: SessionId,
-        working_dir: std::path::PathBuf,
-    ) -> Result<(), AgentError> {
+    fn load_session(&mut self, agent: AgentId, id: SessionId) -> Result<(), AgentError> {
+        let working_dir = self.working_dir.clone();
         let request = self.next_request();
         self.pending.insert(
             request,

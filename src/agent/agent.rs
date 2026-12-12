@@ -12,6 +12,7 @@
 use super::acp::{Backend, TurnId};
 use super::client::AgentClient;
 use super::conversation::{Conversation, ConversationChange, Message};
+use super::model::ModelConfig;
 use super::prompt::Prompt;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
@@ -20,33 +21,7 @@ use agent_client_protocol::schema::v1::{
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Subscription, WeakEntity};
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-/// What an agent was created with. The first version only names the directory
-/// the work happens in; anything Goose cannot honour over ACP is not declared.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AgentOptions {
-    working_dir: PathBuf,
-}
-
-impl AgentOptions {
-    pub(crate) fn new(working_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            working_dir: working_dir.into(),
-        }
-    }
-
-    pub(crate) fn working_dir(&self) -> &Path {
-        &self.working_dir
-    }
-}
-
-impl Default for AgentOptions {
-    fn default() -> Self {
-        Self::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-    }
-}
 
 /// Wings' own identity for an agent object. It is created with the object, not
 /// by Goose, so an agent can exist before any session does.
@@ -146,10 +121,6 @@ impl Agent {
         self.state.clone()
     }
 
-    pub(crate) fn options(&self, cx: &App) -> AgentOptions {
-        self.state.read(cx).options()
-    }
-
     /// Sends a prompt. The agent creates or resumes its own session if needed;
     /// an error means the prompt was not sent and the caller keeps it.
     pub(crate) fn prompt(&self, prompt: Prompt, cx: &mut App) -> Result<(), AgentError> {
@@ -222,17 +193,24 @@ pub(crate) struct AgentState {
     id: AgentId,
     client: WeakEntity<AgentClient>,
     backend: Backend,
-    options: AgentOptions,
+    /// The model this agent was created on. It is applied to the session before
+    /// the first prompt; a resumed session keeps the model Goose stored for it.
+    model: ModelConfig,
     session_id: Option<SessionId>,
     conversation: Conversation,
     status: AgentStatus,
     active_turn: Option<TurnId>,
     /// A prompt this agent accepted but has not handed to Goose yet.
     pending_prompt: Option<Prompt>,
+    /// The model configuration steps still to apply before this agent may prompt.
+    pending_config: Vec<Step>,
     config_options: Vec<SessionConfigOption>,
     /// The screen's shape of the options, rebuilt only when they change.
     config_views: Rc<Vec<ConfigOptionView>>,
     error: Option<AgentError>,
+    /// Set when the model this agent was created on could not be applied. Later
+    /// prompts are refused rather than run on a model nobody asked for.
+    model_refused: Option<AgentError>,
 }
 
 impl AgentState {
@@ -241,38 +219,32 @@ impl AgentState {
         id: AgentId,
         client: WeakEntity<AgentClient>,
         backend: Backend,
-        options: AgentOptions,
+        model: ModelConfig,
     ) -> Self {
         Self {
             id,
             client,
             backend,
-            options,
+            model,
             session_id: None,
             conversation: Conversation::new(),
             status: AgentStatus::Ready,
             active_turn: None,
             pending_prompt: None,
+            pending_config: Vec::new(),
             config_options: Vec::new(),
             config_views: Rc::default(),
             error: None,
+            model_refused: None,
         }
     }
 
-    /// An agent whose session is being loaded.
-    pub(crate) fn loading(
-        id: AgentId,
-        client: WeakEntity<AgentClient>,
-        backend: Backend,
-        options: AgentOptions,
-    ) -> Self {
-        let mut state = Self::new(id, client, backend, options);
+    /// An agent whose session is being loaded. It runs on the model Goose saved
+    /// with that session, so no model is applied here.
+    pub(crate) fn loading(id: AgentId, client: WeakEntity<AgentClient>, backend: Backend) -> Self {
+        let mut state = Self::new(id, client, backend, ModelConfig::default());
         state.status = AgentStatus::Loading;
         state
-    }
-
-    pub(crate) fn options(&self) -> AgentOptions {
-        self.options.clone()
     }
 
     pub(crate) fn status(&self) -> AgentStatus {
@@ -311,6 +283,10 @@ impl AgentState {
         prompt: Prompt,
         cx: &mut Context<Self>,
     ) -> Result<(), AgentError> {
+        // A prompt is not run on a model nobody asked for.
+        if let Some(error) = &self.model_refused {
+            return Err(error.clone());
+        }
         if self.status.is_busy() {
             return Err(AgentError::new(match self.status {
                 AgentStatus::Prompting => "the agent is still answering",
@@ -336,6 +312,9 @@ impl AgentState {
     }
 
     /// Goose confirmed a new session: this agent can answer from now on.
+    ///
+    /// The model this agent was created on is applied first — the first prompt
+    /// must not run on another model — and goes out once Goose accepts it.
     pub(crate) fn bind(
         &mut self,
         id: SessionId,
@@ -346,12 +325,16 @@ impl AgentState {
         self.replace_options(config_options);
         self.error = None;
         self.active_turn = None;
+        self.pending_config = steps(&self.model);
         self.set_status(AgentStatus::Idle, cx);
-        self.flush(cx);
+        if !self.configure(cx) {
+            self.flush(cx);
+        }
     }
 
     /// `session/load` finished: the history streamed while it ran replaces what
-    /// was on screen.
+    /// was on screen. A resumed session keeps the model and directory Goose
+    /// stored with it.
     pub(crate) fn restore(
         &mut self,
         id: SessionId,
@@ -367,6 +350,78 @@ impl AgentState {
         cx.emit(AgentEvent::ConversationChanged(ConversationChange::Reset));
         self.set_status(AgentStatus::Idle, cx);
         self.flush(cx);
+    }
+
+    /// Applies one step of the model configuration. Returns true while a change
+    /// is on its way to Goose.
+    ///
+    /// Which steps exist is decided by the options Goose reported: a session that
+    /// offers no provider option cannot have its provider set, and one that
+    /// offers no effort simply runs on its own reasoning setting.
+    fn configure(&mut self, cx: &mut Context<Self>) -> bool {
+        while let Some(step) = self.pending_config.first().cloned() {
+            let current = self.current_choice(step.id);
+            if current == Some(step.value.as_str()) {
+                self.pending_config.remove(0);
+                continue;
+            }
+            if current.is_none() {
+                // The session does not offer this option at all.
+                self.pending_config.remove(0);
+                if step.required {
+                    self.refuse_model(
+                        AgentError::new(format!(
+                            "the agent offers no {} option, so the model configuration cannot be applied",
+                            step.id
+                        )),
+                        cx,
+                    );
+                    return false;
+                }
+                continue;
+            }
+            let sent = self.set_config_option(
+                step.id.to_owned(),
+                SessionConfigOptionValue::value_id(step.value.clone()),
+                cx,
+            );
+            if sent {
+                return true;
+            }
+            self.pending_config.remove(0);
+            if step.required {
+                self.refuse_model(
+                    AgentError::new(format!(
+                        "the agent refused the {} '{}'",
+                        step.id, step.value
+                    )),
+                    cx,
+                );
+                return false;
+            }
+        }
+        false
+    }
+
+    /// The value a reported option is currently set to, by option id.
+    fn current_choice(&self, id: &str) -> Option<&str> {
+        self.config_views
+            .iter()
+            .find(|option| option.id == id)
+            .map(|option| option.current.as_str())
+    }
+
+    /// The model this agent was created on could not be applied. The held prompt
+    /// is handed back rather than run on the session's model, and later prompts
+    /// are refused until someone chooses a model that works.
+    fn refuse_model(&mut self, error: AgentError, cx: &mut Context<Self>) {
+        self.pending_config.clear();
+        self.model_refused = Some(error.clone());
+        self.error = Some(error.clone());
+        cx.notify();
+        if let Some(prompt) = self.pending_prompt.take() {
+            cx.emit(AgentEvent::PromptRejected { prompt, error });
+        }
     }
 
     /// A create or load request failed. The prompt this agent was holding goes
@@ -442,15 +497,40 @@ impl AgentState {
         if self.status == AgentStatus::Configuring {
             self.set_status(AgentStatus::Idle, cx);
         }
+        // A change that worked is the way out of a model that did not.
+        self.model_refused = None;
         cx.notify();
+        if !self.configure(cx) {
+            self.flush(cx);
+        }
     }
 
+    /// A configuration change was rejected. The step it belonged to is dropped;
+    /// a model the caller named is not quietly replaced by the default.
     pub(crate) fn config_failed(&mut self, message: String, cx: &mut Context<Self>) {
-        self.error = Some(AgentError::new(message));
+        let error = AgentError::new(message);
+        self.error = Some(error.clone());
         if self.status == AgentStatus::Configuring {
             self.set_status(AgentStatus::Idle, cx);
         }
+        let step = self.pending_config.first().cloned();
+        if let Some(step) = step {
+            self.pending_config.remove(0);
+            if step.required {
+                self.refuse_model(
+                    AgentError::new(format!(
+                        "the agent refused the {} '{}': {error}",
+                        step.id, step.value
+                    )),
+                    cx,
+                );
+                return;
+            }
+        }
         cx.notify();
+        if !self.configure(cx) {
+            self.flush(cx);
+        }
     }
 
     /// Chooses a value by its id; a boolean value arrives as "true"/"false".
@@ -574,9 +654,11 @@ impl AgentState {
 
     fn request_new(&mut self, prompt: Prompt, cx: &mut Context<Self>) -> Result<(), AgentError> {
         self.pending_prompt = Some(prompt);
-        let working_dir = self.options.working_dir().to_path_buf();
+        // The provider is applied by session/new itself; the model and effort
+        // follow once Goose has reported the options it offers.
+        let provider = self.model.provider().map(str::to_owned);
         let id = self.id;
-        let asked = self.ask_client(cx, move |client, _| client.start_agent(id, working_dir));
+        let asked = self.ask_client(cx, move |client, _| client.start_agent(id, provider));
         match asked {
             Some(Ok(())) => {
                 self.error = None;
@@ -593,11 +675,8 @@ impl AgentState {
         let Some(session) = self.session_id.clone() else {
             return Err(self.refuse(AgentError::new("the agent has no session to resume"), cx));
         };
-        let working_dir = self.options.working_dir().to_path_buf();
         let id = self.id;
-        let asked = self.ask_client(cx, move |client, _| {
-            client.resume_agent(id, session, working_dir)
-        });
+        let asked = self.ask_client(cx, move |client, _| client.resume_agent(id, session));
         match asked {
             Some(Ok(())) => {
                 self.error = None;
@@ -691,14 +770,55 @@ fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)>
     }
 }
 
+/// One configuration step between a new session and its first prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Step {
+    /// The config option's id: `provider`, `model` or `thinking_effort`.
+    id: &'static str,
+    value: String,
+    /// A provider or model the caller named must be applied; an effort the agent
+    /// does not offer is not an error.
+    required: bool,
+}
+
+/// The configuration steps a model needs, in the order Goose applies them:
+/// provider, then model, then thinking effort.
+fn steps(model: &ModelConfig) -> Vec<Step> {
+    let mut steps = Vec::new();
+    if let Some(provider) = model.provider() {
+        steps.push(Step {
+            id: "provider",
+            value: provider.to_owned(),
+            required: true,
+        });
+    }
+    if let Some(model) = model.model() {
+        steps.push(Step {
+            id: "model",
+            value: model.to_owned(),
+            required: true,
+        });
+    }
+    if let Some(effort) = model.effort() {
+        steps.push(Step {
+            id: "thinking_effort",
+            value: effort.to_owned(),
+            required: false,
+        });
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use crate::agent::acp::TurnId;
     use crate::agent::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
     };
-    use crate::agent::{Agent, AgentEvent, AgentStatus, Prompt};
-    use agent_client_protocol::schema::v1::{PromptResponse, SessionId, StopReason};
+    use crate::agent::{Agent, AgentEvent, AgentStatus, ModelConfig, Prompt};
+    use agent_client_protocol::schema::v1::{
+        PromptResponse, SessionConfigOptionValue, SessionId, StopReason,
+    };
     use gpui_kit::{Subscription, TestAppContext};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -949,5 +1069,232 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert_eq!(messages(&agent, cx), 1);
         assert_eq!(cx.update(|cx| agent.messages(cx)[0].content.len()), 2);
+    }
+
+    fn select(
+        id: &str,
+        current: &str,
+        choices: &[&str],
+    ) -> agent_client_protocol::schema::v1::SessionConfigOption {
+        use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigSelectOption};
+        SessionConfigOption::select(
+            id.to_owned(),
+            id.to_owned(),
+            current.to_owned(),
+            choices
+                .iter()
+                .map(|choice| {
+                    SessionConfigSelectOption::new((*choice).to_owned(), (*choice).to_owned())
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn model(provider: &str, model: &str, effort: Option<&str>) -> ModelConfig {
+        ModelConfig {
+            provider_id: provider.to_owned(),
+            model_id: model.to_owned(),
+            thinking_effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_model_is_applied_before_the_first_prompt(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.create_with(model("openai", "gpt-5", Some("high")), cx);
+        agents.prompt(&agent, "hello", cx);
+
+        // The provider goes with the session request, so the session never starts
+        // on the provider Goose happened to be configured with.
+        let Command::New {
+            request, provider, ..
+        } = agents.next()
+        else {
+            panic!("expected a create request");
+        };
+        assert_eq!(provider.as_deref(), Some("openai"));
+
+        // Goose reports the session on the provider's default model.
+        agents.feed(
+            BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5-mini", &["gpt-5", "gpt-5-mini"]),
+                    select("thinking_effort", "low", &["low", "high"]),
+                ],
+            }),
+            cx,
+        );
+        assert_eq!(
+            agents.next(),
+            Command::SetConfigOption {
+                session: "one".into(),
+                config_id: "model".into(),
+                value: SessionConfigOptionValue::value_id("gpt-5"),
+            }
+        );
+        assert!(agents.commands.try_recv().is_err(), "the prompt waits");
+        assert_eq!(status(&agent, cx), AgentStatus::Configuring);
+
+        agents.feed(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5", &["gpt-5", "gpt-5-mini"]),
+                    select("thinking_effort", "low", &["low", "high"]),
+                ],
+            }),
+            cx,
+        );
+        assert_eq!(
+            agents.next(),
+            Command::SetConfigOption {
+                session: "one".into(),
+                config_id: "thinking_effort".into(),
+                value: SessionConfigOptionValue::value_id("high"),
+            }
+        );
+
+        agents.feed(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5", &["gpt-5", "gpt-5-mini"]),
+                    select("thinking_effort", "high", &["low", "high"]),
+                ],
+            }),
+            cx,
+        );
+        let Command::Prompt {
+            session, content, ..
+        } = agents.next()
+        else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, "one");
+        assert_eq!(crate::agent::testing::prompt_text(&content), "hello");
+        assert_eq!(status(&agent, cx), AgentStatus::Prompting);
+    }
+
+    #[gpui_kit::test]
+    fn a_model_the_session_does_not_offer_is_not_replaced_by_the_default(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.create_with(model("openai", "gpt-5", None), cx);
+        let (events, _subscription) = record(&agent, cx);
+        agents.prompt(&agent, "keep me", cx);
+        let Command::New { request, .. } = agents.next() else {
+            panic!("expected a create request");
+        };
+
+        // The session offers no `model` option at all.
+        agents.feed(
+            BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("one"),
+                options: vec![select("provider", "openai", &["openai"])],
+            }),
+            cx,
+        );
+        let (_, error) = rejected(&events).expect("the prompt came back");
+        assert!(error.contains("no model option"), "{error}");
+        assert!(
+            agents.commands.try_recv().is_err(),
+            "the prompt must not run on another model"
+        );
+        assert!(cx.update(|cx| agent.error(cx)).is_some());
+
+        // And it keeps refusing, instead of quietly using the default.
+        assert!(
+            cx.update(|cx| agent.prompt(Prompt::text("again"), cx))
+                .is_err()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_rejected_model_is_reported_and_refuses_later_prompts(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.create_with(model("openai", "gpt-5", None), cx);
+        let (events, _subscription) = record(&agent, cx);
+        agents.prompt(&agent, "keep me", cx);
+        let Command::New { request, .. } = agents.next() else {
+            panic!("expected a create request");
+        };
+        agents.feed(
+            BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5-mini", &["gpt-5", "gpt-5-mini"]),
+                ],
+            }),
+            cx,
+        );
+        assert!(matches!(agents.next(), Command::SetConfigOption { .. }));
+
+        agents.feed(
+            BackendEvent::Session(SessionEvent::ConfigFailed {
+                id: SessionId::new("one"),
+                message: "no such model".into(),
+            }),
+            cx,
+        );
+        let (_, error) = rejected(&events).expect("the prompt came back");
+        assert!(error.contains("no such model"), "{error}");
+        assert!(
+            cx.update(|cx| agent.prompt(Prompt::text("again"), cx))
+                .is_err()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_effort_the_agent_does_not_offer_is_left_alone(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.create_with(model("openai", "gpt-5", Some("high")), cx);
+        agents.prompt(&agent, "hello", cx);
+        let Command::New { request, .. } = agents.next() else {
+            panic!("expected a create request");
+        };
+        // Neither the model nor the effort needs changing, and no effort option
+        // is offered anyway.
+        agents.feed(
+            BackendEvent::Session(SessionEvent::Created {
+                request,
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["openai"]),
+                    select("model", "gpt-5", &["gpt-5", "gpt-5-mini"]),
+                ],
+            }),
+            cx,
+        );
+        let Command::Prompt { session, .. } = agents.next() else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, "one");
+        assert!(cx.update(|cx| agent.error(cx)).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_resumed_agent_keeps_the_model_the_session_stored(cx: &mut TestAppContext) {
+        let agents = TestClient::open(cx);
+        let agent = agents.open_session_with(
+            "one",
+            vec![
+                select("provider", "google", &["openai", "google"]),
+                select("model", "gemini", &["gemini"]),
+            ],
+            cx,
+        );
+        agents.prompt(&agent, "hello", cx);
+        let Command::Prompt { session, .. } = agents.next() else {
+            panic!("expected a prompt, not a configuration change");
+        };
+        assert_eq!(session, "one");
+        assert_eq!(status(&agent, cx), AgentStatus::Prompting);
     }
 }

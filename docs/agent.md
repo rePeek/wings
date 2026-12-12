@@ -19,12 +19,31 @@ using it, and `WINGS_GOOSE_ROOT` overrides both.
 
 ## What happens on first message
 
-With no session yet, the first `Enter` asks the agent for a session and keeps
-the draft. When `session/new` succeeds the draft is sent as the first prompt. If
-the agent cannot start or has no provider, the error is shown above the composer
-and **the draft comes back**, so nothing typed is lost. Starting Goose or
-configuring a provider later only requires pressing `Enter` again; Wings
-reconnects by itself.
+With no session yet, the first `Enter` asks the agent for a session and keeps the
+draft. When `session/new` succeeds the agent applies its model — the provider goes
+with the session request, then the model and thinking effort are chosen through
+the options Goose reports — and only then is the draft sent as the first prompt.
+If the agent cannot start, has no provider, or refuses the model, the error is
+shown above the composer and **the draft comes back**, so nothing typed is lost.
+Starting Goose or configuring a provider later only requires pressing `Enter`
+again; Wings reconnects by itself.
+
+## Choosing the model
+
+Goose owns providers, credentials and the model list they report. Wings keeps one
+file of its own, `model.json`, in the data directory (`WINGS_DATA_DIR`, otherwise
+the platform data directory next to `config.json`):
+
+```json
+{ "providerId": "openai", "modelId": "gpt-5", "thinkingEffort": "high" }
+```
+
+Every field is optional. No file, an empty one, or one that names nothing means
+"let Goose decide": a new conversation then starts on the provider and model
+configured for Goose, and the composer shows what the session actually uses. A
+model chosen in the composer carries over to the next `Ctrl+N`. A model the
+session cannot apply is reported instead of being silently replaced by the
+default.
 
 ## Implemented baseline
 
@@ -41,9 +60,10 @@ cleaned up with the connection.
 
 The native Settings dialog opens with Ctrl+, (Cmd+, on macOS) while idle.
 Appearance changes light/dark mode and font size without starting the agent, and
-is remembered for the next run. Models lists Goose's providers and edits subscription or
-API-key setup and the default provider/model; a missing or partial model setup
-only affects the next chat.
+is remembered for the next run. Models lists Goose's providers and edits the
+subscription or API-key setup and the default provider/model; a missing or partial
+model setup only affects the next chat, and never changes a conversation that is
+already open.
 
 Not implemented: renaming or deleting stored sessions, searching sessions the
 agent has not listed yet, multiple simultaneous sessions, and choosing a

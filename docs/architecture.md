@@ -21,19 +21,29 @@ ECS, web runtime or custom runtime layer is involved.
   provider extensions and the permission reply channel. It exposes one cloneable
   `Backend` handle and `BackendEvent`s; nothing above `agent/` names a
   `RequestId`, a `TurnId` or a `BackendEvent`.
+- `src/agent/model.rs`: `ModelConfig` — a provider id, a model id and an optional
+  thinking effort, and nothing else. It holds no connection, entity, credential
+  or execution state, so it can be cloned, stored and passed around. It is the one
+  value `Providers` and `Agent` share, and neither side knows the other exists.
+  `model.json` in the data directory is Wings' own answer to what a new
+  conversation should run on; without one the choice belongs to Goose.
 - `src/agent/client.rs`: `AgentClient`, the service the application starts once,
-  independent of any window. It owns the connection, the agents it has handed
-  out, the create/load requests Goose has not answered, the provider catalog and
-  the permission queue, and it is the only reader of backend events. A `Session`
-  id Goose assigns is an index into the agent that holds it; history streamed
-  during a load is buffered here and committed only if the load succeeds.
+  independent of any window. It owns the connection, the working directory it
+  gives new sessions, the agents it has created, the create/load requests Goose
+  has not answered, the provider catalog and the permission queue, and it is the
+  only reader of backend events. A `Session` id Goose assigns is an index into the
+  agent that holds it; history streamed during a load is buffered here and
+  committed only if the load succeeds. It assembles; it decides nothing about a
+  model.
 - `src/agent/agent.rs`: `Agent`, the object a business holds, and `AgentState`,
   the entity behind it. An agent exists before Goose has a session for it
-  (`Ready`), keeps the prompt it has accepted but not delivered, and creates or
-  resumes its own session when asked to prompt. It owns the transcript, the turn
-  state, the error line and the agent's session config options. A prompt
-  allocates a turn id, and a late result for a replaced turn is ignored. It knows
-  nothing about chats, drafts or scrolling.
+  (`Ready`), holds the `ModelConfig` it was created with, keeps the prompt it has
+  accepted but not delivered, and creates or resumes its own session when asked to
+  prompt. It applies its model to a new session before the first prompt, and
+  reports a model it could not apply instead of running on another one. It owns
+  the transcript, the turn state, the error line and the session config options. A
+  prompt allocates a turn id, and a late result for a replaced turn is ignored. It
+  knows nothing about chats, drafts or scrolling.
 - `src/agent/prompt.rs`: `Prompt`, what a business asks for. Content blocks are
   the ACP ones, so a viewer can send an excerpt, an image or a resource without
   Wings inventing a second multimodal format.
@@ -43,6 +53,9 @@ ECS, web runtime or custom runtime layer is involved.
   the screen an `Rc`, so nothing is copied until something changes.
 - `src/agent/provider.rs`: `Providers`, the model catalog, defaults, sign-in and
   API-key flows. Goose persists them; Wings only tracks what it has read.
+  `model_config()` and `default_model_config()` are the whole connection between
+  this catalog and an agent: they produce a `ModelConfig`, and `Providers` stays
+  unaware of how many agents exist.
 - `src/agent/permission.rs`: the approval queue. One request is on screen, the
   rest wait, and the ACP payload is its own identity: answering uses the session
   id, tool-call id and reply channel the agent asked with.
@@ -53,8 +66,9 @@ ECS, web runtime or custom runtime layer is involved.
 - `src/keys.rs`, `src/theme.rs`: action definitions and bindings; starting
   typography and light/dark switching.
 - `src/chat/mod.rs`: `Chat`, the chat business object. It holds one `Agent`, the
-  agent a picker asked for while it loads, and the draft effects its screen
-  applies. It owns no transcript and no ACP lifecycle.
+  `ModelConfig` the next conversation starts on, the agent a picker asked for
+  while it loads, and the draft effects its screen applies. It owns no transcript
+  and no ACP lifecycle.
 - `src/screen/`: `main.rs` (`MainScreen`: window and overlays), `chat.rs`
   (`ChatScreen`: virtualized transcript plus composer), `message.rs`
   (`MessageView`, which folds each block on its own), `permission.rs`,
@@ -69,22 +83,37 @@ the runtime when the application quits.
 
 ## Using an agent
 
-A business asks the client for an agent and then only talks to that agent:
+A business takes a `ModelConfig` — from `Providers`, from `model.json`, or from a
+choice the person made — and asks the client for an agent:
 
 ```rust
-let agent = client.update(cx, |client, cx| client.create(options, cx));
+let config = providers.read(cx).default_model_config()?;
+let agent = client.update(cx, |client, cx| client.create(config, cx));
 agent.prompt(Prompt::text("hello"), cx)?;
 agent.cancel(cx);
 ```
 
-The agent owns the session lifecycle, so a caller does not create, resume or
-retry a session, and does not know whether `session/new` or `session/load` runs
-underneath. What a caller must still handle is reported as an `AgentEvent`:
+`Providers` and `Agent` never hold each other: a provider entry produces a
+`ModelConfig`, an agent consumes one, and both use the same `Backend`. Two agents
+can run on two providers and models over one connection, each with its own session
+and context, and refreshing the catalog or changing a default affects neither of
+them.
+
+The agent owns the session lifecycle, so a caller does not create, resume or retry
+a session, and does not know whether `session/new` or `session/load` runs
+underneath. A new session is asked for with the provider in `session/new`'s
+`_meta`, then the model and effort are chosen through the options Goose reports —
+`provider`, `model`, `thinking_effort`, in that order — and only then does the
+first prompt go out. A model that cannot be applied is reported: the prompt comes
+back and later prompts are refused rather than run on another model. An effort the
+agent does not offer is simply not set.
+
+What a caller must still handle is reported as an `AgentEvent`:
 `ConversationChanged` names the message that changed, `StatusChanged` reports the
 new state, `TurnFinished` ends a turn, and `PromptRejected` returns the prompt
 that never reached the agent together with the error, so the caller keeps
-whatever the user typed.
-
+whatever the user typed. Opening a stored session takes no model: it runs on what
+Goose saved with that session.
 ## Interface
 
 The window holds one viewer and nothing else: no menu bar, title chrome, status
@@ -151,12 +180,13 @@ in the composer instead of sending it somewhere else. A prompt that was already
 delivered when the connection dropped is not retried: the agent marks the result
 unknown, because Goose may have run part of the turn.
 
-Loads buffer their history: notifications for a session that is still loading are
-collected by `AgentClient` and committed when `session/load` succeeds. Every
-answer is matched against the request that is outstanding — create and load
-alike — and a session id reuses the same agent state, so every owner keeps the
-same handle. On failure the previous session and transcript stay on screen: `Chat`
-shows a picked agent only once its history has arrived.
+The model is a value, applied before the first prompt. A new session is asked for
+with the provider in `session/new`'s `_meta`; the model and thinking effort are
+then chosen through the options Goose reports, one at a time, because each change
+must settle before the next and before the prompt. A model that cannot be applied
+is reported and later prompts are refused, so nothing runs on a model nobody asked
+for; a thinking effort the agent does not offer is left alone. A resumed session
+keeps the model and directory Goose stored with it.
 
 A dropped connection keeps the session id: the next prompt loads that session
 again rather than starting another one, because the agent may already have run

@@ -5,7 +5,8 @@ pub(crate) use super::acp::{
     Backend, BackendEvent, Command, ConnectionEvent, Defaults, ProviderAction, ProviderSetup,
     RequestId, SessionEvent, fixtures,
 };
-use super::agent::{Agent, AgentOptions};
+use super::agent::Agent;
+use super::model::ModelConfig;
 use super::{AgentClient, Prompt};
 use agent_client_protocol::schema::v1::{SessionId, SessionInfo};
 use gpui_kit::{AppContext, Entity, TestAppContext};
@@ -23,10 +24,15 @@ impl TestClient {
         Self { client, commands }
     }
 
-    /// A new agent, the way a business asks for one.
+    /// A new agent, the way a business asks for one. It leaves the model to
+    /// Goose unless the test names one.
     pub(crate) fn create(&self, cx: &mut TestAppContext) -> Agent {
+        self.create_with(ModelConfig::default(), cx)
+    }
+
+    pub(crate) fn create_with(&self, model: ModelConfig, cx: &mut TestAppContext) -> Agent {
         self.client
-            .update(cx, |client, cx| client.create(AgentOptions::default(), cx))
+            .update(cx, |client, cx| client.create(model, cx))
     }
 
     /// Asks the client for a stored session and answers the load.
@@ -49,7 +55,7 @@ impl TestClient {
     /// Asks for a stored session and leaves the request outstanding.
     pub(crate) fn request_session(&self, id: &str, cx: &mut TestAppContext) -> Agent {
         self.client.update(cx, |client, cx| {
-            client.open(SessionId::new(id.to_owned()), AgentOptions::default(), cx)
+            client.open(SessionId::new(id.to_owned()), cx)
         })
     }
 
@@ -119,5 +125,28 @@ impl TestClient {
         let prompt = Prompt::new(content);
         let sent = cx.update(|cx| agent.prompt(prompt, cx));
         assert!(sent.is_ok(), "the prompt should be accepted");
+    }
+}
+
+impl TestClient {
+    /// Opens a stored session whose load reports these config options.
+    pub(crate) fn open_session_with(
+        &self,
+        id: &str,
+        options: Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
+        cx: &mut TestAppContext,
+    ) -> Agent {
+        let agent = self.request_session(id, cx);
+        let _ = self.commands.try_recv();
+        let request = self.pending(cx);
+        self.feed(
+            BackendEvent::Session(SessionEvent::Loaded {
+                request,
+                id: SessionId::new(id.to_owned()),
+                options,
+            }),
+            cx,
+        );
+        agent
     }
 }

@@ -262,6 +262,8 @@ pub(crate) enum Command {
     New {
         request: RequestId,
         working_dir: std::path::PathBuf,
+        /// Goose picks the session's provider from this before it starts it.
+        provider: Option<String>,
     },
     List {
         request: RequestId,
@@ -292,11 +294,22 @@ pub(crate) struct ProviderRequest {
     pub(crate) reply: async_channel::Sender<ProviderResult>,
 }
 
-/// Commands are compared in tests; provider requests carry a reply channel.
+/// Commands are compared in tests.
 impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::New { request: a, .. }, Self::New { request: b, .. }) => a == b,
+            (
+                Self::New {
+                    request: a,
+                    working_dir: aw,
+                    provider: ap,
+                },
+                Self::New {
+                    request: b,
+                    working_dir: bw,
+                    provider: bp,
+                },
+            ) => a == b && aw == bw && ap == bp,
             (Self::List { request: a }, Self::List { request: b }) => a == b,
             (
                 Self::Load {
@@ -375,11 +388,13 @@ impl Backend {
         &self,
         request: RequestId,
         working_dir: std::path::PathBuf,
+        provider: Option<String>,
     ) -> BackendResult<()> {
         self.commands
             .send_blocking(Command::New {
                 request,
                 working_dir,
+                provider,
             })
             .map_err(|_| "Goose is not running".to_owned())
     }
@@ -500,6 +515,18 @@ fn client_meta() -> Meta {
         serde_json::json!({"customNotifications": true}),
     );
     meta
+}
+
+/// The provider for a new session travels in ACP's `_meta`, which is where Goose
+/// reads it: without one the session runs on whatever Goose was configured with.
+fn session_meta(provider: Option<&str>) -> Option<Meta> {
+    let provider = provider?;
+    let mut meta = Meta::new();
+    meta.insert(
+        "provider".to_owned(),
+        serde_json::Value::String(provider.to_owned()),
+    );
+    Some(meta)
 }
 
 fn apply_providers(
@@ -843,8 +870,11 @@ async fn dispatch(
         Command::New {
             request,
             working_dir,
+            provider,
         } => match connection
-            .send_request(NewSessionRequest::new(working_dir))
+            .send_request(
+                NewSessionRequest::new(working_dir).meta(session_meta(provider.as_deref())),
+            )
             .block_task()
             .await
         {
@@ -1103,6 +1133,16 @@ mod goose_tests {
     use super::*;
 
     #[test]
+    fn a_new_session_names_its_provider_in_meta() {
+        assert!(
+            session_meta(None).is_none(),
+            "no provider means Goose decides"
+        );
+        let meta = session_meta(Some("openai")).expect("meta");
+        assert_eq!(meta.get("provider"), Some(&serde_json::json!("openai")));
+    }
+
+    #[test]
     fn the_agent_is_the_goose_acp_subcommand() {
         let config = agent_config();
         assert_eq!(config.command().to_string_lossy(), "goose");
@@ -1258,7 +1298,7 @@ mod integration_tests {
         Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
     )> {
         backend
-            .new_session(RequestId::new(1), std::env::current_dir().unwrap())
+            .new_session(RequestId::new(1), std::env::current_dir().unwrap(), None)
             .unwrap();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(60), events.events.recv())

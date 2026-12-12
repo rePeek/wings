@@ -2,7 +2,7 @@ use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
 use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
-use crate::agent::{AgentClient, AgentClientEvent, AgentOptions, PermissionId};
+use crate::agent::{AgentClient, AgentClientEvent, ModelConfig, PermissionId};
 use crate::chat::Chat;
 use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
@@ -34,14 +34,27 @@ impl MainScreen {
     pub(crate) fn new(
         client: Entity<AgentClient>,
         config: Entity<Config>,
+        model: ModelConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // Appearance is applied before anything draws, then remembered.
         config.update(cx, |config, cx| config.apply(window, cx));
 
-        let agent = client.update(cx, |client, cx| client.create(AgentOptions::default(), cx));
-        let chat = cx.new(|cx| Chat::new(agent, cx));
+        // The model a new conversation starts on: `model.json`, or else what
+        // Goose considers its default. Both are values; no agent holds a provider.
+        let model = if model.is_empty() {
+            client
+                .read(cx)
+                .providers()
+                .read(cx)
+                .default_model_config()
+                .unwrap_or(model)
+        } else {
+            model
+        };
+        let agent = client.update(cx, |client, cx| client.create(model.clone(), cx));
+        let chat = cx.new(|cx| Chat::new(agent, model, cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
         // The client owns the permission queue; the screen shows what is active.
@@ -308,7 +321,7 @@ mod tests {
     use crate::agent::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
     };
-    use crate::agent::{AgentStatus as AppState, Message, PermissionId};
+    use crate::agent::{AgentStatus as AppState, Message, ModelConfig, PermissionId};
     use crate::config::Config;
     use agent_client_protocol::schema::v1::{
         ContentChunk, SessionId, SessionNotification, SessionUpdate,
@@ -337,7 +350,7 @@ mod tests {
                     let config = cx.new(|_| {
                         Config::with_path(std::env::temp_dir().join("wings-main-test.json"))
                     });
-                    cx.new(|cx| MainScreen::new(client, config, window, cx))
+                    cx.new(|cx| MainScreen::new(client, config, ModelConfig::default(), window, cx))
                 })
             })
             .unwrap();

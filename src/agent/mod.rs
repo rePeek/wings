@@ -15,18 +15,18 @@ mod acp;
 mod agent;
 mod client;
 mod conversation;
+mod model;
 mod permission;
 mod prompt;
 mod provider;
 
 pub(crate) use acp::{Backend, ConfigKey, PermissionId, Provider};
-pub(crate) use agent::{
-    Agent, AgentError, AgentEvent, AgentOptions, AgentState, AgentStatus, ConfigOptionView,
-};
+pub(crate) use agent::{Agent, AgentError, AgentEvent, AgentState, AgentStatus, ConfigOptionView};
 pub(crate) use client::{AgentClient, AgentClientEvent};
 #[cfg(test)]
 pub(crate) use conversation::MessageId;
 pub(crate) use conversation::{ConversationChange, Message, MessageContent, Role, ToolCard};
+pub(crate) use model::ModelConfig;
 
 pub(crate) use prompt::Prompt;
 pub(crate) use provider::{

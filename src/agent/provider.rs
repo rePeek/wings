@@ -3,6 +3,7 @@
 //! the state it has read and the current authentication flow.
 
 use super::acp::{Backend, ConfigKey, Defaults, DeviceCode, Provider, ProviderAction};
+use super::model::ModelConfig;
 use gpui_kit::Context;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,6 +145,32 @@ impl Providers {
         &self.defaults
     }
 
+    /// The model configuration for one of this provider's models. An empty model
+    /// name means the provider's own default.
+    ///
+    /// This and [`Self::default_model_config`] are the whole connection between
+    /// this catalog and an agent: they produce a value, and Providers stays
+    /// unaware of how many agents exist.
+    pub(crate) fn model_config(&self, provider: &str, model: &str) -> Option<ModelConfig> {
+        let entry = self.providers.iter().find(|entry| entry.id == provider)?;
+        let model = if model.trim().is_empty() {
+            entry.default_model.clone()
+        } else {
+            model.trim().to_owned()
+        };
+        if model.is_empty() {
+            return None;
+        }
+        Some(ModelConfig::new(entry.id.clone(), model))
+    }
+
+    /// The model Goose itself considers the default.
+    pub(crate) fn default_model_config(&self) -> Option<ModelConfig> {
+        let provider = self.defaults.provider_id.as_deref()?;
+        let model = self.defaults.model_id.as_deref().unwrap_or_default();
+        self.model_config(provider, model)
+    }
+
     pub(crate) fn device_code(&self) -> Option<&DeviceCode> {
         self.device_code.as_ref()
     }
@@ -163,6 +190,11 @@ impl Providers {
     #[cfg(test)]
     pub(crate) fn set_providers(&mut self, providers: Vec<Provider>) {
         self.providers = providers;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_defaults(&mut self, defaults: Defaults) {
+        self.defaults = defaults;
     }
 }
 
@@ -351,5 +383,66 @@ mod tests {
             assert!(state.device_code().is_none());
             assert!(state.error().is_some());
         });
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::{Defaults, ModelConfig, Provider, Providers};
+    use gpui_kit::{AppContext, TestAppContext};
+
+    fn openai() -> Provider {
+        serde_json::from_value(serde_json::json!({
+            "providerId": "openai",
+            "providerName": "OpenAI",
+            "defaultModel": "gpt-5",
+            "models": [{"id": "gpt-5"}, {"id": "gpt-5-mini"}]
+        }))
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_provider_entry_becomes_a_model_config(cx: &mut TestAppContext) {
+        let (tx, _requests) = async_channel::unbounded();
+        let providers = cx.new(|_| Providers::new(super::Backend::from_sender(tx)));
+        providers.update(cx, |providers, _| providers.set_providers(vec![openai()]));
+
+        providers.read_with(cx, |providers, _| {
+            assert_eq!(
+                providers.model_config("openai", "gpt-5-mini"),
+                Some(ModelConfig::new("openai", "gpt-5-mini"))
+            );
+            // An empty model name means the provider's own default.
+            assert_eq!(
+                providers.model_config("openai", ""),
+                Some(ModelConfig::new("openai", "gpt-5"))
+            );
+            assert_eq!(providers.model_config("nobody", "gpt-5"), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_default_model_config_comes_from_goose(cx: &mut TestAppContext) {
+        let (tx, _requests) = async_channel::unbounded();
+        let providers = cx.new(|_| Providers::new(super::Backend::from_sender(tx)));
+        providers.update(cx, |providers, _| {
+            providers.set_providers(vec![openai()]);
+            providers.set_defaults(Defaults {
+                provider_id: Some("openai".into()),
+                model_id: Some("gpt-5-mini".into()),
+            });
+        });
+        assert_eq!(
+            providers.read_with(cx, |providers, _| providers.default_model_config()),
+            Some(ModelConfig::new("openai", "gpt-5-mini"))
+        );
+
+        // Nothing configured yet: the caller decides, not Providers.
+        let (tx, _requests) = async_channel::unbounded();
+        let empty = cx.new(|_| Providers::new(super::Backend::from_sender(tx)));
+        assert_eq!(
+            empty.read_with(cx, |providers, _| providers.default_model_config()),
+            None
+        );
     }
 }
