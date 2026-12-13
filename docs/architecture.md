@@ -460,3 +460,12 @@ returns the whole `SubmissionRejection`, but a composer restores only
 `input_text()`, so a skill's injected instruction is not put back as if the person
 typed it. User messages keep `Option<Arc<Submission>>` for origin; history Goose
 replays has `None`, because only content survives a session.
+
+### Submission assembly happens once
+
+`deliver` assembles a submission exactly once; the transcript receives those same
+blocks plus ownership of the submission, so a large `context` is not copied and
+not re-assembled. A `Message` for a user turn keeps `content` (the assembled
+blocks) and `submission` (the origin), and `MessageView` renders a user message
+from the submission when it has one: input inline, instructions and context
+folded under counted headers. Restored history renders from `content` alone.

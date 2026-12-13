@@ -126,13 +126,14 @@ impl Transcript {
 
     /// Records what the business submitted: the assembled blocks as content,
     /// and the submission itself so a viewer can split input from what the
-    /// application injected.
-    pub(crate) fn push_submission(&mut self, submission: &Submission) -> TranscriptChange {
-        let mut blocks: Vec<_> = submission
-            .assemble()
-            .into_iter()
-            .filter_map(display)
-            .collect();
+    /// application injected. The content was already assembled by the agent, so
+    /// it is passed in rather than assembled again.
+    pub(crate) fn push_submission(
+        &mut self,
+        submission: Submission,
+        content: &[ContentBlock],
+    ) -> TranscriptChange {
+        let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
         if blocks.is_empty() {
             // A submission the screen cannot draw still gets a row, so the
             // turn has a message the answer can follow.
@@ -143,7 +144,7 @@ impl Transcript {
             id: next_message_id(),
             role: Role::User,
             content: blocks,
-            submission: Some(Arc::new(submission.clone())),
+            submission: Some(Arc::new(submission)),
         });
         TranscriptChange::Appended {
             index: messages.len() - 1,
@@ -349,7 +350,9 @@ mod tests {
             "hi".into(),
         )));
         conversation.apply(chunk("hello"));
-        conversation.push_submission(&crate::Submission::text("second"));
+        let submission = crate::Submission::text("second");
+        let content = submission.assemble();
+        conversation.push_submission(submission, &content);
         let messages = conversation.shared();
         assert_eq!(messages.len(), 3);
         assert_eq!(
@@ -361,9 +364,13 @@ mod tests {
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
         let mut first = Transcript::new();
-        first.push_submission(&crate::Submission::text("one"));
+        let submission = crate::Submission::text("one");
+        let content = submission.assemble();
+        first.push_submission(submission, &content);
         let mut second = Transcript::new();
-        second.push_submission(&crate::Submission::text("two"));
+        let submission = crate::Submission::text("two");
+        let content = submission.assemble();
+        second.push_submission(submission, &content);
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
     }
 }
@@ -425,7 +432,9 @@ mod change_tests {
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
-        conversation.push_submission(&crate::Submission::text("next"));
+        let submission = crate::Submission::text("next");
+        let content = submission.assemble();
+        conversation.push_submission(submission, &content);
         assert_eq!(
             conversation.apply(text("again")),
             [TranscriptChange::Appended { index: 2 }]
@@ -490,7 +499,9 @@ mod first_block_tests {
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
         let mut conversation = Transcript::new();
-        conversation.push_submission(&crate::Submission::text("please read this"));
+        let submission = crate::Submission::text("please read this");
+        let content = submission.assemble();
+        conversation.push_submission(submission, &content);
         assert_eq!(
             conversation.apply(SessionUpdate::ToolCall(ToolCall::new("read", "Read"))),
             [TranscriptChange::Appended { index: 1 }]

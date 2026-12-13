@@ -1,7 +1,7 @@
 //! The agent capability, independent of any user interface.
 //!
 //! An application starts one [`AgentClient`] and asks it for [`Agent`]s. An
-//! agent is created on a [`ModelConfig`] and executes [`Prompt`]s; the session
+//! agent is created on a [`ModelConfig`] and submits [`Submission`]s; the session
 //! lifecycle, the model configuration, the transcript, the provider catalog and
 //! the permission queue all live behind that handle.
 //!

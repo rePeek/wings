@@ -11,7 +11,8 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use wings_agent::{
-    ContentBlock, Message, MessageContent, Role as MessageRole, ToolCall, ToolCallStatus,
+    ContentBlock, Message, MessageContent, Role as MessageRole, Submission, ToolCall,
+    ToolCallStatus,
 };
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
@@ -54,6 +55,127 @@ impl MessageView {
     fn is_open(&self, block: usize) -> bool {
         // Reasoning and tool calls stay folded so answers read like a document.
         self.open.get(&block).copied().unwrap_or(false)
+    }
+
+    /// Renders a user turn from its submission: what the person typed inline,
+    /// and what an application or a skill injected folded under counted headers.
+    fn submission_rows(
+        &mut self,
+        submission: &Submission,
+        id: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::with_capacity(submission.input.len() + 2);
+        for (ix, block) in submission.input.iter().enumerate() {
+            let block_id = SharedString::from(format!("{id}-input-{ix}"));
+            let element = match block {
+                ContentBlock::Text(text) => TextView::markdown(block_id, text.text.clone())
+                    .selectable(true)
+                    .w_full()
+                    .min_w_0()
+                    .into_any_element(),
+                other => div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(block_label(other))
+                    .into_any_element(),
+            };
+            rows.push(element);
+        }
+        // Injected parts sit apart so they never read as what the person typed;
+        // they default closed. Indices 0 and 1 are free: input is never folded.
+        for (index, (name, blocks)) in [
+            ("Instructions", &submission.instructions),
+            ("Context", &submission.context),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if blocks.is_empty() {
+                continue;
+            }
+            let open = self.is_open(index);
+            let heading = format!("{name} · {}", blocks.len());
+            let block_id = SharedString::from(format!("{id}-{index}"));
+            rows.push(
+                Collapsible::new()
+                    .open(open)
+                    .child(
+                        Button::new(SharedString::from(format!("{block_id}-fold")))
+                            .ghost()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(format!("{} {}", if open { "▾" } else { "▸" }, heading))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
+                    )
+                    .content(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(blocks.iter().map(|block| {
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .children([content_markdown(block)])
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// Renders the transcript's own block list — the path an answer takes, and
+    /// the path a restored history takes, since history has no origin split.
+    fn content_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.message.content.len());
+        for (ix, content) in self.message.content.iter().enumerate() {
+            let heading = label(content);
+            let failed = matches!(
+                content,
+                MessageContent::Tool(tool) if tool.status == ToolCallStatus::Failed
+            );
+            let block_id = SharedString::from(format!("{}-{ix}", self.message.id));
+            let prose = |block_id: &SharedString| {
+                TextView::markdown(block_id.clone(), markdown(content))
+                    .selectable(true)
+                    .w_full()
+                    .min_w_0()
+            };
+            let element = if matches!(content, MessageContent::Stopped { .. }) {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(heading.unwrap_or_default())
+                    .into_any_element()
+            } else if is_foldable(content) {
+                let open = self.is_open(ix);
+                let color = if failed {
+                    cx.theme().danger
+                } else {
+                    cx.theme().muted_foreground
+                };
+                Collapsible::new()
+                    .open(open)
+                    .child(
+                        Button::new(SharedString::from(format!("{block_id}-fold")))
+                            .ghost()
+                            .text_color(color)
+                            .label(format!(
+                                "{} {}",
+                                if open { "▾" } else { "▸" },
+                                heading.unwrap_or_default()
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
+                    )
+                    .content(div().child(prose(&block_id)))
+                    .into_any_element()
+            } else {
+                prose(&block_id).into_any_element()
+            };
+            rows.push(element);
+        }
+        rows
     }
 }
 
@@ -130,51 +252,16 @@ fn pretty(value: &serde_json::Value) -> String {
 impl Render for MessageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = SharedString::from(format!("{}-message", self.message.id));
-        let mut blocks: Vec<AnyElement> = Vec::with_capacity(self.message.content.len());
-        for (ix, content) in self.message.content.iter().enumerate() {
-            let heading = label(content);
-            let failed = matches!(content, MessageContent::Tool(tool) if tool.status == ToolCallStatus::Failed);
-            let block_id = SharedString::from(format!("{}-{ix}", self.message.id));
-            let prose = |block_id: &SharedString| {
-                TextView::markdown(block_id.clone(), markdown(content))
-                    .selectable(true)
-                    .w_full()
-                    .min_w_0()
-            };
-            let element = if matches!(content, MessageContent::Stopped { .. }) {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(heading.unwrap_or_default())
-                    .into_any_element()
-            } else if is_foldable(content) {
-                let open = self.is_open(ix);
-                let color = if failed {
-                    cx.theme().danger
-                } else {
-                    cx.theme().muted_foreground
-                };
-                Collapsible::new()
-                    .open(open)
-                    .child(
-                        Button::new(SharedString::from(format!("{block_id}-fold")))
-                            .ghost()
-                            .text_color(color)
-                            .label(format!(
-                                "{} {}",
-                                if open { "▾" } else { "▸" },
-                                heading.unwrap_or_default()
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
-                    )
-                    .content(div().child(prose(&block_id)))
-                    .into_any_element()
-            } else {
-                prose(&block_id).into_any_element()
-            };
-            blocks.push(element);
-        }
-
+        // A user turn with an origin splits input from injection; everything
+        // else — an answer, a restored history — renders the transcript blocks.
+        let blocks = if self.message.role == MessageRole::User {
+            match self.message.submission.clone() {
+                Some(submission) => self.submission_rows(&submission, &id, cx),
+                None => self.content_rows(cx),
+            }
+        } else {
+            self.content_rows(cx)
+        };
         let body = div().flex().flex_col().gap_2().children(blocks);
         let message = if self.message.role == MessageRole::User {
             Bubble::new()

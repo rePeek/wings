@@ -301,8 +301,13 @@ impl Agent {
     }
 
     /// Submits a turn. `Ok` means the agent took it: it has reached Goose, or it
-    /// is held until the session exists and the model is applied. `Err` means it
-    /// never left, so the caller still owns the submission.
+    /// is held until the session exists and the model is applied.
+    ///
+    /// `Err` is an *immediate* refusal — the agent is busy, or the connection
+    /// could not be made — and the submission has been consumed, so a caller
+    /// must keep its own copy. A *delayed* refusal (the session could not be
+    /// made or the model could not be applied) is reported through
+    /// [`AgentSnapshot::rejection`], which returns the whole submission.
     pub async fn submit(&self, submission: Submission) -> Result<(), AgentError> {
         let id = self.id;
         crate::client::ask(&self.lifetime().commands, move |reply| {
@@ -1012,15 +1017,14 @@ impl AgentState {
     }
 
     /// The runtime sent what this state asked for, so a submission is now part of
-    /// the transcript. A submission that failed to send never appears there.
     pub(crate) fn request_sent(&mut self, request: &Request) -> Transition {
-        let Request::Prompt { .. } = request else {
+        let Request::Prompt { content, .. } = request else {
             return Transition::default();
         };
         let Some(submission) = self.in_flight_submission.take() else {
             return Transition::default();
         };
-        let change = self.transcript.push_submission(&submission);
+        let change = self.transcript.push_submission(submission, content);
         Transition::default().event(AgentEvent::TranscriptChanged(change))
     }
 
@@ -1032,18 +1036,19 @@ impl AgentState {
         Transition::default().event(AgentEvent::StatusChanged(status))
     }
 
-    /// Records the submission as active, assembles it, and returns the step that
-    /// sends it — the one place input, instructions and context collapse into the
-    /// ACP prompt.
+    /// Records the submission as active, assembles it once, and returns the step
+    /// that sends it — the one place input, instructions and context collapse
+    /// into the ACP prompt.
     fn deliver(&mut self, session: SessionId, submission: Submission) -> Transition {
         let turn = TurnId::next();
         self.active_turn = Some(turn);
         self.error = None;
-        self.in_flight_submission = Some(submission.clone());
+        let content = submission.assemble();
+        self.in_flight_submission = Some(submission);
         let mut transition = Transition::default().request(Request::Prompt {
             session,
             turn,
-            content: submission.assemble(),
+            content,
         });
         transition.merge(self.status_transition(AgentStatus::Executing));
         transition
@@ -2328,5 +2333,40 @@ mod submission_tests {
             messages[0].submission.is_none(),
             "history has no origin split"
         );
+    }
+}
+
+#[cfg(test)]
+mod multimodal_submission_tests {
+    use crate::submission::Submission;
+    use crate::testing::{Command, TestClient};
+    use agent_client_protocol::schema::v1::{ContentBlock, ImageContent};
+
+    /// Non-text input stays whole through the one assembly point: an image in
+    /// the input arrives on the wire as itself, not reduced to a summary.
+    #[tokio::test]
+    async fn an_image_input_survives_assembly() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        let image = ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png"));
+        let expected = image.clone();
+
+        agent
+            .submit(Submission {
+                input: vec![block("tell me"), image],
+                ..Submission::default()
+            })
+            .await
+            .expect("the submission is accepted");
+
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(content.len(), 2);
+        assert_eq!(content.last(), Some(&expected));
+    }
+
+    fn block(text: &str) -> ContentBlock {
+        text.to_owned().into()
     }
 }
