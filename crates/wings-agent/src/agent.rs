@@ -2170,3 +2170,163 @@ mod closing_tests {
         ))))
     }
 }
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    use crate::submission::Submission;
+    use crate::testing::{BackendEvent, Command, SessionEvent, TestClient};
+    use agent_client_protocol::schema::v1::{ContentBlock, SessionId};
+
+    fn block(text: &str) -> ContentBlock {
+        text.to_owned().into()
+    }
+
+    /// The three parts collapse in the order instructions → context → input, so
+    /// what the agent must do comes first and the question last.
+    #[tokio::test]
+    async fn a_submission_is_assembled_instructions_then_context_then_input() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+
+        agent
+            .submit(Submission {
+                input: vec![block("the question")],
+                instructions: vec![block("the instruction")],
+                context: vec![block("the file")],
+            })
+            .await
+            .expect("the submission is accepted");
+
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+        let prose = |content: &ContentBlock| match content {
+            ContentBlock::Text(text) => text.text.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(
+            content.iter().map(prose).collect::<Vec<_>>(),
+            ["the instruction", "the file", "the question"]
+        );
+
+        // The transcript keeps the assembled content and the origin side by side.
+        let message = &agent.snapshot().messages()[0];
+        assert_eq!(message.text(), "the instructionthe filethe question");
+        let submission = message.submission.as_ref().expect("the origin is kept");
+        assert_eq!(submission.input_text(), "the question");
+    }
+
+    /// A failed turn returns the whole submission, but the composer only gets the
+    /// input back — a skill's instruction is not something the person typed.
+    #[tokio::test]
+    async fn a_rejected_submission_restores_only_the_input() {
+        let agents = TestClient::start();
+        let agent = agents.create().await;
+
+        agent
+            .submit(Submission {
+                input: vec![block("my question")],
+                instructions: vec![block("do not show me")],
+                context: Vec::new(),
+            })
+            .await
+            .expect("accepted, then reported");
+        assert!(matches!(agents.next().await, Command::New { .. }));
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::CreateFailed {
+                message: "no provider".into(),
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Ready).await;
+
+        let rejection = agent
+            .snapshot()
+            .rejection()
+            .cloned()
+            .expect("the submission came back");
+        assert_eq!(rejection.submission.input_text(), "my question");
+        assert_eq!(
+            rejection.submission.instructions,
+            vec![block("do not show me")],
+            "the whole submission is returned, not just the input"
+        );
+    }
+
+    /// The full submission survives the wait for a first session: it is the same
+    /// object on the wire once the session exists.
+    #[tokio::test]
+    async fn the_full_submission_waits_for_the_first_session() {
+        let agents = TestClient::start();
+        let agent = agents.create().await;
+
+        agent
+            .submit(Submission {
+                input: vec![block("question")],
+                instructions: vec![block("instruction")],
+                context: vec![block("file")],
+            })
+            .await
+            .expect("accepted");
+        let Command::New { .. } = agents.next().await else {
+            panic!("expected a create");
+        };
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(
+            content.len(),
+            3,
+            "nothing was dropped while the session formed"
+        );
+        let message = &agent.snapshot().messages()[0];
+        assert!(message.submission.is_some());
+    }
+
+    /// History Goose replays has no origin split, so restored user messages carry
+    /// `submission: None` while their content still renders.
+    #[tokio::test]
+    async fn replayed_history_has_no_submission_origin() {
+        let agents = TestClient::start();
+        // A load is outstanding, so the history Goose streams collects into a
+        // pending transcript rather than a live one.
+        let agent = agents.request_session("one").await;
+        assert!(matches!(agents.next().await, Command::Load { .. }));
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Update(Box::new(
+                agent_client_protocol::schema::v1::SessionNotification::new(
+                    SessionId::new("one"),
+                    agent_client_protocol::schema::v1::SessionUpdate::UserMessageChunk(
+                        agent_client_protocol::schema::v1::ContentChunk::new(
+                            "replayed".to_owned().into(),
+                        ),
+                    ),
+                ),
+            ))))
+            .await;
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+
+        let messages = agent.snapshot().messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), "replayed");
+        assert!(
+            messages[0].submission.is_none(),
+            "history has no origin split"
+        );
+    }
+}

@@ -449,3 +449,14 @@ still exists) and `waiting` (who goes next).
 A provider flow carries a ticket. A disconnect or a newer request takes the ticket
 away, so an answer that arrives afterwards is dropped instead of replacing the
 catalog the new connection is building.
+
+### Submission: input, instructions, context
+
+A `Submission` keeps three ACP-typed parts apart — `input`, `instructions`,
+`context` — and `assemble()` is the one place they flatten into an ACP prompt, in
+the order instructions → context → input. The protocol still sees `PromptRequest`
+and `Request::Prompt`; the business split never leaves the crate. A failed turn
+returns the whole `SubmissionRejection`, but a composer restores only
+`input_text()`, so a skill's injected instruction is not put back as if the person
+typed it. User messages keep `Option<Arc<Submission>>` for origin; history Goose
+replays has `None`, because only content survives a session.
