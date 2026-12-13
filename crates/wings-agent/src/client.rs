@@ -117,6 +117,10 @@ pub(crate) enum ClientCommand {
         queued_mail: Mail,
         reply: oneshot::Sender<()>,
     },
+    #[cfg(test)]
+    FailNextConfigCallback {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 pub(crate) async fn ask<T>(
@@ -199,6 +203,8 @@ impl AgentClient {
             isolated_connection: None,
             #[cfg(test)]
             prompt_callback_fault_mail: None,
+            #[cfg(test)]
+            fail_next_config_callback: false,
             mail: None,
             inbox: None,
             next_agent: 0,
@@ -410,6 +416,8 @@ pub(crate) struct AgentRuntime {
     isolated_connection: Option<Connection>,
     #[cfg(test)]
     prompt_callback_fault_mail: Option<Mail>,
+    #[cfg(test)]
+    fail_next_config_callback: bool,
     mail: Option<async_channel::Sender<Mail>>,
     inbox: Option<async_channel::Receiver<Mail>>,
     next_agent: u64,
@@ -429,7 +437,7 @@ enum ConnectionEnd {
 
 enum DispatchError {
     NoPromptHandoff(AgentError),
-    PromptUnobservable(AgentError),
+    UnobservableResponse(AgentError),
 }
 
 impl From<AgentError> for DispatchError {
@@ -625,6 +633,11 @@ impl AgentRuntime {
             #[cfg(test)]
             ClientCommand::FailNextPromptCallback { queued_mail, reply } => {
                 self.prompt_callback_fault_mail = Some(queued_mail);
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            ClientCommand::FailNextConfigCallback { reply } => {
+                self.fail_next_config_callback = true;
                 let _ = reply.send(());
             }
         }
@@ -1108,7 +1121,7 @@ impl AgentRuntime {
                 Err(DispatchError::NoPromptHandoff(error)) => {
                     entry.state.on_dispatch_failure(&request, error)
                 }
-                Err(DispatchError::PromptUnobservable(error)) => {
+                Err(DispatchError::UnobservableResponse(error)) => {
                     self.isolated_connection = self.connection.take();
                     let mut handoff = entry.state.record_prompt_handoff(&request);
                     handoff.merge(entry.state.disconnect(Some(error)));
@@ -1195,7 +1208,7 @@ impl AgentRuntime {
                 if let Some(queued_mail) = self.prompt_callback_fault_mail.take() {
                     sent.detach();
                     mail.try_send(queued_mail).unwrap();
-                    return Err(DispatchError::PromptUnobservable(AgentError::new(
+                    return Err(DispatchError::UnobservableResponse(AgentError::new(
                         "could not register the prompt result callback",
                     )));
                 }
@@ -1206,7 +1219,7 @@ impl AgentRuntime {
                         result,
                     }
                 })
-                .map_err(DispatchError::PromptUnobservable)
+                .map_err(DispatchError::UnobservableResponse)
             }
             Request::SetConfigOption {
                 session,
@@ -1217,12 +1230,18 @@ impl AgentRuntime {
                 let request =
                     SetSessionConfigOptionRequest::new(session.clone(), config_id.clone(), value);
                 let sent = to.send_request(request);
-                Self::register_response_callback::<SetSessionConfigOptionResponse>(
-                    Some(sent),
-                    mail.clone(),
-                    move |result| Outcome::Options { session, result },
-                )?;
-                Ok(())
+                #[cfg(test)]
+                if std::mem::take(&mut self.fail_next_config_callback) {
+                    sent.detach();
+                    return Err(DispatchError::UnobservableResponse(AgentError::new(
+                        "could not register the configuration result callback",
+                    )));
+                }
+                Self::register_response_callback(Some(sent), mail, move |result| Outcome::Options {
+                    session,
+                    result,
+                })
+                .map_err(DispatchError::UnobservableResponse)
             }
             Request::Cancel { session } => {
                 to.send_notification(CancelNotification::new(session.clone()))
@@ -1294,6 +1313,8 @@ impl AgentRuntime {
             isolated_connection: None,
             #[cfg(test)]
             prompt_callback_fault_mail: None,
+            #[cfg(test)]
+            fail_next_config_callback: false,
             mail: None,
             inbox: None,
             next_agent: 0,

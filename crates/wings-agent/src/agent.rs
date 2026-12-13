@@ -750,7 +750,6 @@ impl AgentState {
     pub(crate) fn on_config_response(&mut self, options: Vec<SessionConfigOption>) -> Transition {
         let step = self.pending_config.first().cloned();
         self.replace_options(options);
-        self.sync_model();
         let mut transition = self.status_transition(AgentStatus::Idle);
         let Some(step) = step else {
             transition.merge(self.advance_model_configuration());
@@ -894,7 +893,6 @@ impl AgentState {
             }
             SessionUpdate::ConfigOptionUpdate(update) => {
                 self.replace_options(update.config_options);
-                self.sync_model();
                 return Transition::default();
             }
             update => update,
@@ -1071,6 +1069,7 @@ impl AgentState {
 
     fn replace_options(&mut self, options: Vec<SessionConfigOption>) {
         self.config_options = Arc::new(options);
+        self.sync_model();
     }
 
     fn sync_model(&mut self) {
@@ -1574,12 +1573,111 @@ mod tests {
                 ],
             )
             .await;
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.model().provider(), Some("google"));
+        assert_eq!(snapshot.model().model(), Some("gemini"));
+        assert_eq!(
+            snapshot.config_options()[1],
+            select("model", "gemini", &["gemini"])
+        );
         agents.prompt(&agent, "hello").await;
         let Command::Prompt { session, .. } = agents.next().await else {
             panic!("expected a prompt, not a configuration change");
         };
         assert_eq!(session, SessionId::new("one"));
         agents.wait_status(&agent, AgentStatus::Executing).await;
+    }
+
+    #[tokio::test]
+    async fn an_unobservable_configuration_rejects_the_unsent_prompt_and_recovers_on_retry() {
+        let agents = TestClient::start();
+        let agent = agents
+            .create_with(model("target-provider", "target-model", None))
+            .await;
+        let session = SessionId::new("stored");
+        let options = |provider, model| {
+            vec![
+                select(
+                    "provider",
+                    provider,
+                    &["original-provider", "target-provider"],
+                ),
+                select("model", model, &["original-model", "target-model"]),
+            ]
+        };
+        let submission = Submission {
+            input: vec!["question".into()],
+            attachments: vec!["context".into()],
+        };
+
+        agents.fail_next_config_callback().await;
+        let turn = agent.submit(submission.clone()).await.unwrap();
+        agents.create_request().await;
+        let old_mail = agents.connection_mail();
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: session.clone(),
+                options: options("original-provider", "original-model"),
+            }))
+            .await;
+        let TurnOutcome::Rejected(rejection) = turn_result(turn).await else {
+            panic!("an unconfirmed configuration must reject the unsent prompt");
+        };
+        assert_eq!(rejection.submission, submission);
+        assert!(
+            rejection
+                .error
+                .message()
+                .contains("configuration result callback")
+        );
+        assert!(agent.snapshot().messages().is_empty());
+
+        let retry = agent.submit(rejection.submission).await.unwrap();
+        assert!(old_mail.is_closed());
+        assert_eq!(agents.connection_count(), 2);
+        let mut command = agents.next().await;
+        if let Command::SetConfigOption { ref config_id, .. } = command {
+            assert_eq!(config_id, "provider");
+            command = agents.next().await;
+        }
+        assert!(matches!(command, Command::Load { id, .. } if id == session));
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: session.clone(),
+                options: options("target-provider", "original-model"),
+            }))
+            .await;
+        assert_eq!(
+            agents.next().await,
+            Command::SetConfigOption {
+                session: session.clone(),
+                config_id: "model".into(),
+                value: SessionConfigOptionValue::value_id("target-model"),
+            }
+        );
+        assert_eq!(agent.snapshot().model().model(), Some("original-model"));
+        assert!(agents.commands().is_empty());
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: session.clone(),
+                options: options("target-provider", "target-model"),
+            }))
+            .await;
+        assert_eq!(
+            agents.next().await,
+            Command::Prompt {
+                session,
+                content: vec!["question".into(), "context".into()],
+            }
+        );
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        assert_eq!(
+            turn_result(retry).await,
+            TurnOutcome::Completed(StopReason::EndTurn)
+        );
+        assert_eq!(agent.snapshot().model().model(), Some("target-model"));
+        assert_eq!(agent.snapshot().completed_turns(), 2);
     }
 
     #[tokio::test]

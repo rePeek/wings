@@ -130,7 +130,7 @@ pub enum BackendEvent {
 pub struct TestClient {
     client: AgentClient,
     calls: async_channel::Receiver<Command>,
-    answers: Answers,
+    answers: Arc<Mutex<Answers>>,
     fake: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     #[cfg(test)]
     connection_mail: Arc<Mutex<Option<async_channel::Sender<Mail>>>>,
@@ -174,7 +174,7 @@ impl TestClient {
         let permissions = queue.handle(commands.clone());
         let (events, _) = broadcast::channel(32);
         let (calls, call_rx) = async_channel::unbounded();
-        let answers: Answers = Arc::default();
+        let answers = Arc::new(Mutex::new(Answers::default()));
         let fake_task: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
         #[cfg(test)]
         let connection_mail = Arc::new(Mutex::new(None));
@@ -190,14 +190,15 @@ impl TestClient {
                 #[cfg(test)]
                 connection_mail.lock().unwrap().replace(mail.clone());
                 let calls = calls.clone();
-                let answers = answers.clone();
+                let connection_answers = Answers::default();
+                *answers.lock().expect("connection answers") = connection_answers.clone();
                 let tasks = tasks.clone();
                 let spawned = spawned.clone();
                 let capabilities = capabilities.clone();
                 Box::pin(async move {
                     let (client_side, agent_side) = Channel::duplex();
                     let fake = spawned.spawn(async move {
-                        let _ = serve(agent_side, calls, answers, capabilities).await;
+                        let _ = serve(agent_side, calls, connection_answers, capabilities).await;
                     });
                     tasks.lock().expect("fake task").push(fake);
                     Connection::open_with(client_side, mail).await
@@ -245,6 +246,17 @@ impl TestClient {
         self.client
             .commands_for_tests()
             .send(ClientCommand::FailNextPromptCallback { queued_mail, reply })
+            .await
+            .unwrap();
+        ready.await.unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fail_next_config_callback(&self) {
+        let (reply, ready) = oneshot::channel();
+        self.client
+            .commands_for_tests()
+            .send(ClientCommand::FailNextConfigCallback { reply })
             .await
             .unwrap();
         ready.await.unwrap();
@@ -396,6 +408,8 @@ impl TestClient {
 
     fn take(&self, kind: Kind) -> Option<oneshot::Sender<Reply>> {
         self.answers
+            .lock()
+            .expect("connection answers")
             .lock()
             .expect("answers")
             .get_mut(&kind)
