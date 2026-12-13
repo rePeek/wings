@@ -484,6 +484,11 @@ struct ActiveTurn {
     unsent: Option<Submission>,
 }
 
+struct PendingConfigChoice {
+    id: String,
+    recovery_model: ModelConfig,
+}
+
 pub(crate) struct AgentState {
     id: AgentId,
     requested: ModelConfig,
@@ -493,6 +498,7 @@ pub(crate) struct AgentState {
     status: AgentStatus,
     active_turn: Option<ActiveTurn>,
     pending_config: Vec<Step>,
+    pending_config_choice: Option<PendingConfigChoice>,
     config_options: Arc<Vec<SessionConfigOption>>,
     available_commands: Arc<Vec<AvailableCommand>>,
     capabilities: Option<Arc<AgentCapabilities>>,
@@ -515,6 +521,7 @@ impl AgentState {
             status: AgentStatus::Ready,
             active_turn: None,
             pending_config: Vec::new(),
+            pending_config_choice: None,
             config_options: Arc::default(),
             available_commands: Arc::default(),
             capabilities: None,
@@ -751,6 +758,9 @@ impl AgentState {
         let step = self.pending_config.first().cloned();
         self.replace_options(options);
         let mut transition = self.status_transition(AgentStatus::Idle);
+        if let Some(choice) = self.pending_config_choice.take() {
+            self.commit_config_choice(&choice.id);
+        }
         let Some(step) = step else {
             transition.merge(self.advance_model_configuration());
             return transition;
@@ -775,6 +785,7 @@ impl AgentState {
     }
 
     pub(crate) fn on_config_failure(&mut self, message: String) -> Transition {
+        self.pending_config_choice = None;
         let error = AgentError::new(message);
         self.error = Some(error.clone());
         let mut transition = self.status_transition(AgentStatus::Idle);
@@ -813,14 +824,13 @@ impl AgentState {
             option.map(|option| &option.kind),
             Some(SessionConfigKind::Boolean(_))
         );
-        match config_id.as_str() {
-            "provider" => self.requested.provider_id = value.clone(),
-            "model" => self.requested.model_id = value.clone(),
-            "thinking_effort" => {
-                self.requested.thinking_effort = (!value.is_empty()).then(|| value.clone());
-            }
-            _ => {}
+        if matches!(config_id.as_str(), "provider" | "model" | "thinking_effort") {
+            self.pending_config_choice = Some(PendingConfigChoice {
+                id: config_id.clone(),
+                recovery_model: self.model_before_config_choice(),
+            });
         }
+        self.error = None;
         let value = if boolean {
             SessionConfigOptionValue::boolean(value == "true")
         } else {
@@ -833,6 +843,51 @@ impl AgentState {
             value,
         });
         Ok(transition)
+    }
+
+    fn model_before_config_choice(&self) -> ModelConfig {
+        let mut model = self.requested.clone();
+        if model.provider().is_none()
+            && let Some(provider) = self.reported_option_value("provider")
+        {
+            model.provider_id = provider;
+        }
+        if model.model().is_none()
+            && let Some(id) = self.reported_option_value("model")
+        {
+            model.model_id = id;
+        }
+        if model.effort().is_none() {
+            model.thinking_effort = self.reported_option_value("thinking_effort");
+        }
+        model
+    }
+
+    fn commit_config_choice(&mut self, id: &str) {
+        let Some(reported) = self.reported_option_value(id) else {
+            self.error = Some(AgentError::new(format!(
+                "the agent did not confirm option '{id}'"
+            )));
+            return;
+        };
+        match id {
+            "provider" => {
+                self.requested.provider_id = reported;
+                if let Some(model) = self.reported_option_value("model") {
+                    self.requested.model_id = model;
+                }
+            }
+            "model" => {
+                self.requested.model_id = reported;
+                if let Some(provider) = self.reported_option_value("provider") {
+                    self.requested.provider_id = provider;
+                }
+            }
+            "thinking_effort" => {
+                self.requested.thinking_effort = (!reported.is_empty()).then_some(reported);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn abandon(&mut self, error: AgentError) -> Transition {
@@ -849,6 +904,9 @@ impl AgentState {
     }
 
     pub(crate) fn disconnect(&mut self, error: Option<AgentError>) -> Transition {
+        if let Some(choice) = self.pending_config_choice.take() {
+            self.requested = choice.recovery_model;
+        }
         self.pending_config.clear();
         self.model_refused = None;
         let mut transition = self.status_transition(AgentStatus::Disconnected);
@@ -957,6 +1015,10 @@ impl AgentState {
             Request::Cancel { .. } => {
                 self.error = Some(error);
                 self.status_transition(AgentStatus::Executing)
+            }
+            Request::SetConfigOption { .. } => {
+                self.pending_config_choice = None;
+                self.disconnect(Some(error))
             }
             _ => self.disconnect(Some(error)),
         }
@@ -1079,9 +1141,7 @@ impl AgentState {
         if let Some(model) = self.reported_option_value("model") {
             self.model.model_id = model;
         }
-        if let Some(effort) = self.reported_option_value("thinking_effort") {
-            self.model.thinking_effort = Some(effort);
-        }
+        self.model.thinking_effort = self.reported_option_value("thinking_effort");
         if self.model_refused.is_some() && self.requested_model_is_applied() {
             self.model_refused = None;
         }
@@ -1586,6 +1646,158 @@ mod tests {
         };
         assert_eq!(session, SessionId::new("one"));
         agents.wait_status(&agent, AgentStatus::Executing).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_manual_model_choice_is_not_retried_after_reconnecting() {
+        let agents = TestClient::start();
+        let session = SessionId::new("one");
+        let options = || vec![select("model", "model-a", &["model-a", "model-b"])];
+        let agent = agents.open_session_with("one", options()).await;
+        agent
+            .set_config_choice("model".into(), "model-b".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            agents.next().await,
+            Command::SetConfigOption {
+                session: session.clone(),
+                config_id: "model".into(),
+                value: SessionConfigOptionValue::value_id("model-b"),
+            }
+        );
+        agents
+            .feed(BackendEvent::Session(SessionEvent::ConfigFailed {
+                id: session.clone(),
+                message: "model-b is not available".into(),
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+        assert_eq!(agent.snapshot().model().model(), Some("model-a"));
+        assert!(
+            agent
+                .snapshot()
+                .error()
+                .unwrap()
+                .message()
+                .contains("not available")
+        );
+
+        let turn = agent
+            .submit(Submission::text("still on model-a"))
+            .await
+            .unwrap();
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        assert_eq!(
+            turn_result(turn).await,
+            TurnOutcome::Completed(StopReason::EndTurn)
+        );
+
+        agents
+            .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+        agents.prompt(&agent, "after reconnecting").await;
+        agents.load_request().await;
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: session,
+                options: options(),
+            }))
+            .await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        assert_eq!(agent.snapshot().model().model(), Some("model-a"));
+    }
+
+    #[test]
+    fn a_manual_provider_choice_uses_reported_values_and_clears_unavailable_effort() {
+        use super::{AgentId, AgentState};
+
+        let mut state = AgentState::new(AgentId::new(1), model("first", "model-a", Some("high")));
+        state.bind(
+            SessionId::new("one"),
+            vec![
+                select("provider", "first", &["first", "alias"]),
+                select("model", "model-a", &["model-a"]),
+                select("thinking_effort", "high", &["high"]),
+            ],
+        );
+        assert_eq!(state.snapshot().model().effort(), Some("high"));
+        state
+            .set_config_choice("provider".into(), "alias".into())
+            .unwrap();
+        assert_eq!(state.requested.provider(), Some("first"));
+        assert_eq!(state.requested.model(), Some("model-a"));
+
+        let response = state.on_config_response(vec![
+            select("provider", "canonical", &["first", "canonical"]),
+            select("model", "model-b", &["model-b"]),
+        ]);
+        assert!(response.request.is_none());
+        assert_eq!(state.status(), AgentStatus::Idle);
+        assert_eq!(state.requested.provider(), Some("canonical"));
+        assert_eq!(state.requested.model(), Some("model-b"));
+        assert_eq!(state.requested.effort(), Some("high"));
+        assert_eq!(state.snapshot().model().provider(), Some("canonical"));
+        assert_eq!(state.snapshot().model().model(), Some("model-b"));
+        assert_eq!(state.snapshot().model().effort(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_manual_choice_restores_the_last_reported_model_before_prompting() {
+        let agents = TestClient::start();
+        let session = SessionId::new("one");
+        let options = |current| vec![select("model", current, &["model-a", "model-b"])];
+        let agent = agents.open_session_with("one", options("model-a")).await;
+        let old_mail = agents.connection_mail();
+        agents.fail_next_config_callback().await;
+        agent
+            .set_config_choice("model".into(), "model-b".into())
+            .await
+            .unwrap();
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+
+        let turn = agent
+            .submit(Submission::text("use the last confirmed model"))
+            .await
+            .unwrap();
+        assert!(old_mail.is_closed());
+        let mut command = agents.next().await;
+        if let Command::SetConfigOption { ref value, .. } = command {
+            assert_eq!(value, &SessionConfigOptionValue::value_id("model-b"));
+            command = agents.next().await;
+        }
+        assert!(matches!(command, Command::Load { id, .. } if id == session));
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: session.clone(),
+                options: options("model-b"),
+            }))
+            .await;
+        assert_eq!(
+            agents.next().await,
+            Command::SetConfigOption {
+                session: session.clone(),
+                config_id: "model".into(),
+                value: SessionConfigOptionValue::value_id("model-a"),
+            }
+        );
+        assert_eq!(agent.status(), AgentStatus::Configuring);
+        assert!(agents.commands().is_empty());
+        agents
+            .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: session,
+                options: options("model-a"),
+            }))
+            .await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        assert_eq!(agent.snapshot().model().model(), Some("model-a"));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        assert_eq!(
+            turn_result(turn).await,
+            TurnOutcome::Completed(StopReason::EndTurn)
+        );
     }
 
     #[tokio::test]
