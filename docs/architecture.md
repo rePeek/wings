@@ -450,22 +450,17 @@ A provider flow carries a ticket. A disconnect or a newer request takes the tick
 away, so an answer that arrives afterwards is dropped instead of replacing the
 catalog the new connection is building.
 
-### Submission: input, instructions, context
+### Submission: input and attachments
 
-A `Submission` keeps three ACP-typed parts apart — `input`, `instructions`,
-`context` — and `assemble()` is the one place they flatten into an ACP prompt, in
-the order instructions → context → input. The protocol still sees `PromptRequest`
-and `Request::Prompt`; the business split never leaves the crate. A failed turn
-returns the whole `SubmissionRejection`, but a composer restores only
-`input_text()`, so a skill's injected instruction is not put back as if the person
-typed it. User messages keep `Option<Arc<Submission>>` for origin; history Goose
-replays has `None`, because only content survives a session.
+A `Submission` separates user `input` from supporting `attachments`. Both use
+ACP's `ContentBlock`. `deliver` assembles them once, input first, and sends an
+ACP `PromptRequest`. Command and skill interpretation belongs to Goose, not
+Wings.
 
-### Submission assembly happens once
+A delayed rejection returns the whole submission in `SubmissionRejection`, but
+the composer restores only `input_text()`, never attachment text.
 
-`deliver` assembles a submission exactly once; the transcript receives those same
-blocks plus ownership of the submission, so a large `context` is not copied and
-not re-assembled. A `Message` for a user turn keeps `content` (the assembled
-blocks) and `submission` (the origin), and `MessageView` renders a user message
-from the submission when it has one: input inline, instructions and context
-folded under counted headers. Restored history renders from `content` alone.
+The transcript records the assembled content and keeps the original submission
+as `Option<Arc<Submission>>`. Chat displays local user input inline and puts
+attachments in one collapsed section. History replay has `submission: None`
+and displays the original content as received.

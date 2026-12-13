@@ -1036,9 +1036,7 @@ impl AgentState {
         Transition::default().event(AgentEvent::StatusChanged(status))
     }
 
-    /// Records the submission as active, assembles it once, and returns the step
-    /// that sends it — the one place input, instructions and context collapse
-    /// into the ACP prompt.
+    /// Assembles input and attachments once and marks the submission in flight.
     fn deliver(&mut self, session: SessionId, submission: Submission) -> Transition {
         let turn = TurnId::next();
         self.active_turn = Some(turn);
@@ -2181,60 +2179,59 @@ mod submission_tests {
     use super::*;
     use crate::submission::Submission;
     use crate::testing::{BackendEvent, Command, SessionEvent, TestClient};
-    use agent_client_protocol::schema::v1::{ContentBlock, SessionId};
+    use agent_client_protocol::schema::v1::{ContentBlock, ImageContent, ResourceLink, SessionId};
 
     fn block(text: &str) -> ContentBlock {
         text.to_owned().into()
     }
 
-    /// The three parts collapse in the order instructions → context → input, so
-    /// what the agent must do comes first and the question last.
     #[tokio::test]
-    async fn a_submission_is_assembled_instructions_then_context_then_input() {
+    async fn a_submission_sends_input_before_attachments() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
 
+        let submission = Submission {
+            input: vec![block("the question")],
+            attachments: vec![
+                block("the file"),
+                ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png")),
+                ContentBlock::ResourceLink(ResourceLink::new("file:///doc.pdf", "doc.pdf")),
+            ],
+        };
         agent
-            .submit(Submission {
-                input: vec![block("the question")],
-                instructions: vec![block("the instruction")],
-                context: vec![block("the file")],
-            })
+            .submit(submission.clone())
             .await
             .expect("the submission is accepted");
 
         let Command::Prompt { content, .. } = agents.next().await else {
             panic!("expected a prompt");
         };
-        let prose = |content: &ContentBlock| match content {
-            ContentBlock::Text(text) => text.text.clone(),
-            _ => String::new(),
-        };
         assert_eq!(
-            content.iter().map(prose).collect::<Vec<_>>(),
-            ["the instruction", "the file", "the question"]
+            content,
+            vec![
+                block("the question"),
+                block("the file"),
+                ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png")),
+                ContentBlock::ResourceLink(ResourceLink::new("file:///doc.pdf", "doc.pdf")),
+            ]
         );
 
-        // The transcript keeps the assembled content and the origin side by side.
         let message = &agent.snapshot().messages()[0];
-        assert_eq!(message.text(), "the instructionthe filethe question");
-        let submission = message.submission.as_ref().expect("the origin is kept");
-        assert_eq!(submission.input_text(), "the question");
+        assert_eq!(message.text(), "the questionthe file");
+        assert_eq!(message.submission.as_deref(), Some(&submission));
     }
 
-    /// A failed turn returns the whole submission, but the composer only gets the
-    /// input back — a skill's instruction is not something the person typed.
     #[tokio::test]
     async fn a_rejected_submission_restores_only_the_input() {
         let agents = TestClient::start();
         let agent = agents.create().await;
 
+        let submission = Submission {
+            input: vec![block("my question")],
+            attachments: vec![block("supporting material")],
+        };
         agent
-            .submit(Submission {
-                input: vec![block("my question")],
-                instructions: vec![block("do not show me")],
-                context: Vec::new(),
-            })
+            .submit(submission.clone())
             .await
             .expect("accepted, then reported");
         assert!(matches!(agents.next().await, Command::New { .. }));
@@ -2252,11 +2249,7 @@ mod submission_tests {
             .cloned()
             .expect("the submission came back");
         assert_eq!(rejection.submission.input_text(), "my question");
-        assert_eq!(
-            rejection.submission.instructions,
-            vec![block("do not show me")],
-            "the whole submission is returned, not just the input"
-        );
+        assert_eq!(rejection.submission, submission);
     }
 
     /// The full submission survives the wait for a first session: it is the same
@@ -2266,14 +2259,11 @@ mod submission_tests {
         let agents = TestClient::start();
         let agent = agents.create().await;
 
-        agent
-            .submit(Submission {
-                input: vec![block("question")],
-                instructions: vec![block("instruction")],
-                context: vec![block("file")],
-            })
-            .await
-            .expect("accepted");
+        let submission = Submission {
+            input: vec![block("question")],
+            attachments: vec![block("file")],
+        };
+        agent.submit(submission.clone()).await.expect("accepted");
         let Command::New { .. } = agents.next().await else {
             panic!("expected a create");
         };
@@ -2288,13 +2278,9 @@ mod submission_tests {
         let Command::Prompt { content, .. } = agents.next().await else {
             panic!("expected a prompt");
         };
-        assert_eq!(
-            content.len(),
-            3,
-            "nothing was dropped while the session formed"
-        );
+        assert_eq!(content, vec![block("question"), block("file")]);
         let message = &agent.snapshot().messages()[0];
-        assert!(message.submission.is_some());
+        assert_eq!(message.submission.as_deref(), Some(&submission));
     }
 
     /// History Goose replays has no origin split, so restored user messages carry

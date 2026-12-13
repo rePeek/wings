@@ -57,15 +57,14 @@ impl MessageView {
         self.open.get(&block).copied().unwrap_or(false)
     }
 
-    /// Renders a user turn from its submission: what the person typed inline,
-    /// and what an application or a skill injected folded under counted headers.
+    /// Shows input inline and keeps supporting material in a single disclosure.
     fn submission_rows(
         &mut self,
         submission: &Submission,
         id: &SharedString,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut rows = Vec::with_capacity(submission.input.len() + 2);
+        let mut rows = Vec::with_capacity(submission.input.len() + 1);
         for (ix, block) in submission.input.iter().enumerate() {
             let block_id = SharedString::from(format!("{id}-input-{ix}"));
             let element = match block {
@@ -82,43 +81,33 @@ impl MessageView {
             };
             rows.push(element);
         }
-        // Injected parts sit apart so they never read as what the person typed;
-        // they default closed. Indices 0 and 1 are free: input is never folded.
-        for (index, (name, blocks)) in [
-            ("Instructions", &submission.instructions),
-            ("Context", &submission.context),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if blocks.is_empty() {
-                continue;
-            }
-            let open = self.is_open(index);
-            let heading = format!("{name} · {}", blocks.len());
-            let block_id = SharedString::from(format!("{id}-{index}"));
+        if !submission.attachments.is_empty() {
+            // Input has no folds, so the attachment disclosure owns this slot.
+            let open = self.is_open(0);
+            let arrow = if open { "▾" } else { "▸" };
+            let count = submission.attachments.len();
             rows.push(
                 Collapsible::new()
                     .open(open)
                     .child(
-                        Button::new(SharedString::from(format!("{block_id}-fold")))
+                        Button::new(SharedString::from(format!("{id}-attachments")))
                             .ghost()
                             .text_color(cx.theme().muted_foreground)
-                            .label(format!("{} {}", if open { "▾" } else { "▸" }, heading))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
+                            .label(format!("{arrow} Attachments · {count}"))
+                            .aria_expanded(open)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle(0, cx))),
                     )
-                    .content(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(blocks.iter().map(|block| {
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .children([content_markdown(block)])
-                            })),
-                    )
+                    .content(div().flex().flex_col().gap_1().children(
+                        submission.attachments.iter().map(|block| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(match block {
+                                    ContentBlock::Text(text) => text.text.clone(),
+                                    other => block_label(other),
+                                })
+                        }),
+                    ))
                     .into_any_element(),
             );
         }
@@ -252,7 +241,7 @@ fn pretty(value: &serde_json::Value) -> String {
 impl Render for MessageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = SharedString::from(format!("{}-message", self.message.id));
-        // A user turn with an origin splits input from injection; everything
+        // A local user turn splits input from attachments; everything
         // else — an answer, a restored history — renders the transcript blocks.
         let blocks = if self.message.role == MessageRole::User {
             match self.message.submission.clone() {
@@ -278,5 +267,47 @@ impl Render for MessageView {
                 .px_4()
                 .child(message),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MessageView;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+    use std::sync::Arc;
+    use wings_agent::{Message, MessageId, Role, Submission};
+
+    #[gpui_kit::test]
+    fn attachments_can_be_expanded_and_collapsed(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| MessageView {
+                    message: Message {
+                        id: MessageId::new(1),
+                        role: Role::User,
+                        content: Vec::new(),
+                        submission: Some(Arc::new(Submission {
+                            input: vec!["Summarize this".to_owned().into()],
+                            attachments: vec!["A document excerpt".to_owned().into()],
+                        })),
+                    },
+                    open: Default::default(),
+                    remeasure: None,
+                })
+            })
+            .expect("open message window")
+        });
+        cx.update_window(window, |_, window, cx| {
+            let trigger = "1-message-attachments";
+            window.render_frame(cx);
+            assert_eq!(window.find(trigger).label(), Some("▸ Attachments · 1"));
+            window.click(trigger, cx);
+            assert_eq!(window.find(trigger).label(), Some("▾ Attachments · 1"));
+            window.click(trigger, cx);
+            assert_eq!(window.find(trigger).label(), Some("▸ Attachments · 1"));
+        })
+        .unwrap();
     }
 }

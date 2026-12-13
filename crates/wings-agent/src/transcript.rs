@@ -124,10 +124,8 @@ impl Transcript {
         self.messages.clone()
     }
 
-    /// Records what the business submitted: the assembled blocks as content,
-    /// and the submission itself so a viewer can split input from what the
-    /// application injected. The content was already assembled by the agent, so
-    /// it is passed in rather than assembled again.
+    /// Records the assembled prompt and retains its input and attachments
+    /// separately for viewers, without assembling the prompt again.
     pub(crate) fn push_submission(
         &mut self,
         submission: Submission,
