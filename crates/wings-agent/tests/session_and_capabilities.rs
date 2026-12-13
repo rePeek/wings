@@ -1,13 +1,13 @@
 #![cfg(feature = "testing")]
 
-use agent_client_protocol::schema::v1::{PromptResponse, StopReason};
+use agent_client_protocol::schema::v1::PromptResponse;
 use std::{path::PathBuf, time::Duration};
 use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
 use wings_agent::{
-    AgentCapabilities, AgentStatus, AudioContent, ContentBlock, EmbeddedResource,
+    AgentCapabilities, AgentEvent, AgentStatus, AudioContent, ContentBlock, EmbeddedResource,
     EmbeddedResourceResource, ImageContent, ListSessionsRequest, ListSessionsResponse,
-    ResourceLink, SessionCapabilities, SessionId, SessionInfo, Submission, TextResourceContents,
-    Turn, TurnOutcome,
+    ResourceLink, SessionCapabilities, SessionId, SessionInfo, StopReason, Submission,
+    TextResourceContents, Turn, TurnOutcome,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -102,7 +102,10 @@ async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_sessio
     };
     assert_eq!(content, vec![link]);
     backend.stream_then_finish(&["done"], Ok(PromptResponse::new(StopReason::EndTurn)));
-    assert_eq!(result(turn).await, TurnOutcome::Completed);
+    assert_eq!(
+        result(turn).await,
+        TurnOutcome::Completed(StopReason::EndTurn)
+    );
     assert!(
         backend
             .client()
@@ -118,10 +121,16 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
     let image_agent = backend.open_session("image").await;
     let text_agent = backend.open_session("text").await;
     let image = ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png"));
+    let resource = ContentBlock::Resource(EmbeddedResource::new(
+        EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+            "image context",
+            "file:///context.txt",
+        )),
+    ));
     let image_turn = image_agent
         .submit(Submission {
             input: vec!["describe".into()],
-            attachments: vec![image.clone()],
+            attachments: vec![image.clone(), resource.clone()],
         })
         .await
         .unwrap();
@@ -129,7 +138,7 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
         backend.next().await,
         Command::Prompt {
             session: SessionId::new("image"),
-            content: vec!["describe".into(), image],
+            content: vec!["describe".into(), image, resource],
         }
     );
     let text_turn = text_agent.submit(Submission::text("hello")).await.unwrap();
@@ -141,14 +150,20 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
         &["image answer"],
         Ok(PromptResponse::new(StopReason::EndTurn)),
     );
-    assert_eq!(result(image_turn).await, TurnOutcome::Completed);
+    assert_eq!(
+        result(image_turn).await,
+        TurnOutcome::Completed(StopReason::EndTurn)
+    );
     assert_eq!(image_agent.snapshot().messages()[1].text(), "image answer");
     assert_eq!(text_agent.status(), AgentStatus::Executing);
     backend.stream_then_finish(
         &["text answer"],
         Ok(PromptResponse::new(StopReason::EndTurn)),
     );
-    assert_eq!(result(text_turn).await, TurnOutcome::Completed);
+    assert_eq!(
+        result(text_turn).await,
+        TurnOutcome::Completed(StopReason::EndTurn)
+    );
     assert_eq!(text_agent.snapshot().messages()[1].text(), "text answer");
 }
 
@@ -221,7 +236,10 @@ async fn close_releases_a_binding_without_deleting_the_session() {
     assert!(matches!(backend.next().await, Command::Prompt { .. }));
     assert!(agent.close().await.is_err());
     backend.stream_then_finish(&["answer"], Ok(PromptResponse::new(StopReason::EndTurn)));
-    assert_eq!(result(turn).await, TurnOutcome::Completed);
+    assert_eq!(
+        result(turn).await,
+        TurnOutcome::Completed(StopReason::EndTurn)
+    );
     agent.close().await.unwrap();
     assert_eq!(backend.next().await, Command::Close(session));
     assert_eq!(clone.status(), AgentStatus::Ready);
@@ -280,4 +298,40 @@ async fn shutdown_ends_a_pending_listing() {
         .await
         .unwrap();
     assert!(page.is_err());
+}
+
+#[tokio::test]
+async fn turn_results_and_observers_preserve_protocol_stop_reasons() {
+    let backend = TestClient::start();
+    let agent = backend.open_session("stop-reasons").await;
+    for reason in [
+        StopReason::EndTurn,
+        StopReason::MaxTokens,
+        StopReason::MaxTurnRequests,
+        StopReason::Refusal,
+        StopReason::Cancelled,
+    ] {
+        let mut events = agent.subscribe();
+        let turn = agent.submit(Submission::text("answer")).await.unwrap();
+        assert!(matches!(backend.next().await, Command::Prompt { .. }));
+        backend.stream_then_finish(&[], Ok(PromptResponse::new(reason)));
+        let expected = if reason == StopReason::Cancelled {
+            TurnOutcome::Cancelled
+        } else {
+            TurnOutcome::Completed(reason)
+        };
+        assert_eq!(result(turn).await, expected);
+        assert_eq!(agent.snapshot().outcome(), Some(&expected));
+        let observed = tokio::time::timeout(DEADLINE, async {
+            while let Some(event) = events.recv().await {
+                if let AgentEvent::TurnFinished(outcome) = event {
+                    return outcome;
+                }
+            }
+            panic!("agent event stream closed");
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed, expected);
+    }
 }

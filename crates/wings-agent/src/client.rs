@@ -112,6 +112,11 @@ pub(crate) enum ClientCommand {
         mail: Mail,
         reply: oneshot::Sender<()>,
     },
+    #[cfg(test)]
+    FailNextPromptCallback {
+        queued_mail: Mail,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 pub(crate) async fn ask<T>(
@@ -191,6 +196,9 @@ impl AgentClient {
             early_commands: HashMap::new(),
             dirs: HashMap::new(),
             connection: None,
+            isolated_connection: None,
+            #[cfg(test)]
+            prompt_callback_fault_mail: None,
             mail: None,
             inbox: None,
             next_agent: 0,
@@ -399,6 +407,9 @@ pub(crate) struct AgentRuntime {
     early_commands: HashMap<SessionId, Vec<AvailableCommand>>,
     dirs: HashMap<SessionId, PathBuf>,
     connection: Option<Connection>,
+    isolated_connection: Option<Connection>,
+    #[cfg(test)]
+    prompt_callback_fault_mail: Option<Mail>,
     mail: Option<async_channel::Sender<Mail>>,
     inbox: Option<async_channel::Receiver<Mail>>,
     next_agent: u64,
@@ -430,6 +441,10 @@ impl From<AgentError> for DispatchError {
 impl AgentRuntime {
     pub(crate) async fn run(mut self, mailbox: async_channel::Receiver<ClientCommand>) {
         loop {
+            if self.isolated_connection.is_some() {
+                self.close_and_drain_connection().await;
+                self.finalize_connection_end(ConnectionEnd::Disconnected);
+            }
             let inbox = self.inbox.clone();
             let closing = self.connection.as_ref().map(Connection::closing);
             tokio::select! {
@@ -605,6 +620,11 @@ impl AgentRuntime {
             #[cfg(any(test, feature = "testing"))]
             ClientCommand::TestNotice { mail: item, reply } => {
                 self.on_mail(item, FollowUps::Dispatch);
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            ClientCommand::FailNextPromptCallback { queued_mail, reply } => {
+                self.prompt_callback_fault_mail = Some(queued_mail);
                 let _ = reply.send(());
             }
         }
@@ -1011,7 +1031,11 @@ impl AgentRuntime {
     }
 
     async fn close_and_drain_connection(&mut self) {
-        if let Some(live) = self.connection.take() {
+        if let Some(live) = self
+            .connection
+            .take()
+            .or_else(|| self.isolated_connection.take())
+        {
             live.end().await;
         }
         let Some(inbox) = self.inbox.clone() else {
@@ -1085,6 +1109,7 @@ impl AgentRuntime {
                     entry.state.on_dispatch_failure(&request, error)
                 }
                 Err(DispatchError::PromptUnobservable(error)) => {
+                    self.isolated_connection = self.connection.take();
                     let mut handoff = entry.state.record_prompt_handoff(&request);
                     handoff.merge(entry.state.disconnect(Some(error)));
                     handoff
@@ -1166,6 +1191,14 @@ impl AgentRuntime {
                 let (session, turn) = (session.clone(), *turn);
                 let request = PromptRequest::new(session.clone(), content.clone());
                 let sent = to.send_request(request);
+                #[cfg(test)]
+                if let Some(queued_mail) = self.prompt_callback_fault_mail.take() {
+                    sent.detach();
+                    mail.try_send(queued_mail).unwrap();
+                    return Err(DispatchError::PromptUnobservable(AgentError::new(
+                        "could not register the prompt result callback",
+                    )));
+                }
                 Self::register_response_callback(Some(sent), mail, move |result| {
                     Outcome::TurnFinished {
                         session,
@@ -1258,6 +1291,9 @@ impl AgentRuntime {
             early_commands: HashMap::new(),
             dirs: HashMap::new(),
             connection: None,
+            isolated_connection: None,
+            #[cfg(test)]
+            prompt_callback_fault_mail: None,
             mail: None,
             inbox: None,
             next_agent: 0,
@@ -1391,7 +1427,10 @@ mod shutdown_tests {
                 .is_break()
         );
         stopped.try_recv().unwrap();
-        assert_eq!(receipt.outcome.try_recv().unwrap(), TurnOutcome::Completed);
+        assert_eq!(
+            receipt.outcome.try_recv().unwrap(),
+            TurnOutcome::Completed(StopReason::EndTurn)
+        );
         let TurnOutcome::Rejected(rejection) = pending_receipt.outcome.try_recv().unwrap() else {
             panic!("session creation must not dispatch the held prompt during shutdown");
         };
@@ -1401,7 +1440,108 @@ mod shutdown_tests {
         assert_eq!(ready_handle.snapshot().completed_turns(), 1);
         assert_eq!(
             ready_handle.snapshot().outcome(),
-            Some(&TurnOutcome::Completed)
+            Some(&TurnOutcome::Completed(StopReason::EndTurn))
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_prompt_callback_isolates_the_connection_before_retry() {
+        let backend = TestClient::start();
+        let agent = backend.open_session("affected").await;
+        let other = backend.open_session("other").await;
+        let other_turn = other
+            .submit(Submission::text("concurrent turn"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(backend.next().await, Command::Prompt { session, .. } if session == SessionId::new("other"))
+        );
+        let (permission, mut decision) = fixtures::permission("other");
+        backend
+            .feed(BackendEvent::Permission(Box::new(permission)))
+            .await;
+        decision.assert_pending();
+
+        let old_mail = backend.connection_mail();
+        backend
+            .fail_next_prompt_callback_with_queued_mail(Mail::Outcome(Outcome::TurnFinished {
+                session: SessionId::new("other"),
+                turn: other_turn.id(),
+                result: Ok(PromptResponse::new(StopReason::MaxTokens)),
+            }))
+            .await;
+        let turn = agent
+            .submit(Submission::text("uncertain prompt"))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(DEADLINE, turn.result()).await.unwrap().unwrap(),
+            TurnOutcome::Interrupted
+        );
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.completed_turns(), 1);
+        assert!(snapshot.rejection().is_none());
+        assert_eq!(snapshot.messages()[0].text(), "uncertain prompt");
+
+        let retry = agent.submit(Submission::text("new prompt")).await.unwrap();
+        assert_eq!(backend.connection_count(), 2);
+        let late_chunk = SessionNotification::new(
+            SessionId::new("affected"),
+            SessionUpdate::AgentMessageChunk(agent_client_protocol::schema::v1::ContentChunk::new(
+                "stale answer".into(),
+            )),
+        );
+        assert!(matches!(
+            old_mail.try_send(Mail::Session(Box::new(late_chunk))),
+            Err(async_channel::TrySendError::Closed(_))
+        ));
+        let other_outcome = TurnOutcome::Completed(StopReason::MaxTokens);
+        assert_eq!(
+            timeout(DEADLINE, other_turn.result())
+                .await
+                .unwrap()
+                .unwrap(),
+            other_outcome
+        );
+        assert_eq!(other.snapshot().outcome(), Some(&other_outcome));
+        assert_eq!(other.snapshot().completed_turns(), 1);
+        decision.assert_cancelled();
+
+        let mut command = backend.next().await;
+        if let Command::Prompt { session, content } = command {
+            assert_eq!(session, SessionId::new("affected"));
+            assert_eq!(content, vec!["uncertain prompt".into()]);
+            command = backend.next().await;
+        }
+        assert!(matches!(command, Command::Load { id, .. } if id == SessionId::new("affected")));
+        backend
+            .feed(BackendEvent::Session(
+                crate::testing::SessionEvent::Loaded {
+                    id: SessionId::new("affected"),
+                    options: vec![],
+                },
+            ))
+            .await;
+        assert_eq!(
+            backend.next().await,
+            Command::Prompt {
+                session: SessionId::new("affected"),
+                content: vec!["new prompt".into()]
+            }
+        );
+        let messages = agent.snapshot().messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), "new prompt");
+        assert_eq!(agent.snapshot().completed_turns(), 1);
+
+        timeout(DEADLINE, backend.client().shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            timeout(DEADLINE, retry.result()).await.unwrap().unwrap(),
+            TurnOutcome::Interrupted
+        );
+        assert_eq!(agent.snapshot().completed_turns(), 2);
     }
 }

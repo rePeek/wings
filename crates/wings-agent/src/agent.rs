@@ -81,7 +81,7 @@ pub struct SubmissionRejection {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TurnOutcome {
-    Completed,
+    Completed(StopReason),
     Cancelled,
     Rejected(SubmissionRejection),
     Failed(AgentError),
@@ -936,7 +936,7 @@ impl AgentState {
                 transition = transition.event(AgentEvent::TranscriptChanged(change));
                 TurnOutcome::Cancelled
             }
-            Ok(_) => TurnOutcome::Completed,
+            Ok(response) => TurnOutcome::Completed(response.stop_reason),
         };
         transition.merge(self.status_transition(AgentStatus::Idle));
         transition.merge(self.settle(outcome));
@@ -1632,7 +1632,10 @@ mod tests {
         assert_eq!(second.snapshot().messages()[1].text(), "answer two");
 
         agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
-        assert_eq!(turn_result(first_turn).await, TurnOutcome::Completed);
+        assert_eq!(
+            turn_result(first_turn).await,
+            TurnOutcome::Completed(StopReason::EndTurn)
+        );
         assert_eq!(second.status(), AgentStatus::Executing);
         agents.stream_then_finish(&[], Err(agent_client_protocol::Error::method_not_found()));
         assert!(matches!(
@@ -1934,10 +1937,11 @@ mod tests {
             &["first ", "answer"],
             Ok(PromptResponse::new(StopReason::EndTurn)),
         );
-        assert_eq!(turn_result(turn).await, TurnOutcome::Completed);
+        let completed = TurnOutcome::Completed(StopReason::EndTurn);
+        assert_eq!(turn_result(turn).await, completed);
         let snapshot = agent.snapshot();
         assert_eq!(snapshot.status(), AgentStatus::Idle);
-        assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Completed));
+        assert_eq!(snapshot.outcome(), Some(&completed));
 
         let messages = agent.snapshot().messages();
         assert_eq!(
@@ -1952,7 +1956,7 @@ mod tests {
                 .expect("events published before result")
             {
                 AgentEvent::TranscriptChanged(_) => changes += 1,
-                AgentEvent::TurnFinished(TurnOutcome::Completed) => break,
+                AgentEvent::TurnFinished(outcome) if outcome == completed => break,
                 _ => {}
             }
         }
@@ -2009,7 +2013,10 @@ mod tests {
             .await;
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
         agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
-        assert_eq!(turn_result(turn).await, TurnOutcome::Completed);
+        assert_eq!(
+            turn_result(turn).await,
+            TurnOutcome::Completed(StopReason::EndTurn)
+        );
         assert_eq!(agents.next().await, Command::Close(session));
     }
 
@@ -2100,7 +2107,10 @@ mod closing_tests {
 
         let snapshot = agent.snapshot();
         assert_eq!(snapshot.completed_turns(), 1, "the turn ended once");
-        assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Completed));
+        assert_eq!(
+            snapshot.outcome(),
+            Some(&TurnOutcome::Completed(StopReason::EndTurn))
+        );
     }
 
     #[tokio::test]

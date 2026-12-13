@@ -31,5 +31,6 @@ pub use agent_client_protocol::schema::v1::{
     ListSessionsResponse, McpCapabilities, PromptCapabilities, ResourceLink, SessionCapabilities,
     SessionCloseCapabilities, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
     SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionInfo,
-    SessionListCapabilities, TextResourceContents, ToolCall, ToolCallId, ToolCallStatus, ToolKind,
+    SessionListCapabilities, StopReason, TextResourceContents, ToolCall, ToolCallId,
+    ToolCallStatus, ToolKind,
 };

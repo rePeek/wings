@@ -132,6 +132,8 @@ pub struct TestClient {
     calls: async_channel::Receiver<Command>,
     answers: Answers,
     fake: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    #[cfg(test)]
+    connection_mail: Arc<Mutex<Option<async_channel::Sender<Mail>>>>,
     runtime: Option<Runtime>,
 }
 
@@ -174,13 +176,19 @@ impl TestClient {
         let (calls, call_rx) = async_channel::unbounded();
         let answers: Answers = Arc::default();
         let fake_task: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        #[cfg(test)]
+        let connection_mail = Arc::new(Mutex::new(None));
 
         let connect: crate::client::Connect = {
             let calls = calls.clone();
             let answers = answers.clone();
             let tasks = fake_task.clone();
             let spawned = handle.clone();
+            #[cfg(test)]
+            let connection_mail = connection_mail.clone();
             Arc::new(move |mail| {
+                #[cfg(test)]
+                connection_mail.lock().unwrap().replace(mail.clone());
                 let calls = calls.clone();
                 let answers = answers.clone();
                 let tasks = tasks.clone();
@@ -216,12 +224,35 @@ impl TestClient {
             calls: call_rx,
             answers,
             fake: fake_task,
+            #[cfg(test)]
+            connection_mail,
             runtime,
         }
     }
 
     pub fn client(&self) -> &AgentClient {
         &self.client
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connection_mail(&self) -> async_channel::Sender<Mail> {
+        self.connection_mail.lock().unwrap().clone().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fail_next_prompt_callback_with_queued_mail(&self, queued_mail: Mail) {
+        let (reply, ready) = oneshot::channel();
+        self.client
+            .commands_for_tests()
+            .send(ClientCommand::FailNextPromptCallback { queued_mail, reply })
+            .await
+            .unwrap();
+        ready.await.unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connection_count(&self) -> usize {
+        self.fake.lock().expect("fake tasks").len()
     }
 
     pub async fn create(&self) -> Agent {

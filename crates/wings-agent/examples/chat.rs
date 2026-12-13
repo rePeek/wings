@@ -1,8 +1,8 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::path::Path;
 use wings_agent::{
-    AgentClient, AgentError, ContentBlock, ImageContent, Launch, ModelConfig, Submission,
-    TurnOutcome,
+    AgentClient, AgentError, ContentBlock, ImageContent, Launch, ModelConfig, StopReason,
+    Submission, TurnOutcome,
 };
 
 #[tokio::main]
@@ -57,7 +57,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         TurnOutcome::Interrupted => {
             Err(AgentError::new("the turn was interrupted; the result is unknown").into())
         }
-        TurnOutcome::Completed | TurnOutcome::Cancelled => Ok(()),
+        TurnOutcome::Completed(StopReason::EndTurn) | TurnOutcome::Cancelled => Ok(()),
+        TurnOutcome::Completed(reason) => {
+            Err(AgentError::new(format!("the backend stopped: {reason:?}")).into())
+        }
     }
 }
 

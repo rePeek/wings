@@ -166,6 +166,9 @@ snapshot. `rejection()` and `rejections()` support draft recovery, while
 depend on the snapshot or event stream. `Rejected` carries the original
 submission and means its prompt was definitely not sent. `Interrupted` means
 the execution result is unknown; callers should not retry it automatically.
+`Completed(StopReason)` retains the backend's ACP reason and does not imply
+business success: refusal and protocol limits are distinct from `EndTurn`.
+`Cancelled` represents ACP's cancellation reason.
 The snapshot is the agent's current view, not output owned by a particular turn.
 
 ### Release, close, delete
@@ -465,7 +468,9 @@ the composer restores only `input_text()`, never attachment text.
 The transcript records the assembled content and keeps the original submission
 as `Option<Arc<Submission>>`. Chat displays local user input inline and puts
 attachments in one collapsed section. History replay has `submission: None`
-and displays the original content as received.
+and displays the original content as received; it cannot reconstruct the input
+and attachment split. `MessageId` is local to the reconstructed transcript and
+must not be used as a durable identifier across restores.
 
 ### Available commands
 

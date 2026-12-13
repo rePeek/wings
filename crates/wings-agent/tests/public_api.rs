@@ -1,6 +1,6 @@
 use wings_agent::{
     Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, ListSessionsRequest,
-    Message, ModelConfig, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
+    Message, ModelConfig, StopReason, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
 };
 
 #[test]
@@ -63,7 +63,7 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
         .await
         .expect("the turn should finish")
         .expect("the runtime delivered the outcome");
-    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(outcome, TurnOutcome::Completed(StopReason::EndTurn));
 
     let snapshot = agent.snapshot();
     assert_eq!(snapshot.status(), AgentStatus::Idle);
