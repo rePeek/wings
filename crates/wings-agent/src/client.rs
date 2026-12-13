@@ -1,17 +1,20 @@
-use crate::acp::{Connection, PermissionId, TurnId};
+use crate::acp::Connection;
 use crate::agent::{
-    Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnReceipt,
+    Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnId, TurnReceipt,
 };
 use crate::model::ModelConfig;
-use crate::permission::{PermissionQueue, Permissions};
+use crate::permission::{PermissionId, PermissionQueue, Permissions};
 use crate::provider::Providers;
+use crate::session::{
+    Capabilities, Command, SessionInfo as DomainSessionInfo, SessionPage, SessionQuery,
+};
 use crate::submission::Submission;
-use crate::transcript::Transcript;
+use crate::transcript::{Message, Role, Transcript, TranscriptChange};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, AvailableCommand, CancelNotification, CloseSessionRequest,
+    AvailableCommand, CancelNotification, CloseSessionRequest,
     ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionInfo,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse,
 };
@@ -21,11 +24,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientEvent {
-    Listed(Vec<SessionInfo>),
+    Listed(Vec<DomainSessionInfo>),
     ListFailed(String),
 }
 
@@ -44,8 +47,13 @@ impl ClientEventReceiver {
         }
     }
 }
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    pub goose_root: Option<PathBuf>,
+    pub working_dir: Option<PathBuf>,
+}
 
-type SessionPageReply = oneshot::Sender<Result<ListSessionsResponse, AgentError>>;
+type SessionPageReply = oneshot::Sender<Result<SessionPage, AgentError>>;
 
 pub(crate) enum ClientCommand {
     Create {
@@ -61,7 +69,7 @@ pub(crate) enum ClientCommand {
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
     Capabilities {
-        reply: oneshot::Sender<Result<Arc<AgentCapabilities>, AgentError>>,
+        reply: oneshot::Sender<Result<Capabilities, AgentError>>,
     },
     Submit {
         agent: AgentId,
@@ -86,17 +94,18 @@ pub(crate) enum ClientCommand {
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
     ListSessionsPage {
-        request: ListSessionsRequest,
+        request: SessionQuery,
         reply: SessionPageReply,
     },
     ListAvailableCommands {
-        reply: oneshot::Sender<Result<Vec<AvailableCommand>, AgentError>>,
+        reply: oneshot::Sender<Result<Vec<Command>, AgentError>>,
     },
     Providers {
-        action: crate::acp::ProviderAction,
-        reply: oneshot::Sender<crate::acp::ProviderResult>,
+        action: crate::provider::ProviderAction,
+        reply: oneshot::Sender<crate::provider::ProviderResult>,
     },
     ResolvePermission {
+        agent: AgentId,
         id: PermissionId,
         selection: Option<String>,
         reply: oneshot::Sender<Result<(), AgentError>>,
@@ -161,10 +170,10 @@ pub struct AgentClient {
 
 impl AgentClient {
     pub fn start() -> Result<Self, AgentError> {
-        Self::start_with(crate::acp::Launch::default())
+        Self::start_with(Launch::default())
     }
 
-    pub fn start_with(launch: crate::acp::Launch) -> Result<Self, AgentError> {
+    pub fn start_with(launch: Launch) -> Result<Self, AgentError> {
         let working_dir = launch
             .working_dir
             .clone()
@@ -265,13 +274,38 @@ impl AgentClient {
         self.inner.commands.clone()
     }
 
-    pub fn providers(&self) -> Providers {
-        self.inner.providers.clone()
+    pub fn provider_snapshot(&self) -> crate::provider::ProvidersSnapshot {
+        self.inner.providers.snapshot()
     }
 
-    pub fn permissions(&self) -> Permissions {
-        self.inner.permissions.clone()
+    pub fn watch_providers(&self) -> tokio::sync::watch::Receiver<crate::provider::ProvidersSnapshot> {
+        self.inner.providers.subscribe()
     }
+
+    pub async fn refresh_providers(&self) {
+        self.inner.providers.refresh().await;
+    }
+
+    pub async fn sign_in(&self, provider: String) {
+        self.inner.providers.sign_in(provider).await;
+    }
+
+    pub async fn save_provider(&self, provider: String, fields: Vec<(String, String)>) {
+        self.inner.providers.save(provider, fields).await;
+    }
+
+    pub async fn remove_provider(&self, provider: String) {
+        self.inner.providers.remove(provider).await;
+    }
+
+    pub async fn set_default_model(&self, provider: String, model: Option<String>) {
+        self.inner.providers.set_default(provider, model).await;
+    }
+
+    pub async fn load_default_model(&self) -> Option<ModelConfig> {
+        self.inner.providers.load_default_model().await
+    }
+
 
     pub fn subscribe(&self) -> ClientEventReceiver {
         ClientEventReceiver {
@@ -305,8 +339,8 @@ impl AgentClient {
 
     pub async fn list_sessions_page(
         &self,
-        request: ListSessionsRequest,
-    ) -> Result<ListSessionsResponse, AgentError> {
+        request: SessionQuery,
+    ) -> Result<SessionPage, AgentError> {
         if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
             return Err(AgentError::new(
                 "the session listing directory must be absolute",
@@ -318,14 +352,14 @@ impl AgentClient {
         .await
     }
 
-    pub async fn capabilities(&self) -> Result<Arc<AgentCapabilities>, AgentError> {
+    pub async fn capabilities(&self) -> Result<Capabilities, AgentError> {
         ask(&self.inner.commands, |reply| ClientCommand::Capabilities {
             reply,
         })
         .await
     }
 
-    pub async fn list_available_commands(&self) -> Result<Vec<AvailableCommand>, AgentError> {
+    pub async fn list_available_commands(&self) -> Result<Vec<Command>, AgentError> {
         ask(&self.inner.commands, |reply| {
             ClientCommand::ListAvailableCommands { reply }
         })
@@ -363,7 +397,7 @@ pub(crate) type Connect = Arc<
 pub(crate) enum Mail {
     Session(Box<SessionNotification>),
     Permission(Box<crate::acp::PendingPermission>),
-    DeviceCode(crate::acp::DeviceCode),
+    DeviceCode(crate::provider::DeviceCode),
     Outcome(Outcome),
 }
 
@@ -511,7 +545,7 @@ impl AgentRuntime {
                 let result = self
                     .connected()
                     .await
-                    .map(|()| self.connection.as_ref().expect("connected").capabilities());
+                    .map(|()| Capabilities::from_acp(&self.connection.as_ref().expect("connected").capabilities()));
                 let _ = reply.send(result);
             }
             ClientCommand::ShowError { agent, message } => {
@@ -521,12 +555,24 @@ impl AgentRuntime {
                 }
             }
             ClientCommand::ResolvePermission {
+                agent,
                 id,
                 selection,
                 reply,
             } => {
-                self.queue.resolve(id, selection);
-                let _ = reply.send(Ok(()));
+                let session = self
+                    .agents
+                    .get(&agent)
+                    .and_then(|entry| entry.state.session_id().cloned());
+                let result = match session {
+                    Some(session) => {
+                        self.queue.resolve_for_session(&session, id, selection);
+                        Ok(())
+                    }
+                    None => Err(AgentError::new("the agent has no session")),
+                };
+                self.sync_permissions();
+                let _ = reply.send(result);
             }
             ClientCommand::ListSessions { reply } => {
                 let _ = reply.send(self.request_session_listing().await);
@@ -548,6 +594,7 @@ impl AgentRuntime {
                 tokio::spawn(async move {
                     let result = crate::acp::list_available_commands(&to, cwd)
                         .await
+                        .map(|commands| commands.into_iter().map(Command::from_acp).collect())
                         .map_err(AgentError::from_any);
                     let _ = reply.send(result);
                 });
@@ -593,6 +640,7 @@ impl AgentRuntime {
                         if let Some(session) = session {
                             self.queue.cancel_for_session(&session);
                         }
+                        self.sync_permissions();
                         let _ = reply.send(Ok(()));
                         self.apply_transition(agent, transition, FollowUps::Dispatch);
                     }
@@ -677,14 +725,14 @@ impl AgentRuntime {
 
     async fn request_session_page(
         &mut self,
-        request: ListSessionsRequest,
+        request: SessionQuery,
         reply: SessionPageReply,
     ) {
         if let Err(error) = self.connected().await {
             let _ = reply.send(Err(error));
             return;
         }
-        let _ = self.register_session_listing(request, Some(reply));
+        let _ = self.register_session_listing(request.to_acp(), Some(reply));
     }
 
     fn register_session_listing(
@@ -792,6 +840,7 @@ impl AgentRuntime {
         }
         self.sessions.remove(&session);
         self.queue.cancel_for_session(&session);
+        self.sync_permissions();
         if entry.state.status() != AgentStatus::Loading {
             self.close_session(session);
         }
@@ -816,6 +865,7 @@ impl AgentRuntime {
         if self.sessions.get(&session) == Some(&agent) {
             self.sessions.remove(&session);
             self.queue.cancel_for_session(&session);
+            self.sync_permissions();
             self.close_session(session);
         }
         Ok(())
@@ -859,9 +909,23 @@ impl AgentRuntime {
                 } else {
                     permission.select(None);
                 }
+                self.sync_permissions();
             }
             Mail::DeviceCode(code) => self.providers.on_device_code(code),
             Mail::Outcome(outcome) => self.on_outcome(outcome, follow_ups),
+        }
+    }
+
+    fn sync_permissions(&mut self) {
+        for entry in self.agents.values_mut() {
+            let view = entry
+                .state
+                .session_id()
+                .and_then(|session| self.queue.view_for_session(session));
+            if entry.state.snapshot().permission() != view.as_ref() {
+                entry.state.set_permission(view);
+                entry.publish(Transition::default());
+            }
         }
     }
 
@@ -1003,10 +1067,16 @@ impl AgentRuntime {
                     }
                 }
                 if let Some(reply) = reply {
-                    let _ = reply.send(result.map_err(AgentError::from_any));
+                    let _ = reply.send(result.map(SessionPage::from_acp).map_err(AgentError::from_any));
                 } else {
                     let event = match result {
-                        Ok(response) => ClientEvent::Listed(response.sessions),
+                        Ok(response) => ClientEvent::Listed(
+                            response
+                                .sessions
+                                .into_iter()
+                                .map(DomainSessionInfo::from_acp)
+                                .collect(),
+                        ),
                         Err(error) => ClientEvent::ListFailed(error.to_string()),
                     };
                     let _ = self.events.send(event);
@@ -1074,6 +1144,7 @@ impl AgentRuntime {
             }
         };
         self.queue.clear();
+        self.sync_permissions();
 
         for entry in self.agents.values_mut() {
             entry.state.set_capabilities(None);

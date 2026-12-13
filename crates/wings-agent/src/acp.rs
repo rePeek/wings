@@ -9,131 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Provider {
-    #[serde(rename = "providerId")]
-    pub id: String,
-    #[serde(rename = "providerName")]
-    pub name: String,
-    pub description: String,
-    pub configured: bool,
-    pub acp: bool,
-    pub visible_in_setup: bool,
-    pub deprecated: bool,
-    pub models: Vec<ProviderModel>,
-    pub default_model: String,
-    pub config_keys: Vec<ConfigKey>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ConfigKey {
-    pub name: String,
-    pub label: String,
-    pub secret: bool,
-    pub required: bool,
-    pub oauth_flow: bool,
-    pub device_code_flow: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderModel {
-    pub id: String,
-}
-
-#[derive(
-    Clone,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    agent_client_protocol::JsonRpcResponse,
-)]
-#[serde(rename_all = "camelCase")]
-pub struct Defaults {
-    pub provider_id: Option<String>,
-    pub model_id: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct DeviceCode {
-    #[serde(rename = "providerId")]
-    pub provider: String,
-    #[serde(rename = "userCode")]
-    pub code: String,
-    #[serde(rename = "verificationUri")]
-    pub uri: String,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub enum ProviderAction {
-    List,
-    Save {
-        provider: String,
-        fields: Vec<(String, String)>,
-    },
-    SignIn {
-        provider: String,
-    },
-    Remove {
-        provider: String,
-    },
-    SetDefault {
-        provider: String,
-        model: Option<String>,
-    },
-}
-
-impl std::fmt::Debug for ProviderAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Save { provider, .. } => f
-                .debug_struct("Save")
-                .field("provider", provider)
-                .field("fields", &"[REDACTED]")
-                .finish(),
-            Self::List => f.write_str("List"),
-            Self::SignIn { provider } => f.debug_tuple("SignIn").field(provider).finish(),
-            Self::Remove { provider } => f.debug_tuple("Remove").field(provider).finish(),
-            Self::SetDefault { provider, model } => f
-                .debug_tuple("SetDefault")
-                .field(provider)
-                .field(model)
-                .finish(),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct ProviderSetup {
-    pub providers: Vec<Provider>,
-    pub defaults: Defaults,
-}
-
-pub(crate) type ProviderResult = Result<ProviderSetup, String>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PermissionId(u64);
-
-impl PermissionId {
-    fn next() -> Self {
-        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self(IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TurnId(u64);
-
-impl TurnId {
-    pub(crate) fn next() -> Self {
-        static TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self(TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
-    }
-}
+use crate::permission::PermissionId;
+use crate::provider::{Defaults, DeviceCode, Provider, ProviderAction, ProviderResult, ProviderSetup};
 
 pub struct PendingPermission {
     id: PermissionId,
@@ -206,11 +83,6 @@ impl PendingPermission {
 
 const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
 
-#[derive(Clone, Debug, Default)]
-pub struct Launch {
-    pub goose_root: Option<std::path::PathBuf>,
-    pub working_dir: Option<std::path::PathBuf>,
-}
 
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     let mut config = AcpAgentConfig::new("goose")

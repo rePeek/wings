@@ -1,4 +1,111 @@
-use crate::acp::{ConfigKey, Defaults, DeviceCode, Provider, ProviderAction, ProviderSetup};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Provider {
+    #[serde(rename = "providerId")]
+    pub id: String,
+    #[serde(rename = "providerName")]
+    pub name: String,
+    pub description: String,
+    pub configured: bool,
+    pub acp: bool,
+    pub visible_in_setup: bool,
+    pub deprecated: bool,
+    pub models: Vec<ProviderModel>,
+    pub default_model: String,
+    pub config_keys: Vec<ConfigKey>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConfigKey {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    pub required: bool,
+    pub oauth_flow: bool,
+    pub device_code_flow: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModel {
+    pub id: String,
+}
+
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    agent_client_protocol::JsonRpcResponse,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct Defaults {
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct DeviceCode {
+    #[serde(rename = "providerId")]
+    pub provider: String,
+    #[serde(rename = "userCode")]
+    pub code: String,
+    #[serde(rename = "verificationUri")]
+    pub uri: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProviderAction {
+    List,
+    Save {
+        provider: String,
+        fields: Vec<(String, String)>,
+    },
+    SignIn {
+        provider: String,
+    },
+    Remove {
+        provider: String,
+    },
+    SetDefault {
+        provider: String,
+        model: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for ProviderAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Save { provider, .. } => f
+                .debug_struct("Save")
+                .field("provider", provider)
+                .field("fields", &"[REDACTED]")
+                .finish(),
+            Self::List => f.write_str("List"),
+            Self::SignIn { provider } => f.debug_tuple("SignIn").field(provider).finish(),
+            Self::Remove { provider } => f.debug_tuple("Remove").field(provider).finish(),
+            Self::SetDefault { provider, model } => f
+                .debug_tuple("SetDefault")
+                .field(provider)
+                .field(model)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ProviderSetup {
+    pub providers: Vec<Provider>,
+    pub defaults: Defaults,
+}
+
+pub(crate) type ProviderResult = Result<ProviderSetup, String>;
+
 use crate::client::ClientCommand;
 use crate::model::ModelConfig;
 use std::sync::{Arc, Mutex};
@@ -99,7 +206,7 @@ impl State {
 }
 
 #[derive(Clone)]
-pub struct Providers {
+pub(crate) struct Providers {
     commands: async_channel::Sender<ClientCommand>,
     state: Arc<Mutex<State>>,
     snapshot: Arc<watch::Sender<ProvidersSnapshot>>,
@@ -295,7 +402,7 @@ mod tests {
         Defaults, ModelConfig, Provider, Providers, editable_keys, needs_sign_in, uses_api_key,
         visible_in_models,
     };
-    use crate::acp::{DeviceCode, ProviderSetup};
+    use super::{DeviceCode, ProviderSetup};
     use crate::client::ClientCommand;
 
     #[test]

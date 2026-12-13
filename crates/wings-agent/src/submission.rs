@@ -1,9 +1,10 @@
-use agent_client_protocol::schema::v1::ContentBlock;
+use crate::content::Content;
+use agent_client_protocol::schema::v1 as acp;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Submission {
-    pub input: Vec<ContentBlock>,
-    pub attachments: Vec<ContentBlock>,
+    pub input: Vec<Content>,
+    pub attachments: Vec<Content>,
 }
 
 impl Submission {
@@ -19,18 +20,18 @@ impl Submission {
         self.input
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
+                Content::Text(text) => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    pub(crate) fn assemble(&self) -> Vec<ContentBlock> {
+    pub(crate) fn assemble(&self) -> Vec<acp::ContentBlock> {
         self.input
             .iter()
             .chain(self.attachments.iter())
-            .cloned()
+            .map(Content::to_acp)
             .collect()
     }
 }
@@ -45,6 +46,6 @@ mod tests {
         assert_eq!(submission.input.len(), 1);
         assert!(submission.attachments.is_empty());
         assert_eq!(submission.input_text(), "keep me");
-        assert_eq!(submission.assemble(), submission.input);
+        assert_eq!(submission.assemble(), vec![crate::Content::Text("keep me".into()).to_acp()]);
     }
 }
