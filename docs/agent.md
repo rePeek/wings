@@ -118,7 +118,7 @@ agent are ignored like the application's; they are run with `GOOSE_PATH_ROOT`
 
 The agent crate keeps three things apart that used to blur together:
 
-- **release** — the last `Agent` handle is dropped, and the runtime frees the
+- **release** — no `Agent` or `Turn` handle remains, so the runtime frees the
   object, its pending requests and its permission dialogs.
 - **close** — `session/close`, sent on release when the agent advertises it.
 - **delete** — removing stored history. Never done here; it is Goose's file.
@@ -130,10 +130,14 @@ is being fetched.
 
 The model is a transaction, verified against what the agent reports after each
 step, and re-run when a disconnected agent resumes. The prompt is only sent once
-the reported options match what was asked for, and a rejection is published in the
-snapshot (`rejection()`, `rejections()`) instead of being a broadcast event a slow
-subscriber could miss. `TurnFinished(TurnOutcome)` reports how a turn ended, and
-`completed_turns()` makes that visible to a subscriber that had to `Resync`.
+the reported options match what was asked for. A rejection is retained in the
+snapshot for restoring a draft even after `Resync`.
+
+Use `agent.submit(submission).await?.result().await?` to wait for a specific
+turn without subscribing. That wait yields an outcome, not per-turn output.
+Retry only when appropriate: `Rejected` returns a definitely unsent submission;
+`Interrupted` leaves its execution unknown. Dropping a `Turn` does not send a
+cancel request.
 
 The transcript is shared, not copied: `AgentSnapshot::messages()` hands out the
 `Arc` the agent published, so a streamed chunk costs one message view update on

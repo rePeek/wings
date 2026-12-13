@@ -102,13 +102,8 @@ let client = AgentClient::start_with(Launch::default())?;
 let model = client.providers().load_default_model().await?;
 let agent = client.create(model).await?;
 
-let mut events = agent.subscribe();
-agent.prompt(Prompt::text("hello")).await?;
-while let Some(event) = events.recv().await {
-    if let AgentEvent::TurnFinished(outcome) = event {
-        break;
-    }
-}
+let turn = agent.submit(Submission::text("hello")).await?;
+let outcome = turn.result().await?;
 client.shutdown().await?;
 ```
 
@@ -162,24 +157,31 @@ event already sees the state it belongs to.
 
 `subscribe()` is the change notification: `TranscriptChanged` names the one
 message that changed, `StatusChanged` reports the new state, and
-`TurnFinished(TurnOutcome)` ends a turn with its outcome. That stream may drop — a
+`TurnFinished(TurnOutcome)` reports a terminal outcome. That stream may drop — a
 subscriber that falls behind receives `AgentEvent::Resync` and re-reads the
-snapshot — so the results that must not be lost live in the snapshot instead:
-`rejection()` returns a prompt that never reached the agent (and `rejections()`
-says whether it is new), while `completed_turns()` and `outcome()` say how the
-last turn ended.
+snapshot. `rejection()` and `rejections()` support draft recovery, while
+`completed_turns()` and `outcome()` describe the most recent settlement.
+
+`submit()` returns a `Turn` when it accepts a submission. Its `result()` does not
+depend on the snapshot or event stream. `Rejected` carries the original
+submission and means its prompt was definitely not sent. `Interrupted` means
+the execution result is unknown; callers should not retry it automatically.
+The snapshot is the agent's current view, not output owned by a particular turn.
 
 ### Release, close, delete
 
-The three are kept apart. **Release** is dropping the last `Agent` handle: the
-runtime frees the object, drops its pending requests and permission dialogs, and
+The three are kept apart. **Release** happens once no `Agent` or `Turn` handle
+keeps the agent alive. The runtime frees it, drops its permission dialogs, and
 forgets its session id. **Close** is the backend side of that, sent as
 `session/close` when the agent advertises it; an agent that cannot close sessions
 simply forgets the one it had. **Delete** removes the stored history, which is
 Goose's file, not ours — the crate never does it.
 
-The runtime itself lives until `shutdown()`, or until the last `AgentClient` is
-dropped, which asks the runtime to stop and lets the thread finish on its own.
+The runtime lives until `shutdown()` or until the last `AgentClient` is dropped.
+Shutdown consumes queued responses without sending follow-up requests, then
+settles remaining turns and clears permissions. Without an execution timeout,
+a live backend which sends no terminal response can still require cancellation
+confirmed by the backend, disconnect, or shutdown.
 ## GPUI on top
 
 The application bridges the two without letting either into the other:

@@ -5,7 +5,7 @@
 //!     cargo run -p wings-agent --example chat -- "hello"
 //! ```
 
-use wings_agent::{AgentClient, AgentEvent, Launch, ModelConfig, Submission};
+use wings_agent::{AgentClient, Launch, ModelConfig, Submission, TurnOutcome};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,21 +26,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         working_dir: std::env::current_dir().ok(),
     })?;
     let agent = client.create(model).await?;
-    let mut events = agent.subscribe();
-
-    agent.submit(Submission::text(text)).await?;
-    while let Some(event) = events.recv().await {
-        match event {
-            AgentEvent::TurnFinished(_) => break,
-            AgentEvent::Resync => {
-                // Events were lost; the snapshot still tells whether the turn is over.
-                if agent.status() == wings_agent::AgentStatus::Idle {
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
+    let turn = agent.submit(Submission::text(text)).await?;
+    let outcome = turn.result().await?;
 
     // What the turn produced, as the agent published it.
     let snapshot = agent.snapshot();
@@ -51,9 +38,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!("{role}: {}", message.text());
     }
-    if let Some(rejection) = snapshot.rejection() {
-        eprintln!("the submission never left: {}", rejection.error);
-        eprintln!("it is still yours: {}", rejection.submission.input_text());
+    match outcome {
+        TurnOutcome::Rejected(rejection) => {
+            eprintln!("the submission never left: {}", rejection.error);
+            eprintln!("it is still yours: {}", rejection.submission.input_text());
+        }
+        TurnOutcome::Failed(error) => eprintln!("the prompt failed: {error}"),
+        TurnOutcome::Interrupted => eprintln!("the turn was interrupted; the result is unknown"),
+        TurnOutcome::Completed | TurnOutcome::Cancelled => {}
     }
 
     client.shutdown().await?;

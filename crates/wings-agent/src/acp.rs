@@ -12,7 +12,7 @@ use agent_client_protocol::{
     JsonRpcResponse, UntypedMessage,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 // ---------------------------------------------------------------------------
 // Provider catalog types, shared with Goose's extension methods.
@@ -140,8 +140,7 @@ impl PermissionId {
     }
 }
 
-/// Identifies one prompt turn. Turns are numbered per connection, not per session:
-/// a session entity can be reused or rebuilt, and a turn id must never repeat.
+/// Identifies one accepted submission, independently of the session and connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TurnId(u64);
 
@@ -465,6 +464,7 @@ pub(crate) struct Connection {
     caps: AgentCapabilities,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    task_ended: watch::Receiver<()>,
 }
 
 impl Connection {
@@ -483,12 +483,15 @@ impl Connection {
     ) -> Result<Self, String> {
         let (ready, mut ready_rx) = oneshot::channel();
         let (stop, stop_rx) = oneshot::channel::<()>();
+        let (task_running, task_ended) = watch::channel(());
 
         let session_mail = mail.clone();
         let permission_mail = mail.clone();
         let device_mail = mail;
 
         let mut task = tokio::spawn(async move {
+            // Drop wakes the runtime even if the SDK exits without clean EOF.
+            let _running = task_running;
             Client
                 .builder()
                 .on_receive_notification(
@@ -571,6 +574,7 @@ impl Connection {
             caps,
             stop: Some(stop),
             task: Some(task),
+            task_ended,
         })
     }
 
@@ -595,6 +599,7 @@ impl Connection {
     pub(crate) fn closing(&self) -> Closing {
         Closing {
             to: self.to.clone(),
+            task_ended: self.task_ended.clone(),
         }
     }
 
@@ -616,12 +621,16 @@ async fn stopped(task: &mut tokio::task::JoinHandle<Result<(), Error>>) -> Strin
 
 pub(crate) struct Closing {
     to: ConnectionTo<Agent>,
+    task_ended: watch::Receiver<()>,
 }
 
 impl Closing {
     /// The agent exited or the pipe closed.
-    pub(crate) async fn wait(self) {
-        self.to.incoming_closed().await;
+    pub(crate) async fn wait(mut self) {
+        tokio::select! {
+            _ = self.to.incoming_closed() => {},
+            _ = self.task_ended.changed() => {},
+        }
     }
 }
 

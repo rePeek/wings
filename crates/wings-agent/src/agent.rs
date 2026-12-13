@@ -12,8 +12,8 @@
 //!
 //! Three things are kept apart on purpose:
 //!
-//! - **release**: the last [`Agent`] handle is dropped, and the runtime frees the
-//!   object (and asks Goose to close the session if it can).
+//! - **release**: the last [`Agent`] or [`Turn`] handle is dropped, and the runtime
+//!   frees the object (and asks Goose to close the session if it can).
 //! - **close**: the backend session ends, which the ACP agent does on release
 //!   when it advertises `session/close`.
 //! - **delete**: the stored session is removed. The crate never does this; it is
@@ -31,7 +31,7 @@ use agent_client_protocol::schema::v1::{
 };
 use std::fmt;
 use std::sync::{Arc, Weak};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 /// An application's own identity for an agent object. It is created with the
 /// object, not by Goose, so an agent can exist before any session does.
@@ -116,20 +116,23 @@ pub enum TurnOutcome {
     Completed,
     /// The agent confirmed it stopped, so the last message may be a partial answer.
     Cancelled,
+    /// The prompt was definitely not sent. The original submission can be retried.
+    Rejected(SubmissionRejection),
     /// The agent reported that the turn failed.
     Failed(AgentError),
-    /// The connection dropped mid-turn: Goose may have finished it or not. A
-    /// caller waiting for an answer gets this instead of waiting forever.
+    /// The prompt may have reached the backend, but no terminal response is
+    /// known. Do not retry automatically.
     Interrupted,
 }
 
 impl TurnOutcome {
     pub fn is_failure(&self) -> bool {
-        matches!(self, Self::Failed(_))
+        matches!(self, Self::Rejected(_) | Self::Failed(_))
     }
 
     pub fn error(&self) -> Option<&AgentError> {
         match self {
+            Self::Rejected(rejection) => Some(&rejection.error),
             Self::Failed(error) => Some(error),
             _ => None,
         }
@@ -145,9 +148,9 @@ impl TurnOutcome {
 ///
 /// This is the *change notification* channel, and it may drop: a subscriber that
 /// falls behind receives [`AgentEvent::Resync`] and recovers from the snapshot.
-/// Results that must not be lost live in the snapshot instead, which is replaced
-/// and never lagged: [`AgentSnapshot::rejection`] returns a prompt that never
-/// left, and [`AgentSnapshot::outcome`] says how the last turn ended.
+/// [`AgentSnapshot::rejection`] supports draft recovery, and
+/// [`AgentSnapshot::outcome`] describes the most recent turn. For a particular
+/// submission's outcome, await [`Turn::result`] instead of relying on events.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
     TranscriptChanged(TranscriptChange),
@@ -279,8 +282,42 @@ impl AgentEventReceiver {
     }
 }
 
-/// A cloneable handle to one agent. Cloning it shares the same agent, and the
-/// runtime frees the agent when the last clone is dropped.
+/// One accepted submission. Keeping this handle keeps the agent alive; dropping
+/// it does not request cancellation.
+pub struct Turn {
+    id: TurnId,
+    outcome: oneshot::Receiver<TurnOutcome>,
+    _lifetime: Arc<Lifetime>,
+}
+
+impl Turn {
+    pub fn id(&self) -> TurnId {
+        self.id
+    }
+
+    /// Waits for this submission's terminal outcome, after the agent publishes
+    /// its snapshot and events. An error means the runtime could not deliver an
+    /// outcome, not that the prompt can safely be retried.
+    pub async fn result(self) -> Result<TurnOutcome, AgentError> {
+        let Self {
+            outcome, _lifetime, ..
+        } = self;
+        outcome
+            .await
+            .map_err(|_| AgentError::new("the agent runtime did not deliver the turn outcome"))
+    }
+}
+
+impl fmt::Debug for Turn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Turn")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A cloneable handle to one agent. The runtime frees the agent when it has
+/// neither agent nor turn handles left.
 #[derive(Clone)]
 pub struct Agent {
     id: AgentId,
@@ -307,24 +344,25 @@ impl Agent {
         self.snapshot.borrow().session_id.clone()
     }
 
-    /// Submits a turn. `Ok` means the agent took it: it has reached Goose, or it
-    /// is held until the session exists and the model is applied.
-    ///
-    /// `Err` is an *immediate* refusal — the agent is busy, or the connection
-    /// could not be made — and the submission has been consumed, so a caller
-    /// must keep its own copy. A *delayed* refusal (the session could not be
-    /// made or the model could not be applied) is reported through
-    /// [`AgentSnapshot::rejection`], which returns the whole submission.
-    pub async fn submit(&self, submission: Submission) -> Result<(), AgentError> {
+    /// Accepts a submission and returns its turn without waiting for execution.
+    /// An immediate error means it was not accepted; keep a copy if needed.
+    /// An accepted submission that could not be sent ends as
+    /// [`TurnOutcome::Rejected`], which carries the original submission.
+    pub async fn submit(&self, submission: Submission) -> Result<Turn, AgentError> {
         let id = self.id;
-        crate::client::ask(&self.lifetime().commands, move |reply| {
+        let (turn, outcome) = crate::client::ask(&self.lifetime().commands, move |reply| {
             ClientCommand::Submit {
                 agent: id,
                 submission,
                 reply,
             }
         })
-        .await
+        .await?;
+        Ok(Turn {
+            id: turn,
+            outcome,
+            _lifetime: self._lifetime.clone(),
+        })
     }
 
     /// Stops the running turn and drops this agent's permission requests.
@@ -449,17 +487,14 @@ pub(crate) enum Request {
     },
 }
 
-/// A transition's outputs: what to publish, what to send, and the prompt that has
-/// to go back to the caller.
+/// A transition's outputs: what to publish, what to send, and any settled turn.
 #[derive(Debug, Default)]
 pub(crate) struct Transition {
     pub(crate) events: Vec<AgentEvent>,
     /// The request to send, if this transition has one. A transition never has
     /// more than one: they happen one at a time by construction.
     pub(crate) request: Option<Request>,
-    /// A prompt that never left, and why. Published in the snapshot, so the
-    /// caller keeps the text even if it misses the event stream.
-    pub(crate) rejection: Option<SubmissionRejection>,
+    settlement: Option<(oneshot::Sender<TurnOutcome>, TurnOutcome)>,
 }
 
 impl Transition {
@@ -473,18 +508,14 @@ impl Transition {
         self
     }
 
-    fn reject(mut self, submission: Submission, error: AgentError) -> Self {
-        self.rejection = Some(SubmissionRejection { submission, error });
-        self
-    }
-
     pub(crate) fn merge(&mut self, other: Transition) {
         self.events.extend(other.events);
         if other.request.is_some() {
             self.request = other.request;
         }
-        if other.rejection.is_some() {
-            self.rejection = other.rejection;
+        if other.settlement.is_some() {
+            debug_assert!(self.settlement.is_none());
+            self.settlement = other.settlement;
         }
     }
 }
@@ -528,6 +559,14 @@ fn steps(model: &ModelConfig) -> Vec<Step> {
     steps
 }
 
+struct ActiveTurn {
+    id: TurnId,
+    result: oneshot::Sender<TurnOutcome>,
+    /// Kept until the prompt is handed to the SDK. Only then can delivery
+    /// become ambiguous; until then we can safely return the submission.
+    unsent: Option<Submission>,
+}
+
 /// Everything the runtime needs to move one agent forward.
 pub(crate) struct AgentState {
     id: AgentId,
@@ -540,9 +579,7 @@ pub(crate) struct AgentState {
     session_id: Option<SessionId>,
     transcript: Transcript,
     status: AgentStatus,
-    active_turn: Option<TurnId>,
-    /// A prompt this agent accepted but has not handed to Goose yet.
-    pending_submission: Option<Submission>,
+    active_turn: Option<ActiveTurn>,
     /// The model configuration steps still to apply before this agent may prompt.
     pending_config: Vec<Step>,
     /// What the agent reports it offers, shared with readers of the snapshot.
@@ -552,9 +589,6 @@ pub(crate) struct AgentState {
     /// Set when the model this agent was created on could not be applied. Later
     /// prompts are refused rather than run on a model nobody asked for.
     model_refused: Option<AgentError>,
-    /// A prompt handed to the runtime whose send has not succeeded yet, so a
-    /// failure can still give it back.
-    in_flight_submission: Option<Submission>,
     rejection: Option<SubmissionRejection>,
     rejections: u64,
     completed_turns: u64,
@@ -572,13 +606,11 @@ impl AgentState {
             transcript: Transcript::new(),
             status: AgentStatus::Ready,
             active_turn: None,
-            pending_submission: None,
             pending_config: Vec::new(),
             config_options: Arc::default(),
             available_commands: Arc::default(),
             error: None,
             model_refused: None,
-            in_flight_submission: None,
             rejection: None,
             rejections: 0,
             completed_turns: 0,
@@ -623,7 +655,10 @@ impl AgentState {
     }
 
     /// Submits a turn, creating or resuming the session first if needed.
-    pub(crate) fn submit(&mut self, submission: Submission) -> Result<Transition, AgentError> {
+    pub(crate) fn submit(
+        &mut self,
+        submission: Submission,
+    ) -> Result<(TurnId, oneshot::Receiver<TurnOutcome>, Transition), AgentError> {
         // A submission is not run on a model nobody asked for.
         if let Some(error) = &self.model_refused {
             return Err(error.clone());
@@ -643,13 +678,27 @@ impl AgentState {
                 _ => "the agent is busy",
             }));
         }
-        match self.session_id.clone() {
-            // A session that lost its connection is loaded again rather than
-            // replaced: Goose may already have run part of the lost turn.
-            Some(_) if self.status == AgentStatus::Disconnected => self.request_load(submission),
-            Some(session) => Ok(self.deliver(session, submission)),
-            None => self.request_new(submission),
-        }
+        debug_assert!(self.active_turn.is_none());
+        let turn = TurnId::next();
+        let (result, outcome) = oneshot::channel();
+        self.active_turn = Some(ActiveTurn {
+            id: turn,
+            result,
+            unsent: Some(submission),
+        });
+        let transition = match self.session_id.clone() {
+            // A lost session is loaded again: Goose may already have run part of a turn.
+            Some(session) if self.status == AgentStatus::Disconnected => self
+                .status_transition(AgentStatus::Loading)
+                .request(Request::LoadSession { session }),
+            Some(session) => self.deliver(session),
+            None => {
+                let provider = self.requested.provider().map(str::to_owned);
+                self.status_transition(AgentStatus::Creating)
+                    .request(Request::CreateSession { provider })
+            }
+        };
+        Ok((turn, outcome, transition))
     }
 
     /// Goose confirmed a new session: this agent can answer from now on.
@@ -665,7 +714,6 @@ impl AgentState {
         self.session_id = Some(id);
         self.replace_options(config_options);
         self.error = None;
-        self.active_turn = None;
         self.model_refused = None;
         self.pending_config = steps(&self.requested);
         transition.merge(self.status_transition(AgentStatus::Idle));
@@ -686,7 +734,6 @@ impl AgentState {
         self.transcript = transcript;
         self.replace_options(config_options);
         self.error = None;
-        self.active_turn = None;
         self.pending_config = if self.applied() {
             Vec::new()
         } else {
@@ -877,40 +924,27 @@ impl AgentState {
             AgentStatus::Ready
         };
         let mut transition = self.status_transition(status);
-        if let Some(submission) = self.pending_submission.take() {
-            transition.merge(self.rejection(submission, error));
-        }
+        transition.merge(self.reject_unsent(error));
         transition
     }
 
-    /// The connection is gone: the transcript stays readable, but nothing can be
-    /// approved or answered. A submission that was never delivered goes back; the
-    /// model is applied again on the session that replaces this one.
+    /// The transcript stays readable, but nothing can be approved or answered.
+    /// A submission that never left is returned; otherwise the result is unknown.
     pub(crate) fn disconnect(&mut self, error: Option<AgentError>) -> Transition {
-        let running = self.active_turn.is_some();
-        if self.status.is_busy() {
-            self.error = Some(AgentError::new(
-                "the connection dropped; the answer is unknown",
-            ));
-        } else if let Some(error) = error {
-            self.error = Some(error);
-        }
         self.pending_config.clear();
         self.model_refused = None;
-        self.active_turn = None;
-        self.in_flight_submission = None;
         let mut transition = self.status_transition(AgentStatus::Disconnected);
-        // A turn that was running when the connection went away still ends:
-        // nobody can tell whether Goose finished it, so it is `Interrupted`
-        // rather than left open for a caller to wait on forever.
-        if running {
-            self.completed_turns += 1;
-            self.outcome = Some(TurnOutcome::Interrupted);
-            transition = transition.event(AgentEvent::TurnFinished(TurnOutcome::Interrupted));
-        }
-        if let Some(submission) = self.pending_submission.take() {
-            let error = AgentError::new("the connection dropped; the submission was not sent");
-            transition.merge(self.rejection(submission, error));
+        if let Some(active) = &self.active_turn {
+            let reason = error.unwrap_or_else(|| AgentError::new("the connection dropped"));
+            let settlement = if active.unsent.is_some() {
+                self.reject_unsent(reason)
+            } else {
+                self.error = Some(AgentError::new(format!("{reason}; the answer is unknown")));
+                self.settle(TurnOutcome::Interrupted)
+            };
+            transition.merge(settlement);
+        } else if let Some(error) = error {
+            self.error = Some(error);
         }
         transition
     }
@@ -967,10 +1001,9 @@ impl AgentState {
         turn: TurnId,
         result: Result<PromptResponse, Error>,
     ) -> Transition {
-        if self.active_turn != Some(turn) {
+        if self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
             return Transition::default();
         }
-        self.active_turn = None;
         let mut transition = Transition::default();
         let outcome = match result {
             Err(error) => {
@@ -990,60 +1023,46 @@ impl AgentState {
             }
             Ok(_) => TurnOutcome::Completed,
         };
-        self.completed_turns += 1;
-        self.outcome = Some(outcome.clone());
-        transition = transition.event(AgentEvent::TurnFinished(outcome));
         transition.merge(self.status_transition(AgentStatus::Idle));
+        transition.merge(self.settle(outcome));
         transition
     }
 
     /// A turn whose transport went away: Goose may have finished it or not, so
     /// the outcome says the result is unknown instead of leaving the turn open.
     pub(crate) fn interrupt(&mut self, turn: TurnId) -> Transition {
-        if self.active_turn != Some(turn) {
+        if self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
             return Transition::default();
         }
-        self.active_turn = None;
-        self.in_flight_submission = None;
-        self.error = Some(AgentError::new(
-            "the connection dropped; the answer is unknown",
-        ));
-        self.completed_turns += 1;
-        self.outcome = Some(TurnOutcome::Interrupted);
-        let mut transition =
-            Transition::default().event(AgentEvent::TurnFinished(TurnOutcome::Interrupted));
-        transition.merge(self.status_transition(AgentStatus::Disconnected));
-        transition
+        self.disconnect(None)
     }
 
-    /// The runtime could not send what this state asked for, so the prompt never
-    /// left and the caller keeps it.
+    /// Dispatch failed without handing a new prompt to the SDK. If a cancel
+    /// couldn't be sent, keep waiting: the prompt response may already be queued.
     pub(crate) fn send_failed(&mut self, request: &Request, error: AgentError) -> Transition {
         match request {
-            Request::Prompt { .. } => {
-                self.error = Some(error.clone());
-                let submission = self.in_flight_submission.take();
-                let mut transition = self.status_transition(AgentStatus::Disconnected);
-                if let Some(submission) = submission {
-                    transition.merge(self.rejection(submission, error));
-                }
-                transition
-            }
-            Request::CreateSession { .. } | Request::LoadSession { .. } => self.refuse(error),
-            Request::SetConfigOption { .. } | Request::Cancel { .. } => {
+            Request::Cancel { .. } => {
                 self.error = Some(error);
-                self.pending_config.clear();
-                self.status_transition(AgentStatus::Disconnected)
+                self.status_transition(AgentStatus::Executing)
             }
+            _ => self.disconnect(Some(error)),
         }
     }
 
-    /// The runtime sent what this state asked for, so a submission is now part of
+    /// The runtime handed the prompt to the SDK. Keep it in the transcript, but
+    /// never offer it for automatic recovery from this point on.
     pub(crate) fn request_sent(&mut self, request: &Request) -> Transition {
-        let Request::Prompt { content, .. } = request else {
+        let Request::Prompt { turn, content, .. } = request else {
             return Transition::default();
         };
-        let Some(submission) = self.in_flight_submission.take() else {
+        let Some(active) = self
+            .active_turn
+            .as_mut()
+            .filter(|active| active.id == *turn)
+        else {
+            return Transition::default();
+        };
+        let Some(submission) = active.unsent.take() else {
             return Transition::default();
         };
         let change = self.transcript.push_submission(submission, content);
@@ -1061,50 +1080,28 @@ impl AgentState {
         Transition::default().event(AgentEvent::StatusChanged(status))
     }
 
-    /// Assembles input and attachments once and marks the submission in flight.
-    fn deliver(&mut self, session: SessionId, submission: Submission) -> Transition {
-        let turn = TurnId::next();
-        self.active_turn = Some(turn);
-        self.error = None;
-        let content = submission.assemble();
-        self.in_flight_submission = Some(submission);
-        let mut transition = Transition::default().request(Request::Prompt {
+    /// Assembles input and attachments once, without losing the unsent draft.
+    fn deliver(&mut self, session: SessionId) -> Transition {
+        let Some(active) = &self.active_turn else {
+            return Transition::default();
+        };
+        let Some(submission) = &active.unsent else {
+            return Transition::default();
+        };
+        let request = Request::Prompt {
             session,
-            turn,
-            content,
-        });
-        transition.merge(self.status_transition(AgentStatus::Executing));
-        transition
+            turn: active.id,
+            content: submission.assemble(),
+        };
+        self.error = None;
+        self.status_transition(AgentStatus::Executing)
+            .request(request)
     }
 
-    /// Sends what was held while the session did not exist yet.
     fn flush(&mut self) -> Transition {
-        let Some(submission) = self.pending_submission.take() else {
-            return Transition::default();
-        };
-        let Some(session) = self.session_id.clone() else {
-            self.pending_submission = Some(submission);
-            return Transition::default();
-        };
-        self.deliver(session, submission)
-    }
-
-    fn request_new(&mut self, submission: Submission) -> Result<Transition, AgentError> {
-        self.pending_submission = Some(submission);
-        let provider = self.requested.provider().map(str::to_owned);
-        let mut transition = self.status_transition(AgentStatus::Creating);
-        transition = transition.request(Request::CreateSession { provider });
-        Ok(transition)
-    }
-
-    fn request_load(&mut self, submission: Submission) -> Result<Transition, AgentError> {
-        let Some(session) = self.session_id.clone() else {
-            return Err(AgentError::new("the agent has no session to resume"));
-        };
-        self.pending_submission = Some(submission);
-        let mut transition = self.status_transition(AgentStatus::Loading);
-        transition = transition.request(Request::LoadSession { session });
-        Ok(transition)
+        self.session_id
+            .clone()
+            .map_or_else(Transition::default, |session| self.deliver(session))
     }
 
     /// Loads this agent's stored session again, keeping any submission it holds.
@@ -1125,17 +1122,6 @@ impl AgentState {
         transition
     }
 
-    /// Reports a prompt that never left and leaves the agent able to retry.
-    fn refuse(&mut self, error: AgentError) -> Transition {
-        self.error = Some(error.clone());
-        self.pending_config.clear();
-        let mut transition = self.status_transition(AgentStatus::Disconnected);
-        if let Some(submission) = self.pending_submission.take() {
-            transition.merge(self.rejection(submission, error));
-        }
-        transition
-    }
-
     /// The model could not be applied: the held submission goes back and later
     /// submissions are refused until someone chooses a working model.
     fn refuse_model(&mut self, error: AgentError) -> Transition {
@@ -1143,20 +1129,40 @@ impl AgentState {
         self.model_refused = Some(error.clone());
         self.error = Some(error.clone());
         let mut transition = self.status_transition(AgentStatus::Idle);
-        if let Some(submission) = self.pending_submission.take() {
-            transition.merge(self.rejection(submission, error));
-        }
+        transition.merge(self.reject_unsent(error));
         transition
     }
 
-    /// Records a prompt that never left, so a reader of the snapshot keeps it.
-    fn rejection(&mut self, submission: Submission, error: AgentError) -> Transition {
-        self.rejection = Some(SubmissionRejection {
-            submission: submission.clone(),
-            error: error.clone(),
-        });
-        self.rejections += 1;
-        Transition::default().reject(submission, error)
+    fn reject_unsent(&mut self, error: AgentError) -> Transition {
+        let Some(submission) = self
+            .active_turn
+            .as_mut()
+            .and_then(|turn| turn.unsent.take())
+        else {
+            return Transition::default();
+        };
+        self.error = Some(error.clone());
+        self.settle(TurnOutcome::Rejected(SubmissionRejection {
+            submission,
+            error,
+        }))
+    }
+
+    /// Taking the active turn makes settlement single-use, even if the runtime
+    /// sees a late response or another transport failure.
+    fn settle(&mut self, outcome: TurnOutcome) -> Transition {
+        let Some(active) = self.active_turn.take() else {
+            return Transition::default();
+        };
+        if let TurnOutcome::Rejected(rejection) = &outcome {
+            self.rejections += 1;
+            self.rejection = Some(rejection.clone());
+        }
+        self.completed_turns += 1;
+        self.outcome = Some(outcome.clone());
+        let mut transition = Transition::default().event(AgentEvent::TurnFinished(outcome.clone()));
+        transition.settlement = Some((active.result, outcome));
+        transition
     }
 
     /// Keeps the options and the composer's shape of them together.
@@ -1247,17 +1253,20 @@ impl AgentEntry {
     /// Publishes what a transition produced: the state first, then the events, so
     /// a subscriber that reacts to an event already reads the state it describes.
     /// The request is sent by the runtime.
-    pub(crate) fn publish(&self, transition: &Transition) {
+    pub(crate) fn publish(&self, transition: Transition) {
         self.snapshot.send_replace(self.state.snapshot());
-        for event in &transition.events {
-            let _ = self.events.send(event.clone());
+        for event in transition.events {
+            let _ = self.events.send(event);
+        }
+        if let Some((result, outcome)) = transition.settlement {
+            let _ = result.send(outcome);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::{AgentEvent, AgentStatus};
+    use crate::agent::{AgentEvent, AgentStatus, Turn, TurnOutcome};
     use crate::model::ModelConfig;
     use crate::submission::Submission;
     use crate::testing::{
@@ -1266,6 +1275,13 @@ mod tests {
     use agent_client_protocol::schema::v1::{
         PromptResponse, SessionConfigOptionValue, SessionId, StopReason,
     };
+
+    pub(super) async fn turn_result(turn: Turn) -> TurnOutcome {
+        tokio::time::timeout(std::time::Duration::from_secs(5), turn.result())
+            .await
+            .expect("the turn settled")
+            .expect("the runtime delivered the outcome")
+    }
 
     fn rejected(agent: &crate::Agent) -> Option<(String, String)> {
         let snapshot = agent.snapshot();
@@ -1391,7 +1407,7 @@ mod tests {
     async fn cancelling_stops_the_turn_once() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        agents.prompt(&agent, "hello").await;
+        let turn = agent.submit(Submission::text("hello")).await.unwrap();
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
 
         agent.cancel().await.expect("cancel is accepted");
@@ -1401,6 +1417,13 @@ mod tests {
         // A second cancel is not sent: the agent has not answered the first.
         assert!(agent.cancel().await.is_err());
         assert!(agents.commands().try_recv().is_err());
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Finished {
+                id: SessionId::new("one"),
+                result: Ok(PromptResponse::new(StopReason::Cancelled)),
+            }))
+            .await;
+        assert_eq!(turn_result(turn).await, TurnOutcome::Cancelled);
     }
 
     #[tokio::test]
@@ -1597,7 +1620,7 @@ mod tests {
         let agents = TestClient::start();
         let agent = agents.create_with(model("openai", "gpt-5", None)).await;
         let _events = agents.record(&agent);
-        agents.prompt(&agent, "keep me").await;
+        let turn = agent.submit(Submission::text("keep me")).await.unwrap();
         let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
@@ -1621,7 +1644,11 @@ mod tests {
                 message: "no such model".into(),
             }))
             .await;
-        agents.wait_status(&agent, AgentStatus::Idle).await;
+        let TurnOutcome::Rejected(rejection) = turn_result(turn).await else {
+            panic!("configuration failure must reject the turn");
+        };
+        assert!(rejection.error.message().contains("no such model"));
+        assert_eq!(agent.status(), AgentStatus::Idle);
         let (_, error) = rejected(&agent).expect("the prompt came back");
         assert!(error.contains("no such model"), "{error}");
         assert!(agent.submit(Submission::text("again")).await.is_err());
@@ -1681,8 +1708,9 @@ mod tests {
         let first = agents.create().await;
         let second = agents.create().await;
 
-        agents.prompt(&first, "for one").await;
-        agents.prompt(&second, "for two").await;
+        let first_turn = first.submit(Submission::text("for one")).await.unwrap();
+        let second_turn = second.submit(Submission::text("for two")).await.unwrap();
+        assert_ne!(first_turn.id(), second_turn.id());
         let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
@@ -1723,6 +1751,16 @@ mod tests {
             .await;
         assert_eq!(first.snapshot().messages().len(), 1);
         assert_eq!(second.snapshot().messages()[1].text(), "answer two");
+
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        assert_eq!(turn_result(first_turn).await, TurnOutcome::Completed);
+        assert_eq!(second.status(), AgentStatus::Executing);
+        agents.stream_then_finish(&[], Err(agent_client_protocol::Error::method_not_found()));
+        assert!(matches!(
+            turn_result(second_turn).await,
+            TurnOutcome::Failed(_)
+        ));
+        assert!(second.snapshot().rejection().is_none());
     }
 
     fn history(session: &str, text: &str) -> BackendEvent {
@@ -2020,34 +2058,38 @@ mod tests {
     async fn a_turns_chunks_arrive_before_the_response_that_ends_it() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let events = agents.record(&agent);
-        agents.prompt(&agent, "hello").await;
+        let mut events = agent.subscribe();
+        let turn = agent.submit(Submission::text("hello")).await.unwrap();
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
 
         agents.stream_then_finish(
             &["first ", "answer"],
             Ok(PromptResponse::new(StopReason::EndTurn)),
         );
-        agents.wait_status(&agent, AgentStatus::Idle).await;
+        assert_eq!(turn_result(turn).await, TurnOutcome::Completed);
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.status(), AgentStatus::Idle);
+        assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Completed));
 
         let messages = agent.snapshot().messages();
         assert_eq!(
             messages.last().map(|message| message.text()),
             Some("first answer".to_owned())
         );
-        let events = events.lock().expect("events");
-        let transcript = events
-            .iter()
-            .position(|event| matches!(event, AgentEvent::TranscriptChanged(_)))
-            .expect("the chunks were reported");
-        let finished = events
-            .iter()
-            .position(|event| matches!(event, AgentEvent::TurnFinished(_)))
-            .expect("the turn was reported");
-        assert!(
-            transcript < finished,
-            "the answer is in the transcript before the turn ends"
-        );
+        // No await on the event receiver: the terminal event must already be queued.
+        let mut changes = 0;
+        loop {
+            match events
+                .events
+                .try_recv()
+                .expect("events published before result")
+            {
+                AgentEvent::TranscriptChanged(_) => changes += 1,
+                AgentEvent::TurnFinished(TurnOutcome::Completed) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(changes, 3, "the prompt and both chunks precede completion");
     }
 
     /// A connection that drops mid-turn still ends the turn, as `Interrupted`,
@@ -2057,16 +2099,21 @@ mod tests {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
         let events = agents.record(&agent);
-        agents.prompt(&agent, "hello").await;
+        let turn = agent.submit(Submission::text("hello")).await.unwrap();
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
 
         agents
             .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
             .await;
+        assert_eq!(turn_result(turn).await, TurnOutcome::Interrupted);
         agents.wait_status(&agent, AgentStatus::Disconnected).await;
 
         let snapshot = agent.snapshot();
         assert_eq!(snapshot.completed_turns(), 1);
+        assert!(
+            snapshot.rejection().is_none(),
+            "an observed prompt is not safe to retry"
+        );
         assert!(
             snapshot
                 .outcome()
@@ -2076,6 +2123,62 @@ mod tests {
             event,
             AgentEvent::TurnFinished(crate::TurnOutcome::Interrupted)
         )));
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_its_agent_alive_while_awaiting_the_result() {
+        let agents = TestClient::start();
+        let agent = agents.create().await;
+        let turn = agent
+            .submit(Submission::text("keep running"))
+            .await
+            .unwrap();
+        drop(agent);
+        agents.create_request().await;
+        let session = SessionId::new("owned-by-turn");
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: session.clone(),
+                options: Vec::new(),
+            }))
+            .await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        assert_eq!(turn_result(turn).await, TurnOutcome::Completed);
+        assert_eq!(agents.next().await, Command::Close(session));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_not_dispatched_is_settled_once_even_if_the_connection_then_drops() {
+        use super::{AgentEntry, AgentError, AgentId};
+
+        let (commands, _) = async_channel::unbounded();
+        let (mut entry, agent) = AgentEntry::new(AgentId::new(1), ModelConfig::default(), commands);
+        let transition = entry.state.bind(SessionId::new("one"), Vec::new());
+        entry.publish(transition);
+        let submission = Submission::text("keep me");
+        let (turn, mut outcome, transition) = entry.state.submit(submission.clone()).unwrap();
+        let request = transition.request.unwrap();
+        let transition = entry
+            .state
+            .send_failed(&request, AgentError::new("could not dispatch"));
+        entry.publish(transition);
+        let transition = entry.state.disconnect(None);
+        entry.publish(transition);
+        let transition = entry
+            .state
+            .finish(turn, Ok(PromptResponse::new(StopReason::EndTurn)));
+        entry.publish(transition);
+
+        let TurnOutcome::Rejected(rejection) = outcome.try_recv().unwrap() else {
+            panic!("the original submission should be recovered");
+        };
+        assert_eq!(rejection.submission, submission);
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.completed_turns(), 1);
+        assert_eq!(snapshot.rejections(), 1);
+        assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Rejected(rejection)));
+        assert!(snapshot.messages().is_empty());
     }
 }
 
@@ -2255,7 +2358,7 @@ mod submission_tests {
             input: vec![block("my question")],
             attachments: vec![block("supporting material")],
         };
-        agent
+        let turn = agent
             .submit(submission.clone())
             .await
             .expect("accepted, then reported");
@@ -2266,13 +2369,11 @@ mod submission_tests {
                 message: "no provider".into(),
             }))
             .await;
-        agents.wait_status(&agent, AgentStatus::Ready).await;
-
-        let rejection = agent
-            .snapshot()
-            .rejection()
-            .cloned()
-            .expect("the submission came back");
+        let crate::TurnOutcome::Rejected(rejection) = super::tests::turn_result(turn).await else {
+            panic!("session creation failure must reject the turn");
+        };
+        assert_eq!(agent.status(), AgentStatus::Ready);
+        assert_eq!(agent.snapshot().rejection(), Some(&rejection));
         assert_eq!(rejection.submission.input_text(), "my question");
         assert_eq!(rejection.submission, submission);
     }

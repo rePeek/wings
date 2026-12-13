@@ -5,10 +5,10 @@
 //! lifecycle, the model configuration, the transcript, the provider catalog and
 //! the permission queue all live behind that handle.
 //!
-//! Nothing here knows about GPUI, windows or screens. Callers observe through
-//! channels: [`Agent::subscribe`] for execution events, [`Agent::snapshot`] for
-//! the current state, [`AgentClient::subscribe`] for session listings, and the
-//! provider and permission handles for those flows.
+//! Nothing here knows about GPUI, windows or screens. Each accepted submission
+//! returns a [`Turn`] for awaiting its outcome. Callers can independently observe
+//! execution through [`Agent::subscribe`] or [`Agent::watch`], and use
+//! [`AgentClient::subscribe`] for session listings.
 //!
 //! The wire protocol, the ACP connection and the request ids Goose assigns stay
 //! inside this crate.
@@ -22,10 +22,10 @@ mod provider;
 mod submission;
 mod transcript;
 
-pub use acp::{ConfigKey, Defaults, DeviceCode, Launch, PermissionId, Provider};
+pub use acp::{ConfigKey, Defaults, DeviceCode, Launch, PermissionId, Provider, TurnId};
 pub use agent::{
     Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus,
-    SubmissionRejection, TurnOutcome,
+    SubmissionRejection, Turn, TurnOutcome,
 };
 pub use client::{AgentClient, ClientEvent, ClientEventReceiver};
 pub use model::ModelConfig;

@@ -4,7 +4,7 @@
 
 use wings_agent::{
     Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, Message, ModelConfig,
-    Submission, TranscriptChange,
+    Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
 };
 
 #[test]
@@ -35,6 +35,9 @@ fn the_public_api_needs_no_runtime() {
     send::<AgentSnapshot>();
     send::<TranscriptChange>();
     send::<Message>();
+    send::<Turn>();
+    send::<TurnId>();
+    send::<TurnOutcome>();
 }
 
 /// The acceptance program: an agent, a model, a prompt, a turn — no window.
@@ -58,23 +61,16 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
         .create(ModelConfig::new(provider, model))
         .await
         .expect("an agent");
-    let mut events = agent.subscribe();
-
-    agent
+    let turn: Turn = agent
         .submit(Submission::text("Reply with the single word: pong"))
         .await
         .expect("the submission is accepted");
-
-    loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(120), events.recv())
-            .await
-            .expect("the turn should finish")
-            .expect("the agent is alive");
-        if let AgentEvent::TurnFinished(outcome) = event {
-            assert!(!outcome.is_failure(), "the turn failed: {outcome:?}");
-            break;
-        }
-    }
+    let _id: TurnId = turn.id();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
+        .await
+        .expect("the turn should finish")
+        .expect("the runtime delivered the outcome");
+    assert_eq!(outcome, TurnOutcome::Completed);
 
     let snapshot = agent.snapshot();
     assert_eq!(snapshot.status(), AgentStatus::Idle);

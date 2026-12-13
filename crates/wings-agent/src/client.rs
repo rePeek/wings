@@ -16,7 +16,9 @@
 //! until the client is shut down, or until the last [`AgentClient`] is dropped.
 
 use crate::acp::{Connection, PermissionId, TurnId};
-use crate::agent::{Agent, AgentEntry, AgentError, AgentId, Request, Transition};
+use crate::agent::{
+    Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnOutcome,
+};
 use crate::model::ModelConfig;
 use crate::permission::{PermissionQueue, Permissions};
 use crate::provider::Providers;
@@ -78,9 +80,7 @@ pub(crate) enum ClientCommand {
     Submit {
         agent: AgentId,
         submission: Submission,
-        /// Answered when the agent accepts the submission. A submission that
-        /// cannot be delivered comes back through the agent snapshot.
-        reply: oneshot::Sender<Result<(), AgentError>>,
+        reply: oneshot::Sender<Result<(TurnId, oneshot::Receiver<TurnOutcome>), AgentError>>,
     },
     Cancel {
         agent: AgentId,
@@ -452,11 +452,23 @@ pub(crate) struct AgentRuntime {
     dirs: HashMap<SessionId, PathBuf>,
     /// Both ends of the conversation with the agent, once something needs one.
     connection: Option<Connection>,
-    /// The live connection.s mailbox: one channel per connection, so a message
+    /// The live connection's mailbox: one channel per connection, so a message
     /// from a connection that was replaced cannot be read by the one after it.
     mail: Option<async_channel::Sender<Mail>>,
     inbox: Option<async_channel::Receiver<Mail>>,
     next_agent: u64,
+}
+
+enum DispatchError {
+    /// This dispatch did not hand a new prompt to the SDK.
+    NotSent(AgentError),
+    PromptUnobservable(AgentError),
+}
+
+impl From<AgentError> for DispatchError {
+    fn from(error: AgentError) -> Self {
+        Self::NotSent(error)
+    }
 }
 
 impl AgentRuntime {
@@ -475,7 +487,7 @@ impl AgentRuntime {
                 command = mailbox.recv() => match command {
                     Ok(command) => {
                         if !self.handle(command).await {
-                            break;
+                            return;
                         }
                     }
                     Err(_) => break,
@@ -490,20 +502,25 @@ impl AgentRuntime {
                     // the connection is lost. A turn answered just before the pipe
                     // closed is finished, not interrupted.
                     self.settle_connection().await;
-                    self.connection_lost(None).await;
+                    self.connection_lost(None, false);
                 }
             }
         }
 
-        if let Some(connection) = self.connection.take() {
-            connection.end().await;
-        }
+        self.shutdown().await;
+    }
+
+    async fn shutdown(&mut self) {
+        self.commands.close();
+        self.settle_connection().await;
+        self.connection_lost(None, true);
     }
 
     /// Returns false when the client should stop.
     async fn handle(&mut self, command: ClientCommand) -> bool {
         match command {
             ClientCommand::Shutdown { reply } => {
+                self.shutdown().await;
                 let _ = reply.send(());
                 return false;
             }
@@ -517,7 +534,7 @@ impl AgentRuntime {
             ClientCommand::ShowError { agent, message } => {
                 if let Some(entry) = self.agents.get_mut(&agent) {
                     let transition = entry.state.show_error(message);
-                    entry.publish(&transition);
+                    entry.publish(transition);
                 }
             }
             ClientCommand::ResolvePermission {
@@ -610,8 +627,8 @@ impl AgentRuntime {
                     return true;
                 };
                 match entry.state.submit(submission) {
-                    Ok(transition) => {
-                        let _ = reply.send(Ok(()));
+                    Ok((turn, outcome, transition)) => {
+                        let _ = reply.send(Ok((turn, outcome)));
                         self.advance(agent, transition).await;
                     }
                     Err(error) => {
@@ -687,7 +704,7 @@ impl AgentRuntime {
             }
             Err(error) => {
                 self.providers.on_failed(Some(error.clone()));
-                self.connection_lost(Some(AgentError::new(error))).await;
+                self.connection_lost(Some(AgentError::new(error)), false);
                 Err(AgentError::new("the agent could not be started"))
             }
         }
@@ -1012,56 +1029,36 @@ impl AgentRuntime {
     /// The connection is gone: every agent loses its turn, and a prompt that never
     /// left goes back to the business that sent it. Session ids stay, so the next
     /// prompt resumes the session it had.
-    async fn connection_lost(&mut self, failure: Option<AgentError>) {
-        // The channel belonged to the connection that is gone: a message still in
-        // it describes state nobody can act on any more.
+    fn connection_lost(&mut self, failure: Option<AgentError>, shutdown: bool) {
+        debug_assert!(self.connection.is_none());
         self.mail = None;
         self.inbox = None;
         self.creating = 0;
         self.early_commands.clear();
-        let live = self.connection.take();
-        if let Some(live) = live {
-            live.end().await;
-        }
+        self.loading.clear();
         if failure.is_none() {
             self.providers.on_disconnected();
         }
-        // Nothing can be approved over a connection that is gone.
         self.queue.clear();
-        let loading: Vec<_> = self.loading.drain().map(|(_, loading)| loading).collect();
 
-        let agents: Vec<_> = self.agents.keys().copied().collect();
-        for agent in agents {
-            let Some(entry) = self.agents.get_mut(&agent) else {
-                continue;
-            };
-            // An agent with no session has nothing to lose; one that was starting
-            // a session goes back to `Ready` with its prompt; anything else loses
-            // the connection and keeps its session id so the next prompt resumes it.
+        for entry in self.agents.values_mut() {
             let status = entry.state.snapshot().status();
-            let dropped = || {
-                failure
-                    .clone()
-                    .unwrap_or_else(|| AgentError::new("the connection dropped"))
+            let transition = if shutdown {
+                let reason =
+                    (!status.is_ready()).then(|| AgentError::new("the agent runtime shut down"));
+                entry.state.disconnect(reason)
+            } else {
+                match status {
+                    AgentStatus::Ready => continue,
+                    AgentStatus::Creating | AgentStatus::Loading => entry.state.abandon(
+                        failure
+                            .clone()
+                            .unwrap_or_else(|| AgentError::new("the connection dropped")),
+                    ),
+                    _ => entry.state.disconnect(failure.clone()),
+                }
             };
-            let transition = match status {
-                crate::agent::AgentStatus::Ready => continue,
-                crate::agent::AgentStatus::Creating => entry.state.abandon(dropped()),
-                _ => entry.state.disconnect(failure.clone()),
-            };
-            entry.publish(&transition);
-        }
-        for loading in loading {
-            let error = failure
-                .clone()
-                .unwrap_or_else(|| AgentError::new("the connection dropped"));
-            for agent in [loading.agent, loading.waiting].into_iter().flatten() {
-                let Some(entry) = self.agents.get_mut(&agent) else {
-                    continue;
-                };
-                let transition = entry.state.abandon(error.clone());
-                entry.publish(&transition);
-            }
+            entry.publish(transition);
         }
     }
 
@@ -1071,10 +1068,14 @@ impl AgentRuntime {
     /// transition — so this is a loop, not a queue.
     async fn advance(&mut self, agent: AgentId, mut transition: Transition) {
         loop {
+            let request = transition.request.take();
             if let Some(entry) = self.agents.get(&agent) {
-                entry.publish(&transition);
+                entry.publish(transition);
             }
-            let Some(request) = transition.request.take() else {
+            // Preserve the state and events in responses drained from a stopped
+            // connection, but don't dispatch follow-up requests. Teardown will
+            // settle any remaining turns once all queued responses are read.
+            let Some(request) = request.filter(|_| self.connection.is_some()) else {
                 return;
             };
             let result = self.perform(agent, &request);
@@ -1083,24 +1084,30 @@ impl AgentRuntime {
             };
             transition = match result {
                 Ok(()) => entry.state.request_sent(&request),
-                Err(error) => entry.state.send_failed(&request, error),
+                Err(DispatchError::NotSent(error)) => entry.state.send_failed(&request, error),
+                Err(DispatchError::PromptUnobservable(error)) => {
+                    let mut sent = entry.state.request_sent(&request);
+                    sent.merge(entry.state.disconnect(Some(error)));
+                    sent
+                }
             };
         }
     }
 
-    /// Sends one request over the connection, or reports why it could not be
-    /// sent. Handing the request to the SDK happens here, on the runtime task, so
-    /// it is on the wire before anything the same transition causes next — a
-    /// cancel cannot overtake the prompt it stops. Only waiting for the answer
-    /// happens elsewhere, through the SDK's ordered response callback.
-    fn perform(&mut self, agent: AgentId, request: &Request) -> Result<(), AgentError> {
+    /// Hands a request to the SDK here on the runtime task, so a cancel cannot
+    /// overtake its prompt. Only awaiting the result is delegated to the SDK's
+    /// ordered callback. Handing it off is not proof of delivery to the backend.
+    fn perform(&mut self, agent: AgentId, request: &Request) -> Result<(), DispatchError> {
         let Some(mail) = self.mail.clone() else {
-            return Err(AgentError::new("the connection is gone"));
+            return Err(AgentError::new("the connection is gone").into());
         };
         let Some(live) = self.connection.as_ref() else {
-            return Err(AgentError::new("the connection is gone"));
+            return Err(AgentError::new("the connection is gone").into());
         };
         let to = live.to().clone();
+        if to.is_incoming_closed() {
+            return Err(AgentError::new("the connection is gone").into());
+        }
         match request {
             Request::CreateSession { provider } => {
                 // One create per agent: a second prompt while the first session is
@@ -1110,7 +1117,7 @@ impl AgentRuntime {
                     .values()
                     .any(|loading| loading.agent == Some(agent))
                 {
-                    return Err(AgentError::new("the agent is starting a session"));
+                    return Err(AgentError::new("the agent is starting a session").into());
                 }
                 let request = NewSessionRequest::new(self.working_dir.clone())
                     .meta(crate::acp::session_meta(provider.as_deref()));
@@ -1156,10 +1163,11 @@ impl AgentRuntime {
                     }
                 });
                 if awaited.is_err() {
-                    // The request never went out, so nobody is waiting for history.
+                    // No load response can be observed on this connection.
                     self.loading.remove(&session);
                 }
-                awaited
+                awaited?;
+                Ok(())
             }
             Request::Prompt {
                 session,
@@ -1176,6 +1184,8 @@ impl AgentRuntime {
                         result,
                     }
                 })
+                // send_request may already have handed work to the peer.
+                .map_err(DispatchError::PromptUnobservable)
             }
             Request::SetConfigOption {
                 session,
@@ -1190,23 +1200,21 @@ impl AgentRuntime {
                     Some(sent),
                     mail.clone(),
                     move |result| Outcome::Options { session, result },
-                )
+                )?;
+                Ok(())
             }
-            Request::Cancel { session } => to
-                .send_notification(CancelNotification::new(session.clone()))
-                .map_err(AgentError::from_any),
+            Request::Cancel { session } => {
+                to.send_notification(CancelNotification::new(session.clone()))
+                    .map_err(AgentError::from_any)?;
+                Ok(())
+            }
         }
     }
 
     /// Registers the SDK's ordered response callback, which fills the same channel
     /// as the notifications. The callback acknowledges the response before the
     /// dispatch loop continues, so the outcome cannot overtake the chunks that
-    /// came before it.
-    /// Registers the SDK's ordered response callback, which fills the same channel
-    /// as the notifications. The callback acknowledges the response before the
-    /// dispatch loop continues, so the outcome cannot overtake the chunks that came
-    /// before it. A registration that fails means the connection is already gone,
-    /// and the caller is told so instead of being left waiting for an answer.
+    /// came before it. Registration failure does not prove non-delivery.
     fn await_outcome<Response: Send + 'static>(
         sent: Option<agent_client_protocol::SentRequest<Response>>,
         mail: async_channel::Sender<Mail>,
@@ -1298,5 +1306,114 @@ mod command_discovery_tests {
 
         agents.prompt(&agent, "hello").await;
         assert!(matches!(agents.next().await, Command::New { .. }));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::testing::{BackendEvent, Command, TestClient, fixtures};
+    use agent_client_protocol::schema::v1::StopReason;
+    use tokio::time::timeout;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn shutdown_settles_pending_turns_and_permissions() {
+        let agents = TestClient::start();
+        let sending = agents.open_session("running").await;
+        let sent = sending.submit(Submission::text("running")).await.unwrap();
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        let (permission, mut decision) = fixtures::permission("running");
+        agents
+            .feed(BackendEvent::Permission(Box::new(permission)))
+            .await;
+        decision.assert_pending();
+
+        let preparing = agents.create().await;
+        let submission = Submission::text("not sent");
+        let held = preparing.submit(submission.clone()).await.unwrap();
+        agents.create_request().await;
+
+        timeout(DEADLINE, agents.client().shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            timeout(DEADLINE, sent.result()).await.unwrap().unwrap(),
+            TurnOutcome::Interrupted
+        );
+        let TurnOutcome::Rejected(rejection) =
+            timeout(DEADLINE, held.result()).await.unwrap().unwrap()
+        else {
+            panic!("an unsent submission must be returned");
+        };
+        assert_eq!(rejection.submission, submission);
+        assert_eq!(sending.status(), AgentStatus::Disconnected);
+        assert_eq!(preparing.status(), AgentStatus::Disconnected);
+        assert!(sending.snapshot().rejection().is_none());
+        decision.assert_cancelled();
+        assert!(agents.client().permissions().active().is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_queued_success_without_dispatching_a_new_prompt() {
+        let (commands, _mailbox) = async_channel::unbounded();
+        let mut runtime = AgentRuntime::for_testing(
+            Arc::new(|_| panic!("shutdown must not open a connection")),
+            commands.clone(),
+            Providers::new(commands.clone()),
+            PermissionQueue::new(),
+            broadcast::channel(16).0,
+        );
+        let ready_id = runtime.next_agent();
+        let (mut ready, ready_handle) =
+            AgentEntry::new(ready_id, ModelConfig::default(), commands.clone());
+        let session = SessionId::new("ready");
+        ready.state.bind(session.clone(), Vec::new());
+        let (turn, mut result, dispatched) =
+            ready.state.submit(Submission::text("running")).unwrap();
+        ready.state.request_sent(&dispatched.request.unwrap());
+        runtime.sessions.insert(session.clone(), ready_id);
+        runtime.agents.insert(ready_id, ready);
+
+        let pending_id = runtime.next_agent();
+        let (mut pending, pending_handle) =
+            AgentEntry::new(pending_id, ModelConfig::default(), commands);
+        let (_, mut pending_result, _) = pending
+            .state
+            .submit(Submission::text("held for creation"))
+            .unwrap();
+        runtime.agents.insert(pending_id, pending);
+        runtime.creating = 1;
+
+        let (mail, inbox) = async_channel::unbounded();
+        runtime.inbox = Some(inbox);
+        mail.try_send(Mail::Outcome(Outcome::Created {
+            agent: pending_id,
+            result: Ok(NewSessionResponse::new(SessionId::new("created"))),
+        }))
+        .unwrap();
+        mail.try_send(Mail::Outcome(Outcome::TurnFinished {
+            session,
+            turn,
+            result: Ok(PromptResponse::new(StopReason::EndTurn)),
+        }))
+        .unwrap();
+
+        let (reply, mut stopped) = oneshot::channel();
+        assert!(!runtime.handle(ClientCommand::Shutdown { reply }).await);
+        stopped.try_recv().unwrap();
+        assert_eq!(result.try_recv().unwrap(), TurnOutcome::Completed);
+        let TurnOutcome::Rejected(rejection) = pending_result.try_recv().unwrap() else {
+            panic!("session creation must not dispatch the held prompt during shutdown");
+        };
+        assert_eq!(rejection.submission.input_text(), "held for creation");
+        assert!(pending_handle.snapshot().messages().is_empty());
+        assert_eq!(ready_handle.snapshot().completed_turns(), 1);
+        assert_eq!(
+            ready_handle.snapshot().outcome(),
+            Some(&TurnOutcome::Completed)
+        );
     }
 }
