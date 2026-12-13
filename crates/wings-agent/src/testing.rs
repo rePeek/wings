@@ -36,6 +36,8 @@ enum Reply {
     Loaded {
         options: Vec<SessionConfigOption>,
     },
+    #[cfg(test)]
+    LoadAfterPermissionDenial,
     Listed(ListSessionsResponse),
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
@@ -327,6 +329,11 @@ impl TestClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn finish_load_after_permission_denial(&self) {
+        self.answer(Kind::Load, Reply::LoadAfterPermissionDenial);
+    }
+
     pub fn stream_then_finish(&self, chunks: &[&str], result: Result<PromptResponse, Error>) {
         self.answer(
             Kind::Prompt,
@@ -607,6 +614,8 @@ async fn serve(
                     id: DomainSessionId::from_acp(&request.session_id),
                     working_dir: request.cwd,
                 });
+                #[cfg(test)]
+                let (connection, session) = (cx.clone(), request.session_id);
                 cx.spawn(async move {
                     match reply.await {
                         Ok(Reply::Loaded { options }) => responder
@@ -614,6 +623,26 @@ async fn serve(
                             .map_err(Error::into_internal_error),
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))
+                        }
+                        #[cfg(test)]
+                        Ok(Reply::LoadAfterPermissionDenial) => {
+                            use agent_client_protocol::schema::v1::{
+                                RequestPermissionOutcome, RequestPermissionRequest, ToolCallUpdate,
+                                ToolCallUpdateFields,
+                            };
+                            let result = connection
+                                .send_request(RequestPermissionRequest::new(
+                                    session,
+                                    ToolCallUpdate::new("restore", ToolCallUpdateFields::default()),
+                                    vec![],
+                                ))
+                                .block_task()
+                                .await?;
+                            if result.outcome == RequestPermissionOutcome::Cancelled {
+                                responder.respond(LoadSessionResponse::new())
+                            } else {
+                                responder.respond_with_error(refused("expected permission denial".into()))
+                            }
                         }
                         _ => responder.respond_with_error(refused("no history".to_owned())),
                     }

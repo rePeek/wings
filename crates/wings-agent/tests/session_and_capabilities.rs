@@ -297,8 +297,19 @@ async fn a_load_abandoned_by_its_last_handle_closes_the_backend_session() {
     let agent = backend.request_session("abandoned").await;
     let id = SessionId::new("abandoned");
     assert!(matches!(backend.next().await, Command::Load { .. }));
+    let (permission, mut reply) = wings_agent::testing::fixtures::permission("abandoned");
+    backend
+        .feed(BackendEvent::Permission(Box::new(permission)))
+        .await;
+    reply.assert_cancelled();
+    assert!(agent.snapshot().permission().is_none());
     drop(agent);
     backend.create().await;
+    let (permission, mut reply) = wings_agent::testing::fixtures::permission("abandoned");
+    backend
+        .feed(BackendEvent::Permission(Box::new(permission)))
+        .await;
+    reply.assert_cancelled();
     backend
         .feed(BackendEvent::Session(SessionEvent::Loaded {
             id: id.clone(),
@@ -306,6 +317,19 @@ async fn a_load_abandoned_by_its_last_handle_closes_the_backend_session() {
         }))
         .await;
     assert_eq!(backend.next().await, Command::Close(id));
+
+    let reopened = backend.open_session("abandoned").await;
+    assert!(reopened.snapshot().permission().is_none());
+    let (permission, mut reply) = wings_agent::testing::fixtures::permission("abandoned");
+    backend
+        .feed(BackendEvent::Permission(Box::new(permission)))
+        .await;
+    let active = reopened.snapshot().permission().cloned().unwrap();
+    reopened
+        .resolve_permission(active.id, Some("allow".into()))
+        .await
+        .unwrap();
+    reply.assert_selected("allow");
 }
 
 #[tokio::test]

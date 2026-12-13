@@ -23,6 +23,7 @@ pub(crate) struct MainScreen {
     permission: Option<Entity<PermissionDialog>>,
     /// The request the open dialog belongs to, so a stale answer is ignored.
     permission_id: Option<PermissionId>,
+    permission_resolving: bool,
     permission_subscription: Option<Subscription>,
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
@@ -61,6 +62,7 @@ impl MainScreen {
             settings: None,
             permission: None,
             permission_id: None,
+            permission_resolving: false,
             permission_subscription: None,
             picker: None,
             picker_subscription: None,
@@ -137,20 +139,18 @@ impl MainScreen {
             cx.new(|_| PermissionDialog::new(permission.description.into(), permission.options));
         self.permission_subscription =
             Some(
-                cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+                cx.subscribe_in(&dialog, window, move |this, _, event, _, cx| {
                     let selection = match event {
                         PermissionEvent::Select(id) => Some(id.clone()),
                         PermissionEvent::Cancel => None,
                     };
-                    this.resolve_permission(request_id, selection, window, cx);
+                    this.resolve_permission(request_id, selection, cx);
                 }),
             );
         let weak = cx.entity().downgrade();
-        PermissionDialog::open(dialog.clone(), window, cx, move |window, cx| {
+        PermissionDialog::open(dialog.clone(), window, cx, move |_, cx| {
             if let Some(owner) = weak.upgrade() {
-                owner.update(cx, |this, cx| {
-                    this.resolve_permission(request_id, None, window, cx)
-                });
+                owner.update(cx, |this, cx| this.resolve_permission(request_id, None, cx));
             }
         });
         self.permission_id = Some(request_id);
@@ -159,6 +159,7 @@ impl MainScreen {
 
     fn close_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.permission_id = None;
+        self.permission_resolving = false;
         if self.permission.take().is_some() {
             self.permission_subscription = None;
             window.close_dialog(cx);
@@ -171,17 +172,26 @@ impl MainScreen {
         &mut self,
         request: PermissionId,
         selection: Option<String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.permission_id != Some(request) {
+        if self.permission_id != Some(request) || self.permission_resolving {
             return;
         }
+        self.permission_resolving = true;
         let agent = self.chat.read(cx).agent();
-        let _ = self
-            .client
-            .block_on(agent.resolve_permission(request, selection));
-        self.sync_permission(window, cx);
+        cx.spawn(async move |screen, cx| {
+            let result = cx
+                .background_spawn(async move { agent.resolve_permission(request, selection).await })
+                .await;
+            if result.is_err() {
+                let _ = screen.update(cx, |screen, _| {
+                    if screen.permission_id == Some(request) {
+                        screen.permission_resolving = false;
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Lists the sessions Goose has stored and shows them. The dialog opens right
@@ -285,7 +295,7 @@ impl MainScreen {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The topmost overlay owns Escape; dismissing it never cancels the turn.
         if let Some(request) = self.permission_id {
-            self.resolve_permission(request, None, window, cx);
+            self.resolve_permission(request, None, cx);
             return;
         }
         if self.picker.is_some() {

@@ -13,11 +13,6 @@ impl PermissionId {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PermissionSnapshot {
-    pub active: Option<PermissionView>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionView {
     pub id: PermissionId,

@@ -642,7 +642,7 @@ impl AgentState {
             config_options: Arc::new(
                 self.config_options
                     .iter()
-                    .map(ConfigOption::from_acp)
+                    .filter_map(ConfigOption::from_acp)
                     .collect(),
             ),
             available_commands: Arc::new(
@@ -2139,6 +2139,16 @@ mod tests {
             Some("keep me".to_owned())
         );
         assert!(agent.snapshot().error().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_load_can_finish_when_the_backend_waits_for_permission_denial() {
+        let backend = TestClient::start();
+        let agent = backend.request_session("stored").await;
+        backend.load_request().await;
+        backend.finish_load_after_permission_denial();
+        backend.wait_status(&agent, AgentStatus::Idle).await;
+        assert!(agent.snapshot().permission().is_none());
     }
 
     #[tokio::test]

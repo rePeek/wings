@@ -899,12 +899,12 @@ impl AgentRuntime {
             Mail::Permission(permission) => {
                 let permission = *permission;
                 let session = permission.session().clone();
-                if self.sessions.contains_key(&session) || self.loading.contains_key(&session) {
+                if !self.loading.contains_key(&session) && self.sessions.contains_key(&session) {
                     self.queue.request(permission);
+                    self.sync_permissions();
                 } else {
                     permission.select(None);
                 }
-                self.sync_permissions();
             }
             Mail::DeviceCode(code) => self.providers.on_device_code(code),
             Mail::Outcome(outcome) => self.on_outcome(outcome, follow_ups),

@@ -190,7 +190,7 @@ The application bridges the two without letting either into the other:
 
 - `main` creates the one agent the window opens with, before any frame draws, and
   hands it to `MainScreen`; no screen blocks the drawing thread. Answering a
-  permission goes through a spawned task, so the dialog closes immediately.
+  permission runs asynchronously; the dialog closes when the snapshot changes.
 - `src/follow.rs` waits on the runtime's channels inside `cx.background_spawn`,
   because GPUI expects a window's tasks to be woken on the window thread.
 - `Chat` keeps a copy of the agent snapshot and forwards transcript changes, so
@@ -284,8 +284,8 @@ again rather than starting another one, because the agent may already have run
 part of the lost turn. If the load fails the prompt comes back, and `Ctrl+N` opens
 a fresh agent on purpose.
 
-Permissions live in an internal queue. The runtime accepts requests for sessions
-it owns or is loading. The active request is exposed through
+Permissions live in an internal queue. Requests received while a session is
+loading or has no owner are cancelled. The active request is exposed through
 `AgentSnapshot::permission()` and answered through `Agent::resolve_permission()`.
 Both the session and `PermissionId` must match, so a stale dialog cannot answer
 a replacement request. Cancelling a turn drops that session's requests; losing

@@ -221,7 +221,7 @@ impl ConfigOption {
         }
     }
 
-    pub(crate) fn from_acp(option: &acp::SessionConfigOption) -> Self {
+    pub(crate) fn from_acp(option: &acp::SessionConfigOption) -> Option<Self> {
         let kind = match &option.kind {
             acp::SessionConfigKind::Select(select) => {
                 let options = match &select.options {
@@ -230,7 +230,7 @@ impl ConfigOption {
                         .iter()
                         .flat_map(|group| group.options.iter().cloned())
                         .collect(),
-                    _ => Vec::new(),
+                    _ => return None,
                 };
                 ConfigOptionKind::Select {
                     current: select.current_value.to_string(),
@@ -246,14 +246,14 @@ impl ConfigOption {
             acp::SessionConfigKind::Boolean(boolean) => ConfigOptionKind::Boolean {
                 current: boolean.current_value,
             },
-            _ => ConfigOptionKind::Boolean { current: false },
+            _ => return None,
         };
-        Self {
+        Some(Self {
             id: option.id.to_string(),
             name: option.name.clone(),
             description: option.description.clone(),
             kind,
-        }
+        })
     }
 
     #[cfg(any(test, feature = "testing"))]

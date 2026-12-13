@@ -16,7 +16,7 @@ pub use agent::{
 pub use client::{AgentClient, ClientEvent, ClientEventReceiver, Launch};
 pub use content::{Audio, Content, Image, Resource, ResourceKind, ResourceLink};
 pub use model::ModelConfig;
-pub use permission::{PermissionId, PermissionSnapshot, PermissionView};
+pub use permission::{PermissionId, PermissionView};
 pub use provider::{
     ConfigKey, Defaults, DeviceCode, Provider, ProviderModel, ProvidersSnapshot, RequestState,
 };
