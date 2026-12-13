@@ -11,8 +11,7 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use wings_agent::{
-    ContentBlock, Message, MessageContent, Role as MessageRole, Submission, ToolCall,
-    ToolCallStatus,
+    Content, Message, MessageContent, Role as MessageRole, Submission, ToolCall, ToolCallStatus,
 };
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
@@ -68,7 +67,7 @@ impl MessageView {
         for (ix, block) in submission.input.iter().enumerate() {
             let block_id = SharedString::from(format!("{id}-input-{ix}"));
             let element = match block {
-                ContentBlock::Text(text) => TextView::markdown(block_id, text.text.clone())
+                Content::Text(text) => TextView::markdown(block_id, text.clone())
                     .selectable(true)
                     .w_full()
                     .min_w_0()
@@ -103,7 +102,7 @@ impl MessageView {
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(match block {
-                                    ContentBlock::Text(text) => text.text.clone(),
+                                    Content::Text(text) => text.clone(),
                                     other => block_label(other),
                                 })
                         }),
@@ -184,17 +183,16 @@ fn label(content: &MessageContent) -> Option<String> {
 }
 
 /// What kind of block this is, for content the transcript keeps whole.
-fn block_label(block: &ContentBlock) -> String {
+fn block_label(block: &Content) -> String {
     match block {
-        ContentBlock::Text(_) => "Text".into(),
-        ContentBlock::Image(image) => format!("Image · {}", image.mime_type),
-        ContentBlock::Audio(audio) => format!("Audio · {}", audio.mime_type),
-        ContentBlock::ResourceLink(link) => match link.name.is_empty() {
+        Content::Text(_) => "Text".into(),
+        Content::Image(image) => format!("Image · {}", image.mime_type),
+        Content::Audio(audio) => format!("Audio · {}", audio.mime_type),
+        Content::ResourceLink(link) => match link.name.is_empty() {
             true => format!("Resource · {}", link.uri),
             false => format!("Resource · {}", link.name),
         },
-        ContentBlock::Resource(_) => "Resource · embedded".into(),
-        _ => "Content".into(),
+        Content::Resource(_) => "Resource · embedded".into(),
     }
 }
 
@@ -215,9 +213,9 @@ fn markdown(content: &MessageContent) -> String {
 }
 
 /// Content Wings does not render inline still says what it is.
-fn content_markdown(block: &ContentBlock) -> String {
+fn content_markdown(block: &Content) -> String {
     match block {
-        ContentBlock::Text(text) => text.text.clone(),
+        Content::Text(text) => text.clone(),
         other => format!("_{}_", block_label(other)),
     }
 }

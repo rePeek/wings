@@ -11,8 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wings_agent::{
     Agent, AgentClient, AgentError, AgentEvent, AgentSnapshot, AgentStatus, Message, ModelConfig,
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId, Submission,
-    TranscriptChange,
+    SessionId, Submission, TranscriptChange,
 };
 
 /// Draft changes the screen applies after accepting or failing a prompt.
@@ -226,6 +225,10 @@ impl Chat {
         self.snapshot.messages()
     }
 
+    pub(crate) fn agent(&self) -> Agent {
+        self.agent.clone()
+    }
+
     pub(crate) fn state(&self) -> AgentStatus {
         if self.loading {
             return AgentStatus::Loading;
@@ -307,6 +310,7 @@ impl Chat {
     fn follow_snapshot(agent: &Agent, cx: &mut Context<Self>) -> Task<()> {
         let chat = cx.weak_entity();
         let mut watch = agent.watch();
+        watch.mark_changed();
         cx.spawn(async move |_, cx| {
             loop {
                 let Some((receiver, snapshot)) =
@@ -347,51 +351,22 @@ pub(crate) struct ConfigOption {
 
 /// Boolean options become two choices, so the composer needs one kind of control
 /// rather than one per ACP shape.
-fn options(config_options: &[SessionConfigOption]) -> Vec<ConfigOption> {
+fn options(config_options: &[wings_agent::ConfigOption]) -> Vec<ConfigOption> {
     config_options
         .iter()
-        .map(|option| {
-            let choices = match &option.kind {
-                SessionConfigKind::Select(select) => select_options(&select.options),
-                SessionConfigKind::Boolean(_) => vec![
-                    ("true".to_owned(), "On".to_owned()),
-                    ("false".to_owned(), "Off".to_owned()),
-                ],
-                _ => Vec::new(),
-            };
-            ConfigOption {
-                id: option.id.to_string(),
-                name: option.name.clone(),
-                current: current(config_options, &option.id.to_string()).unwrap_or_default(),
-                choices,
-            }
+        .map(|option| ConfigOption {
+            id: option.id.clone(),
+            name: option.name.clone(),
+            current: option.current_value().unwrap_or_default(),
+            choices: option.choices(),
         })
         .collect()
 }
 
-fn select_options(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {
-    match options {
-        SessionConfigSelectOptions::Ungrouped(options) => options
-            .iter()
-            .map(|option| (option.value.to_string(), option.name.clone()))
-            .collect(),
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|group| group.options.iter())
-            .map(|option| (option.value.to_string(), option.name.clone()))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// The value an option is currently set to, by option id.
-fn current(config_options: &[SessionConfigOption], id: &str) -> Option<String> {
-    let option = config_options
+fn current(config_options: &[wings_agent::ConfigOption], id: &str) -> Option<String> {
+    config_options
         .iter()
-        .find(|option| option.id.to_string() == id)?;
-    Some(match &option.kind {
-        SessionConfigKind::Select(select) => select.current_value.to_string(),
-        SessionConfigKind::Boolean(boolean) => boolean.current_value.to_string(),
-        _ => String::new(),
-    })
+        .find(|option| option.id == id)
+        .and_then(|option| option.current_value())
 }

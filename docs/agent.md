@@ -103,6 +103,13 @@ dependency: the ACP connection, the client actor, the agents, the provider
 catalog, the permission queue and the transcript. Wings depends on it, never the
 other way around, and Cargo enforces that.
 
+The v1 public API has two service handles: `AgentClient` owns the runtime,
+provider operations and session lookup; `Agent` owns turns, snapshots, session
+configuration and permission decisions. Applications use domain types such as
+`Content`, `Capabilities`, `ConfigOption` and `SessionPage`, not ACP schemas.
+Provider updates come from `client.watch_providers()`. A permission appears on
+its owning `AgentSnapshot` and is answered with `agent.resolve_permission()`.
+
 The same crate can be used without a window:
 
 ```sh
@@ -112,7 +119,7 @@ GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
 
 For an image-capable backend and model, pass `--image ./picture.png` before the
 prompt. `client.capabilities().await` initializes ACP without creating a session
-or sending a prompt. The native capabilities are also available through
+or sending a prompt. The capabilities are also available through
 `agent.snapshot().capabilities()` and are cleared when the connection ends.
 Image, audio and embedded-resource blocks are rejected before dispatch if ACP
 support isn't advertised. Protocol support does not guarantee model support.
@@ -137,7 +144,7 @@ one, and only one `session/load` runs for it. An agent that lost its connection
 goes back to `Loading` before it reloads, so nothing looks idle while its session
 is being fetched.
 
-Use `client.list_sessions_page(ListSessionsRequest::new())` for direct results
+Use `client.list_sessions_page(SessionQuery::new())` for direct results
 without subscribing. Set `cwd` to an absolute directory to filter sessions and
 pass `next_cursor` unchanged with the same filter to fetch more. Listing also
 remembers the directory for a later `open()`. Existing event-based listing stays

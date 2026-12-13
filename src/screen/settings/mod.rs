@@ -4,7 +4,7 @@ mod models;
 use crate::config::Config;
 use gpui_kit::{component::setting::Settings, *};
 use models::ModelsScreen;
-use wings_agent::Providers;
+use wings_agent::AgentClient;
 
 /// Settings content; the application owns the dialog lifecycle.
 pub(crate) struct SettingsScreen {
@@ -15,12 +15,8 @@ pub(crate) struct SettingsScreen {
 }
 
 impl SettingsScreen {
-    pub(crate) fn new(
-        providers: Providers,
-        config: Entity<Config>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let models = cx.new(|cx| ModelsScreen::new(providers, cx));
+    pub(crate) fn new(client: AgentClient, config: Entity<Config>, cx: &mut Context<Self>) -> Self {
+        let models = cx.new(|cx| ModelsScreen::new(client, cx));
         cx.observe(&models, |_, _, cx| cx.notify()).detach();
         Self {
             models,
@@ -95,10 +91,10 @@ mod tests {
             })
             .unwrap();
         let agents = TestClient::start();
-        let providers = agents.client().providers();
+        let client = agents.client().clone();
         let config =
             cx.new(|_| Config::with_path(std::env::temp_dir().join("wings-settings-test.json")));
-        let screen = cx.new(|cx| SettingsScreen::new(providers, config, cx));
+        let screen = cx.new(|cx| SettingsScreen::new(client, config, cx));
         cx.update_window(handle, |_, window, cx| {
             SettingsScreen::open(screen.clone(), window, cx, |_, _| {});
             window.render_frame(cx);

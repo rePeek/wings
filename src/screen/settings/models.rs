@@ -13,13 +13,13 @@ use gpui_kit::{
     *,
 };
 use wings_agent::{
-    ConfigKey, Provider, Providers, ProvidersSnapshot, editable_keys, needs_sign_in, uses_api_key,
-    visible_in_models,
+    AgentClient, ConfigKey, Provider, ProvidersSnapshot, editable_keys, needs_sign_in,
+    uses_api_key, visible_in_models,
 };
 
 /// Provider list plus the transient UI state of this page.
 pub(crate) struct ModelsScreen {
-    providers: Providers,
+    client: AgentClient,
     /// What the catalog looked like when it last changed.
     snapshot: ProvidersSnapshot,
     expanded: Option<String>,
@@ -27,10 +27,10 @@ pub(crate) struct ModelsScreen {
 }
 
 impl ModelsScreen {
-    pub(crate) fn new(providers: Providers, cx: &mut Context<Self>) -> Self {
-        let snapshot = providers.snapshot();
+    pub(crate) fn new(client: AgentClient, cx: &mut Context<Self>) -> Self {
+        let snapshot = client.provider_snapshot();
         let screen = cx.weak_entity();
-        let mut watch = providers.subscribe();
+        let mut watch = client.watch_providers();
         let watch_task = cx.spawn(async move |_, cx| {
             loop {
                 let Some((receiver, snapshot)) =
@@ -49,7 +49,7 @@ impl ModelsScreen {
             }
         });
         Self {
-            providers,
+            client,
             snapshot,
             expanded: None,
             _watch: watch_task,
@@ -124,7 +124,7 @@ impl ModelsScreen {
                 })),
             );
         }
-        page.group(refresh_group(self.providers.clone(), busy))
+        page.group(refresh_group(self.client.clone(), busy))
     }
 
     fn defaults_item(&self, _cx: &mut Context<Self>) -> SettingItem {
@@ -170,7 +170,7 @@ impl ModelsScreen {
                     .map(|m| (m.id.clone(), (p.id.clone(), Some(m.id.clone())))),
             );
         }
-        let providers_handle = self.providers.clone();
+        let providers_handle = self.client.clone();
         let busy = providers.is_busy();
         SettingItem::render(move |_, _, cx| {
             let picker =
@@ -192,7 +192,7 @@ impl ModelsScreen {
                                         let providers = providers.clone();
                                         let (provider, model) = (provider.clone(), model.clone());
                                         cx.spawn(async move |_| {
-                                            providers.set_default(provider, model).await;
+                                            providers.set_default_model(provider, model).await;
                                         })
                                         .detach();
                                     },
@@ -250,7 +250,7 @@ impl ModelsScreen {
             .cloned()
             .filter(|code| code.provider == provider.id);
         let keywords = [provider.id.clone(), provider.name.clone()];
-        let providers_handle = self.providers.clone();
+        let providers_handle = self.client.clone();
         SettingItem::render(move |_, _, cx| {
             let id = provider.id.clone();
             let providers = providers_handle.clone();
@@ -283,7 +283,8 @@ impl ModelsScreen {
                         .on_click(move |_, _, cx| {
                             let providers = providers.clone();
                             let id = id.clone();
-                            cx.spawn(async move |_| providers.remove(id).await).detach();
+                            cx.spawn(async move |_| providers.remove_provider(id).await)
+                                .detach();
                         }),
                 );
             }
@@ -350,7 +351,7 @@ impl ModelsScreen {
             "Not configured".to_owned()
         };
         let screen = cx.entity();
-        let providers_handle = self.providers.clone();
+        let providers_handle = self.client.clone();
 
         SettingItem::render(move |_, window, cx| {
             let mut body = div()
@@ -464,8 +465,10 @@ impl ModelsScreen {
                             }
                             let provider = id.clone();
                             let providers = providers.clone();
-                            cx.spawn(async move |_| providers.save(provider, fields).await)
-                                .detach();
+                            cx.spawn(async move |_| {
+                                providers.save_provider(provider, fields).await
+                            })
+                            .detach();
                         }),
                 );
             }
@@ -480,7 +483,7 @@ impl ModelsScreen {
                         .on_click(move |_, _, cx| {
                             let providers = providers.clone();
                             let provider = id.clone();
-                            cx.spawn(async move |_| providers.remove(provider).await)
+                            cx.spawn(async move |_| providers.remove_provider(provider).await)
                                 .detach();
                         }),
                 );
@@ -494,9 +497,9 @@ impl ModelsScreen {
 
 /// Goose owns the catalog, so a manual refresh is the only way to see a change
 /// made outside Wings without reopening Settings.
-fn refresh_group(providers: Providers, busy: bool) -> SettingGroup {
+fn refresh_group(client: AgentClient, busy: bool) -> SettingGroup {
     SettingGroup::new().item(SettingItem::render(move |_, _, _| {
-        let providers = providers.clone();
+        let providers = client.clone();
         div()
             .flex()
             .items_center()
@@ -510,7 +513,8 @@ fn refresh_group(providers: Providers, busy: bool) -> SettingGroup {
                     .disabled(busy)
                     .on_click(move |_, _, cx| {
                         let providers = providers.clone();
-                        cx.spawn(async move |_| providers.refresh().await).detach();
+                        cx.spawn(async move |_| providers.refresh_providers().await)
+                            .detach();
                     }),
             )
     }))

@@ -65,9 +65,8 @@ compile error rather than a review question.
   API-key flows. `model_config()` and `default_model_config()` are the whole
   connection between the catalog and an agent: they produce a value, and the
   catalog stays unaware of how many agents exist.
-- `crates/wings-agent/src/permission.rs`: the approval queue and its handle. One
-  request is on screen, the rest wait, and answering names the request it belongs
-  to so a stale dialog cannot answer a newer one.
+- `crates/wings-agent/src/permission.rs`: the internal approval queue. One
+  request is active at a time; the owning agent publishes it in its snapshot.
 - `src/model.rs`: reads `model.json` from Wings' data directory and turns it into
   the crate's `ModelConfig`; a missing file means Goose decides.
 - `src/follow.rs`: waits on the agent runtime's channels from a background task,
@@ -99,7 +98,7 @@ the person made — and asks for an agent:
 
 ```rust
 let client = AgentClient::start_with(Launch::default())?;
-let model = client.providers().load_default_model().await?;
+let model = client.load_default_model().await.unwrap_or_default();
 let agent = client.create(model).await?;
 
 let turn = agent.submit(Submission::text("hello")).await?;
@@ -255,8 +254,8 @@ disconnected instead of assuming the agent stopped. A configuration change is
 
 Screens hold only their own UI state (draft, scroll, fold, expanded provider) and
 act through the handles they observe: `ChatScreen` observes `Chat`, `ModelsScreen`
-reads the provider snapshot, `MainScreen` shows the permission view the client
-publishes. `Chat` holds an `Agent` and a copy of its snapshot; `MainScreen` decides
+reads the provider snapshot, and `MainScreen` shows the active agent's
+permission view. `Chat` holds an `Agent` and a copy of its snapshot; `MainScreen` decides
 which overlay is open and applies the draft effects the chat reports. The agent
 runtime and the window are two threads with channels between them, never shared
 state.
@@ -285,11 +284,12 @@ again rather than starting another one, because the agent may already have run
 part of the lost turn. If the load fails the prompt comes back, and `Ctrl+N` opens
 a fresh agent on purpose.
 
-Permissions live in their own queue. `AgentClient` accepts a request only for a
-session an agent still holds and declines the rest. Every request has a
-`PermissionId`, so a dialog that outlived its request cannot answer the one that
-replaced it. Cancelling a turn drops only that session's requests; losing the
-connection drops them all.
+Permissions live in an internal queue. The runtime accepts requests for sessions
+it owns or is loading. The active request is exposed through
+`AgentSnapshot::permission()` and answered through `Agent::resolve_permission()`.
+Both the session and `PermissionId` must match, so a stale dialog cannot answer
+a replacement request. Cancelling a turn drops that session's requests; losing
+the connection drops them all.
 ## Transport and lifecycle
 
 Wings starts the agent on demand: the first message (or session operation) makes
@@ -342,16 +342,12 @@ See [agent.md](agent.md) for startup, limitations and validation.
 The crate is a business layer over the official SDK, not a second protocol
 client. Where ACP already has the type, the crate uses it:
 
-- `SessionId` names a session everywhere — the agent's state, the `sessions` and
-  `loading` indexes, the directory table, the permission queue.
-- `SessionInfo` is what a listing returns, unmodified: the picker sees the same
-  title, working directory and update time Goose reported.
-- `SessionConfigOption` is the one configuration representation. The composer's
-  shape of it (a name, the value in effect, `On`/`Off` for a boolean) is built in
-  `src/chat`, where a UI belongs.
-- A `ToolCall` is recorded as the agent sent it, and a `ToolCallUpdate` is merged
-  into it; any other `ContentBlock` is kept whole instead of being reduced to a
-  MIME type. `ToolCard` and the per-kind variants are gone.
+- `SessionId` and `SessionInfo` identify sessions in the application. Listings
+  retain the title, working directory and additional directories.
+- `ConfigOption` exposes the reported value and choices. `src/chat` adapts them
+  to the composer.
+- `ToolCall` and `Content` preserve structured values without exposing the ACP
+  schema in the transcript.
 
 Two SDK decisions are recorded here because they will be asked again:
 
@@ -458,9 +454,9 @@ catalog the new connection is building.
 ### Submission: input and attachments
 
 A `Submission` separates user `input` from supporting `attachments`. Both use
-ACP's `ContentBlock`. `deliver` assembles them once, input first, and sends an
-ACP `PromptRequest`. Command and skill interpretation belongs to Goose, not
-Wings.
+the domain `Content` type. The runtime assembles them once, input first, and
+converts them to an ACP `PromptRequest` at dispatch. Command and skill
+interpretation belongs to Goose, not Wings.
 
 A delayed rejection returns the whole submission in `SubmissionRejection`, but
 the composer restores only `input_text()`, never attachment text.

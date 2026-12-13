@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
 use wings_agent::{
-    AgentClient, ClientEvent, ModelConfig, PermissionId, PermissionSnapshot, SessionInfo,
+    AgentClient, ClientEvent, ModelConfig, PermissionId, PermissionView, SessionInfo,
 };
 
 /// Root of the application: assembles the chat and owns the overlay lifecycles.
@@ -27,8 +27,7 @@ pub(crate) struct MainScreen {
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
     stored: Vec<SessionInfo>,
-    permissions: PermissionSnapshot,
-    _permissions: Task<()>,
+    _permissions: Subscription,
     _listings: Task<()>,
     _quit: Subscription,
 }
@@ -49,9 +48,9 @@ impl MainScreen {
         let chat = cx.new(|cx| Chat::new(client.clone(), agent, model, cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
-        // The client owns the permission queue; the screen shows what is active.
-        let permissions = client.permissions();
-        let permission_listener = Self::follow_permissions(&permissions, window, cx);
+        let permission_listener = cx.observe_in(&chat, window, |screen, _, window, cx| {
+            screen.sync_permission(window, cx);
+        });
         let listings = Self::follow_listings(&client, cx);
 
         Self {
@@ -66,38 +65,10 @@ impl MainScreen {
             picker: None,
             picker_subscription: None,
             stored: Vec::new(),
-            permissions: permissions.snapshot(),
             _permissions: permission_listener,
             _listings: listings,
             _quit: quit,
         }
-    }
-
-    /// Keeps the permission dialog showing the request that is actually active.
-    fn follow_permissions(
-        permissions: &wings_agent::Permissions,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
-        let mut watch = permissions.subscribe();
-        let screen = cx.weak_entity();
-        cx.spawn_in(window, async move |_, cx| {
-            loop {
-                let Some((receiver, snapshot)) =
-                    cx.background_spawn(crate::follow::next_value(watch)).await
-                else {
-                    return;
-                };
-                watch = receiver;
-                let Some(screen) = screen.upgrade() else {
-                    return;
-                };
-                let _ = screen.update_in(cx, |screen, window, cx| {
-                    screen.permissions = snapshot;
-                    screen.sync_permission(window, cx);
-                });
-            }
-        })
     }
 
     /// Session listings arrive on the client's event stream.
@@ -143,22 +114,24 @@ impl MainScreen {
     /// Keeps the permission dialog showing the request that is actually active:
     /// a promoted request replaces the old dialog instead of reusing it.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.permissions.active.as_ref().map(|active| active.id);
-        if active == self.permission_id {
+        let permission = self.chat.read(cx).agent().snapshot().permission().cloned();
+        if permission.as_ref().map(|request| request.id) == self.permission_id {
             return;
         }
         self.close_permission(window, cx);
-        self.show_next_permission(window, cx);
+        if let Some(permission) = permission {
+            self.show_permission(permission, window, cx);
+        }
     }
 
-    fn show_next_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.permission.is_some() {
-            return;
-        }
-        let Some(permission) = self.permissions.active.clone() else {
-            return;
-        };
+    fn show_permission(
+        &mut self,
+        permission: PermissionView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let request_id = permission.id;
+        self.close_picker(window, cx);
         self.close_settings(window, cx);
         let dialog =
             cx.new(|_| PermissionDialog::new(permission.description.into(), permission.options));
@@ -204,13 +177,11 @@ impl MainScreen {
         if self.permission_id != Some(request) {
             return;
         }
-        let permissions = self.client.permissions();
+        let agent = self.chat.read(cx).agent();
         let _ = self
             .client
-            .block_on(permissions.resolve(request, selection));
-        self.close_picker(window, cx);
-        self.close_permission(window, cx);
-        self.show_next_permission(window, cx);
+            .block_on(agent.resolve_permission(request, selection));
+        self.sync_permission(window, cx);
     }
 
     /// Lists the sessions Goose has stored and shows them. The dialog opens right
@@ -287,8 +258,8 @@ impl MainScreen {
             return;
         }
 
-        let providers = self.client.providers();
-        let settings = cx.new(|cx| SettingsScreen::new(providers.clone(), self.config.clone(), cx));
+        let client = self.client.clone();
+        let settings = cx.new(|cx| SettingsScreen::new(client.clone(), self.config.clone(), cx));
         let weak = cx.entity().downgrade();
         SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
             if let Some(owner) = weak.upgrade() {
@@ -298,13 +269,8 @@ impl MainScreen {
                 });
             }
         });
-        let failed = self.chat.clone();
-        cx.spawn(async move |_, cx| {
-            let _ = providers.refresh().await;
-            let _ = failed;
-            let _ = cx;
-        })
-        .detach();
+        cx.spawn(async move |_, _| client.refresh_providers().await)
+            .detach();
         self.settings = Some(settings);
         cx.notify();
     }
@@ -355,7 +321,9 @@ impl Render for MainScreen {
 /// otherwise what Goose considers its default.
 pub(crate) fn initial_model(client: &AgentClient, model: ModelConfig) -> ModelConfig {
     if model.is_empty() {
-        client.providers().default_model_config().unwrap_or(model)
+        client
+            .block_on(client.load_default_model())
+            .unwrap_or(model)
     } else {
         model
     }
@@ -365,12 +333,11 @@ pub(crate) fn initial_model(client: &AgentClient, model: ModelConfig) -> ModelCo
 mod tests {
     use super::MainScreen;
     use crate::config::Config;
-    use agent_client_protocol::schema::v1::SessionId;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
     use std::time::{Duration, Instant};
     use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use wings_agent::{AgentStatus, Message, ModelConfig};
+    use wings_agent::{AgentStatus, Message, ModelConfig, SessionId};
 
     const SESSION: &str = "session";
 
@@ -526,7 +493,7 @@ mod tests {
     fn history(session: &str, text: &str) -> BackendEvent {
         BackendEvent::Session(SessionEvent::Update(Box::new(
             agent_client_protocol::schema::v1::SessionNotification::new(
-                SessionId::new(session.to_owned()),
+                agent_client_protocol::schema::v1::SessionId::new(session.to_owned()),
                 agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
                     agent_client_protocol::schema::v1::ContentChunk::new(text.to_owned().into()),
                 ),
@@ -534,7 +501,7 @@ mod tests {
         )))
     }
 
-    fn prompt_text(content: &[agent_client_protocol::schema::v1::ContentBlock]) -> String {
+    fn prompt_text(content: &[wings_agent::Content]) -> String {
         wings_agent::testing::prompt_text(content)
     }
 
@@ -716,6 +683,9 @@ mod tests {
         harness.open_session(SESSION, cx);
         let (permission, mut reply) = wings_agent::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).permission.is_some())
+        });
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("permission-allow", cx);

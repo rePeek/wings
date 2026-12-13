@@ -562,7 +562,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_streamed_chunk_touches_one_message(cx: &mut TestAppContext) {
         let (handle, screen, agents) = screen(cx);
-        let session = agent_client_protocol::schema::v1::SessionId::new("session");
+        let session = wings_agent::SessionId::new("session");
 
         // Send through the chat, the way the composer does.
         cx.update(|cx| {
@@ -597,13 +597,10 @@ mod tests {
         agents.feed_blocking(wings_agent::testing::BackendEvent::Session(event));
     }
 
-    fn chunk(
-        session: &agent_client_protocol::schema::v1::SessionId,
-        text: &str,
-    ) -> wings_agent::testing::SessionEvent {
+    fn chunk(session: &wings_agent::SessionId, text: &str) -> wings_agent::testing::SessionEvent {
         wings_agent::testing::SessionEvent::Update(Box::new(
             agent_client_protocol::schema::v1::SessionNotification::new(
-                session.clone(),
+                agent_client_protocol::schema::v1::SessionId::new(session.to_string()),
                 agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
                     agent_client_protocol::schema::v1::ContentChunk::new(text.to_owned().into()),
                 ),
