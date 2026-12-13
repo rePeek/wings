@@ -26,8 +26,8 @@ use crate::submission::Submission;
 use crate::transcript::{Message, Role, Transcript, TranscriptChange};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, PromptResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
-    SessionId, SessionUpdate, StopReason,
+    AvailableCommand, ContentBlock, PromptResponse, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionValue, SessionId, SessionUpdate, StopReason,
 };
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -168,6 +168,7 @@ pub struct AgentSnapshot {
     session_id: Option<SessionId>,
     transcript: Transcript,
     config_options: Arc<Vec<SessionConfigOption>>,
+    available_commands: Arc<Vec<AvailableCommand>>,
     error: Option<AgentError>,
     rejection: Option<SubmissionRejection>,
     /// Counts rejections, so a reader can tell a new one from the same one.
@@ -184,6 +185,7 @@ impl Default for AgentSnapshot {
             session_id: None,
             transcript: Transcript::new(),
             config_options: Arc::default(),
+            available_commands: Arc::default(),
             error: None,
             rejection: None,
             rejections: 0,
@@ -219,6 +221,11 @@ impl AgentSnapshot {
 
     pub fn config_options(&self) -> Arc<Vec<SessionConfigOption>> {
         self.config_options.clone()
+    }
+
+    /// The latest command list reported for this live session.
+    pub fn available_commands(&self) -> Arc<Vec<AvailableCommand>> {
+        self.available_commands.clone()
     }
 
     pub fn is_configuring(&self) -> bool {
@@ -540,6 +547,7 @@ pub(crate) struct AgentState {
     pending_config: Vec<Step>,
     /// What the agent reports it offers, shared with readers of the snapshot.
     config_options: Arc<Vec<SessionConfigOption>>,
+    available_commands: Arc<Vec<AvailableCommand>>,
     error: Option<AgentError>,
     /// Set when the model this agent was created on could not be applied. Later
     /// prompts are refused rather than run on a model nobody asked for.
@@ -567,6 +575,7 @@ impl AgentState {
             pending_submission: None,
             pending_config: Vec::new(),
             config_options: Arc::default(),
+            available_commands: Arc::default(),
             error: None,
             model_refused: None,
             in_flight_submission: None,
@@ -604,6 +613,7 @@ impl AgentState {
             session_id: self.session_id.clone(),
             transcript: self.transcript.clone(),
             config_options: self.config_options.clone(),
+            available_commands: self.available_commands.clone(),
             error: self.error.clone(),
             rejection: self.rejection.clone(),
             rejections: self.rejections,
@@ -919,13 +929,25 @@ impl AgentState {
         Ok(transition)
     }
 
+    pub(crate) fn replace_available_commands(&mut self, commands: Vec<AvailableCommand>) {
+        self.available_commands = Arc::new(commands);
+    }
+
     pub(crate) fn apply(&mut self, update: SessionUpdate) -> Transition {
-        // The agent's own view of its options wins, so the screen never drifts.
-        if let SessionUpdate::ConfigOptionUpdate(update) = &update {
-            let options = update.config_options.clone();
-            self.replace_options(options);
-            self.sync_model();
-        }
+        let update = match update {
+            SessionUpdate::AvailableCommandsUpdate(update) => {
+                if self.status != AgentStatus::Disconnected {
+                    self.replace_available_commands(update.available_commands);
+                }
+                return Transition::default();
+            }
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                self.replace_options(update.config_options);
+                self.sync_model();
+                return Transition::default();
+            }
+            update => update,
+        };
         let mut transition = Transition::default();
         for change in self.transcript.apply(update) {
             transition = transition.event(AgentEvent::TranscriptChanged(change));
@@ -1029,6 +1051,9 @@ impl AgentState {
     }
 
     fn status_transition(&mut self, status: AgentStatus) -> Transition {
+        if status == AgentStatus::Disconnected && !self.available_commands.is_empty() {
+            self.available_commands = Arc::default();
+        }
         if self.status == status {
             return Transition::default();
         }
@@ -2354,5 +2379,98 @@ mod multimodal_submission_tests {
 
     fn block(text: &str) -> ContentBlock {
         text.to_owned().into()
+    }
+}
+
+#[cfg(test)]
+mod available_command_tests {
+    use super::AgentStatus;
+    use crate::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
+    use agent_client_protocol::schema::v1::{
+        AvailableCommand, AvailableCommandsUpdate, SessionNotification, SessionUpdate,
+    };
+
+    async fn report(agents: &TestClient, session: &str, commands: Vec<AvailableCommand>) {
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Update(Box::new(
+                SessionNotification::new(
+                    session.to_owned(),
+                    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
+                ),
+            ))))
+            .await;
+    }
+
+    fn command(name: &str) -> AvailableCommand {
+        AvailableCommand::new(name, "A test command")
+    }
+
+    #[tokio::test]
+    async fn live_commands_are_replaced_and_cleared_on_disconnect() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        let other = agents.open_session("two").await;
+        let mut watch = agent.watch();
+        report(&agents, "one", vec![command("first")]).await;
+        watch.changed().await.unwrap();
+        assert_eq!(
+            watch.borrow_and_update().available_commands().as_slice(),
+            [command("first")]
+        );
+        report(&agents, "one", vec![command("second")]).await;
+        assert_eq!(
+            agent.snapshot().available_commands().as_slice(),
+            [command("second")]
+        );
+        assert!(other.snapshot().available_commands().is_empty());
+        report(&agents, "one", vec![]).await;
+        assert!(agent.snapshot().available_commands().is_empty());
+        report(&agents, "one", vec![command("third")]).await;
+        agents
+            .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+        assert!(agent.snapshot().available_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn commands_reported_during_load_are_published_with_the_session() {
+        let agents = TestClient::start();
+        let agent = agents.request_session("one").await;
+        assert!(matches!(agents.next().await, Command::Load { .. }));
+        report(&agents, "one", vec![command("old")]).await;
+        report(&agents, "one", vec![command("loaded")]).await;
+        assert!(agent.snapshot().available_commands().is_empty());
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: "one".into(),
+                options: vec![],
+            }))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+        assert_eq!(
+            agent.snapshot().available_commands().as_slice(),
+            [command("loaded")]
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_reported_before_create_response_are_kept() {
+        let agents = TestClient::start();
+        let agent = agents.create().await;
+        agents.prompt(&agent, "hello").await;
+        assert!(matches!(agents.next().await, Command::New { .. }));
+        report(&agents, "one", vec![command("created")]).await;
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: "one".into(),
+                options: vec![],
+            }))
+            .await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        assert_eq!(
+            agent.snapshot().available_commands().as_slice(),
+            [command("created")]
+        );
     }
 }

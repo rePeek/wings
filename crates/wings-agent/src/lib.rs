@@ -45,7 +45,7 @@ pub mod testing;
 /// The ACP data types a business or a view needs to name, re-exported so neither
 /// has to depend on the protocol crate itself.
 pub use agent_client_protocol::schema::v1::{
-    ContentBlock, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionInfo, ToolCall,
-    ToolCallId, ToolCallStatus, ToolKind,
+    AvailableCommand, AvailableCommandInput, ContentBlock, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
+    SessionInfo, ToolCall, ToolCallId, ToolCallStatus, ToolKind,
 };

@@ -24,10 +24,10 @@ use crate::submission::Submission;
 use crate::transcript::Transcript;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, SessionId, SessionInfo, SessionNotification, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse,
+    AvailableCommand, CancelNotification, CloseSessionRequest, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionInfo, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -211,6 +211,8 @@ impl AgentClient {
             agents: HashMap::new(),
             sessions: HashMap::new(),
             loading: HashMap::new(),
+            creating: 0,
+            early_commands: HashMap::new(),
             dirs: HashMap::new(),
             connection: None,
             mail: None,
@@ -410,6 +412,7 @@ struct Loading {
     /// The agent waiting to load the same session once this load ends.
     waiting: Option<AgentId>,
     transcript: Transcript,
+    available_commands: Vec<AvailableCommand>,
 }
 
 /// The runtime's state. It is owned by the runtime task, never shared.
@@ -428,6 +431,9 @@ pub(crate) struct AgentRuntime {
     /// Sessions whose history is being loaded. A second request for the same one
     /// joins the first instead of loading it twice.
     loading: HashMap<SessionId, Loading>,
+    creating: usize,
+    /// A new session's id is only known once its create response arrives.
+    early_commands: HashMap<SessionId, Vec<AvailableCommand>>,
     /// Where each stored session works, so resuming one uses its own directory
     /// rather than whatever the application happens to be in now.
     dirs: HashMap<SessionId, PathBuf>,
@@ -702,6 +708,7 @@ impl AgentRuntime {
                 agent: Some(id),
                 waiting: None,
                 transcript: Transcript::new(),
+                available_commands: Vec::new(),
             },
         );
         let transition = Transition::default().request(Request::LoadSession { session });
@@ -733,7 +740,14 @@ impl AgentRuntime {
     async fn apply(&mut self, notification: SessionNotification) {
         let session = notification.session_id.clone();
         if let Some(loading) = self.loading.get_mut(&session) {
-            loading.transcript.apply(notification.update);
+            match notification.update {
+                SessionUpdate::AvailableCommandsUpdate(update) => {
+                    loading.available_commands = update.available_commands;
+                }
+                update => {
+                    loading.transcript.apply(update);
+                }
+            }
             return;
         }
         if let Some(agent) = self.sessions.get(&session).copied() {
@@ -742,6 +756,11 @@ impl AgentRuntime {
                 None => return,
             };
             self.advance(agent, transition).await;
+        } else if self.creating != 0
+            && let SessionUpdate::AvailableCommandsUpdate(update) = notification.update
+        {
+            self.early_commands
+                .insert(session, update.available_commands);
         }
     }
 
@@ -766,6 +785,14 @@ impl AgentRuntime {
     async fn on_outcome(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Created { agent, result } => {
+                self.creating -= 1;
+                let commands = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|response| self.early_commands.remove(&response.session_id));
+                if self.creating == 0 {
+                    self.early_commands.clear();
+                }
                 // The agent may have been released while its session was being
                 // made: the session it asked for is then nobody's, so it is
                 // closed rather than left behind as an index entry.
@@ -781,6 +808,9 @@ impl AgentRuntime {
                         self.sessions.insert(session.clone(), agent);
                         self.dirs.insert(session.clone(), self.working_dir.clone());
                         let transition = self.agents.get_mut(&agent).map(|entry| {
+                            entry
+                                .state
+                                .replace_available_commands(commands.unwrap_or_default());
                             entry
                                 .state
                                 .bind(session, response.config_options.unwrap_or_default())
@@ -818,6 +848,9 @@ impl AgentRuntime {
                     Ok(response) if self.agents.contains_key(&agent) => {
                         self.sessions.insert(session.clone(), agent);
                         let transition = self.agents.get_mut(&agent).map(|entry| {
+                            entry
+                                .state
+                                .replace_available_commands(loading.available_commands);
                             entry.state.restore(
                                 session.clone(),
                                 loading.transcript,
@@ -953,6 +986,8 @@ impl AgentRuntime {
         // it describes state nobody can act on any more.
         self.mail = None;
         self.inbox = None;
+        self.creating = 0;
+        self.early_commands.clear();
         let live = self.connection.take();
         if let Some(live) = live {
             live.end().await;
@@ -1052,7 +1087,9 @@ impl AgentRuntime {
                     Some(to.send_request(request)),
                     mail.clone(),
                     move |result| Outcome::Created { agent, result },
-                )
+                )?;
+                self.creating += 1;
+                Ok(())
             }
             Request::LoadSession { session } => {
                 let supported = live.supports_load();
@@ -1072,9 +1109,11 @@ impl AgentRuntime {
                         agent: Some(agent),
                         waiting: None,
                         transcript: Transcript::new(),
+                        available_commands: Vec::new(),
                     });
                 loading.agent = Some(agent);
                 loading.transcript = Transcript::new();
+                loading.available_commands.clear();
                 let sent = supported
                     .then(|| to.send_request(LoadSessionRequest::new(session.clone(), dir)));
                 let awaited = Self::await_outcome::<LoadSessionResponse>(sent, mail.clone(), {
@@ -1196,6 +1235,8 @@ impl AgentRuntime {
             agents: HashMap::new(),
             sessions: HashMap::new(),
             loading: HashMap::new(),
+            creating: 0,
+            early_commands: HashMap::new(),
             dirs: HashMap::new(),
             connection: None,
             mail: None,
