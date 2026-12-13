@@ -111,7 +111,8 @@ impl Content {
         match self {
             Self::Text(text) => acp::ContentBlock::Text(acp::TextContent::new(text.clone())),
             Self::Image(image) => acp::ContentBlock::Image(
-                acp::ImageContent::new(image.data.clone(), image.mime_type.clone()),
+                acp::ImageContent::new(image.data.clone(), image.mime_type.clone())
+                    .uri(image.uri.clone()),
             ),
             Self::Audio(audio) => acp::ContentBlock::Audio(acp::AudioContent::new(
                 audio.data.clone(),
@@ -124,8 +125,8 @@ impl Content {
                     .size(link.size)
                     .title(link.title.clone()),
             ),
-            Self::Resource(resource) => acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                match &resource.resource {
+            Self::Resource(resource) => {
+                acp::ContentBlock::Resource(acp::EmbeddedResource::new(match &resource.resource {
                     ResourceKind::Text {
                         text,
                         uri,
@@ -142,8 +143,8 @@ impl Content {
                         acp::BlobResourceContents::new(blob.clone(), uri.clone())
                             .mime_type(mime_type.clone()),
                     ),
-                },
-            )),
+                }))
+            }
         }
     }
 }

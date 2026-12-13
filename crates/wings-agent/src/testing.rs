@@ -1,15 +1,15 @@
-use crate::content::Content;
-use crate::session::{
-    ConfigOption, SessionId as DomainSessionId, SessionInfo as DomainSessionInfo,
-    SessionPage as DomainSessionPage, SessionQuery as DomainSessionQuery,
-};
 use crate::acp::{Connection, PendingPermission};
 use crate::agent::{Agent, AgentEvent, AgentSnapshot, AgentStatus};
 use crate::client::Mail;
 use crate::client::{AgentClient, AgentRuntime, ClientCommand};
+use crate::content::Content;
 use crate::model::ModelConfig;
 use crate::permission::PermissionQueue;
 use crate::provider::Providers;
+use crate::session::{
+    ConfigOption, SessionId as DomainSessionId, SessionInfo as DomainSessionInfo,
+    SessionPage as DomainSessionPage, SessionQuery as DomainSessionQuery,
+};
 use crate::submission::Submission;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
@@ -174,7 +174,6 @@ impl TestClient {
         let (commands, mailbox) = async_channel::unbounded();
         let providers = Providers::new(commands.clone());
         let queue = PermissionQueue::new();
-        let permissions = queue.handle(commands.clone());
         let (events, _) = broadcast::channel(32);
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
@@ -218,13 +217,7 @@ impl TestClient {
         handle.spawn(actor.run(mailbox));
 
         Self {
-            client: AgentClient::from_parts(
-                commands,
-                providers,
-                permissions,
-                events,
-                handle.clone(),
-            ),
+            client: AgentClient::from_parts(commands, providers, events, handle.clone()),
             calls: call_rx,
             answers,
             fake: fake_task,

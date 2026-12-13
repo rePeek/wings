@@ -426,12 +426,14 @@ mod tool_identity_tests {
         second.apply(call());
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
 
-        second.apply(acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-            "shared",
-            acp::ToolCallUpdateFields::new()
-                .status(acp::ToolCallStatus::Failed)
-                .title("Read failed"),
-        )));
+        second.apply(acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new(
+                "shared",
+                acp::ToolCallUpdateFields::new()
+                    .status(acp::ToolCallStatus::Failed)
+                    .title("Read failed"),
+            ),
+        ));
         let second = second.shared();
         let MessageContent::Tool(tool) = &second[0].content[0] else {
             panic!("expected a tool call");
@@ -490,12 +492,14 @@ mod structured_tests {
         call.raw_input = Some(serde_json::json!({"path": "src/main.rs"}));
         conversation.apply(acp::SessionUpdate::ToolCall(call));
 
-        conversation.apply(acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-            "read-1",
-            acp::ToolCallUpdateFields::new()
-                .status(acp::ToolCallStatus::Failed)
-                .raw_output(serde_json::json!({"error": "no such file"})),
-        )));
+        conversation.apply(acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new(
+                "read-1",
+                acp::ToolCallUpdateFields::new()
+                    .status(acp::ToolCallStatus::Failed)
+                    .raw_output(serde_json::json!({"error": "no such file"})),
+            ),
+        ));
 
         let messages = conversation.shared();
         let MessageContent::Tool(tool) = &messages[0].content[0] else {
@@ -534,7 +538,9 @@ mod first_block_tests {
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         assert_eq!(
-            conversation.apply(acp::SessionUpdate::ToolCall(acp::ToolCall::new("read", "Read"))),
+            conversation.apply(acp::SessionUpdate::ToolCall(acp::ToolCall::new(
+                "read", "Read"
+            ))),
             [TranscriptChange::Appended { index: 1 }]
         );
     }

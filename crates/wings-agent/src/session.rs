@@ -18,6 +18,7 @@ impl SessionId {
         Self(id.0.to_string())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn to_acp(&self) -> acp::SessionId {
         acp::SessionId::new(self.0.clone())
     }
@@ -68,6 +69,7 @@ impl SessionInfo {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn to_acp(&self) -> acp::SessionInfo {
         acp::SessionInfo::new(self.session_id.to_acp(), self.cwd.clone())
             .title(self.title.clone())
@@ -102,6 +104,7 @@ impl SessionQuery {
             .cursor(self.cursor.clone())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn from_acp(request: acp::ListSessionsRequest) -> Self {
         Self {
             cwd: request.cwd,
@@ -119,16 +122,19 @@ pub struct SessionPage {
 impl SessionPage {
     pub(crate) fn from_acp(page: acp::ListSessionsResponse) -> Self {
         Self {
-            sessions: page.sessions.into_iter().map(SessionInfo::from_acp).collect(),
+            sessions: page
+                .sessions
+                .into_iter()
+                .map(SessionInfo::from_acp)
+                .collect(),
             next_cursor: page.next_cursor,
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn to_acp(&self) -> acp::ListSessionsResponse {
-        acp::ListSessionsResponse::new(
-            self.sessions.iter().map(SessionInfo::to_acp).collect(),
-        )
-        .next_cursor(self.next_cursor.clone())
+        acp::ListSessionsResponse::new(self.sessions.iter().map(SessionInfo::to_acp).collect())
+            .next_cursor(self.next_cursor.clone())
     }
 }
 
@@ -219,9 +225,7 @@ impl ConfigOption {
         let kind = match &option.kind {
             acp::SessionConfigKind::Select(select) => {
                 let options = match &select.options {
-                    acp::SessionConfigSelectOptions::Ungrouped(options) => {
-                        options.iter().cloned().collect::<Vec<_>>()
-                    }
+                    acp::SessionConfigSelectOptions::Ungrouped(options) => options.clone(),
                     acp::SessionConfigSelectOptions::Grouped(groups) => groups
                         .iter()
                         .flat_map(|group| group.options.iter().cloned())
@@ -252,6 +256,7 @@ impl ConfigOption {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn to_acp(&self) -> acp::SessionConfigOption {
         match &self.kind {
             ConfigOptionKind::Select { current, choices } => acp::SessionConfigOption::select(
@@ -272,6 +277,7 @@ impl ConfigOption {
                 acp::SessionConfigOption::boolean(self.id.clone(), self.name.clone(), *current)
             }
         }
+        .description(self.description.clone())
     }
 }
 

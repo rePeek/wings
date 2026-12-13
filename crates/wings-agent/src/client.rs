@@ -3,20 +3,19 @@ use crate::agent::{
     Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnId, TurnReceipt,
 };
 use crate::model::ModelConfig;
-use crate::permission::{PermissionId, PermissionQueue, Permissions};
+use crate::permission::{PermissionId, PermissionQueue};
 use crate::provider::Providers;
 use crate::session::{
     Capabilities, Command, SessionInfo as DomainSessionInfo, SessionPage, SessionQuery,
 };
 use crate::submission::Submission;
-use crate::transcript::{Message, Role, Transcript, TranscriptChange};
+use crate::transcript::Transcript;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    AvailableCommand, CancelNotification, CloseSessionRequest,
-    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse,
+    AvailableCommand, CancelNotification, CloseSessionRequest, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -24,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, oneshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientEvent {
@@ -150,7 +149,6 @@ struct ClientInner {
     commands: async_channel::Sender<ClientCommand>,
     closed: async_channel::Receiver<()>,
     providers: Providers,
-    permissions: Permissions,
     events: broadcast::Sender<ClientEvent>,
     runtime: tokio::runtime::Handle,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -187,7 +185,6 @@ impl AgentClient {
         let (commands, mailbox) = async_channel::unbounded();
         let providers = Providers::new(commands.clone());
         let queue = PermissionQueue::new();
-        let permissions = queue.handle(commands.clone());
         let (events, _) = broadcast::channel(32);
 
         let goose_root = launch.goose_root.clone();
@@ -224,7 +221,6 @@ impl AgentClient {
             commands,
             closed,
             providers,
-            permissions,
             events,
             runtime: handle.clone(),
             thread: Mutex::new(None),
@@ -247,7 +243,6 @@ impl AgentClient {
     pub(crate) fn from_parts(
         commands: async_channel::Sender<ClientCommand>,
         providers: Providers,
-        permissions: Permissions,
         events: broadcast::Sender<ClientEvent>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
@@ -257,7 +252,6 @@ impl AgentClient {
                 commands,
                 closed,
                 providers,
-                permissions,
                 events,
                 runtime,
                 thread: Mutex::new(None),
@@ -278,7 +272,9 @@ impl AgentClient {
         self.inner.providers.snapshot()
     }
 
-    pub fn watch_providers(&self) -> tokio::sync::watch::Receiver<crate::provider::ProvidersSnapshot> {
+    pub fn watch_providers(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::provider::ProvidersSnapshot> {
         self.inner.providers.subscribe()
     }
 
@@ -305,7 +301,6 @@ impl AgentClient {
     pub async fn load_default_model(&self) -> Option<ModelConfig> {
         self.inner.providers.load_default_model().await
     }
-
 
     pub fn subscribe(&self) -> ClientEventReceiver {
         ClientEventReceiver {
@@ -542,10 +537,11 @@ impl AgentRuntime {
                 let _ = reply.send(self.unbind_session(agent));
             }
             ClientCommand::Capabilities { reply } => {
-                let result = self
-                    .connected()
-                    .await
-                    .map(|()| Capabilities::from_acp(&self.connection.as_ref().expect("connected").capabilities()));
+                let result = self.connected().await.map(|()| {
+                    Capabilities::from_acp(
+                        &self.connection.as_ref().expect("connected").capabilities(),
+                    )
+                });
                 let _ = reply.send(result);
             }
             ClientCommand::ShowError { agent, message } => {
@@ -564,12 +560,15 @@ impl AgentRuntime {
                     .agents
                     .get(&agent)
                     .and_then(|entry| entry.state.session_id().cloned());
-                let result = match session {
-                    Some(session) => {
-                        self.queue.resolve_for_session(&session, id, selection);
-                        Ok(())
-                    }
-                    None => Err(AgentError::new("the agent has no session")),
+                let result = if let Some(session) = session {
+                    self.queue
+                        .resolve_for_session(&session, id, selection)
+                        .then_some(())
+                        .ok_or_else(|| {
+                            AgentError::new("the permission request is not active for this session")
+                        })
+                } else {
+                    Err(AgentError::new("the agent has no session"))
                 };
                 self.sync_permissions();
                 let _ = reply.send(result);
@@ -723,11 +722,7 @@ impl AgentRuntime {
             .map_err(|_| AgentError::new("the connection is gone"))
     }
 
-    async fn request_session_page(
-        &mut self,
-        request: SessionQuery,
-        reply: SessionPageReply,
-    ) {
+    async fn request_session_page(&mut self, request: SessionQuery, reply: SessionPageReply) {
         if let Err(error) = self.connected().await {
             let _ = reply.send(Err(error));
             return;
@@ -1005,8 +1000,11 @@ impl AgentRuntime {
                         if let Some(transition) = transition {
                             self.apply_transition(agent, transition, follow_ups);
                         }
+                        self.sync_permissions();
                     }
                     Ok(_) => {
+                        self.queue.cancel_for_session(&session);
+                        self.sync_permissions();
                         if waiting.is_some_and(|id| self.agents.contains_key(&id)) {
                             self.load_for_waiting_agent(session, waiting, follow_ups);
                         } else if follow_ups == FollowUps::Dispatch {
@@ -1014,6 +1012,8 @@ impl AgentRuntime {
                         }
                     }
                     Err(error) => {
+                        self.queue.cancel_for_session(&session);
+                        self.sync_permissions();
                         if self.agents.contains_key(&agent) {
                             let transition = self
                                 .agents
@@ -1067,7 +1067,11 @@ impl AgentRuntime {
                     }
                 }
                 if let Some(reply) = reply {
-                    let _ = reply.send(result.map(SessionPage::from_acp).map_err(AgentError::from_any));
+                    let _ = reply.send(
+                        result
+                            .map(SessionPage::from_acp)
+                            .map_err(AgentError::from_any),
+                    );
                 } else {
                     let event = match result {
                         Ok(response) => ClientEvent::Listed(
@@ -1420,9 +1424,9 @@ mod command_discovery_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use crate::TurnOutcome;
     use crate::agent::StopReason;
     use crate::session::SessionId;
-    use crate::TurnOutcome;
     use crate::testing::{BackendEvent, Command, TestClient, fixtures};
     use agent_client_protocol::schema::v1::{
         SessionId as AcpSessionId, StopReason as AcpStopReason,

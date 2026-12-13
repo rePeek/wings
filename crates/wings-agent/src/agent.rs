@@ -1,10 +1,10 @@
-use crate::content::Content;
 use crate::client::ClientCommand;
+use crate::content::Content;
 use crate::model::ModelConfig;
+use crate::permission::PermissionView;
 use crate::session::{Capabilities, Command, ConfigOption, SessionId};
 use crate::submission::Submission;
 use crate::transcript::{Message, Role, Transcript, TranscriptChange};
-use crate::permission::PermissionView;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1 as acp;
 use std::fmt;
@@ -30,8 +30,8 @@ pub enum StopReason {
     Cancelled,
 }
 
-impl From<acp::StopReason> for StopReason {
-    fn from(reason: acp::StopReason) -> Self {
+impl StopReason {
+    fn from_acp(reason: acp::StopReason) -> Self {
         match reason {
             acp::StopReason::EndTurn => Self::EndTurn,
             acp::StopReason::MaxTokens => Self::MaxTokens,
@@ -692,9 +692,7 @@ impl AgentState {
                 .find_map(|block| match block {
                     Content::Image(_) if !caps.image => Some("image"),
                     Content::Audio(_) if !caps.audio => Some("audio"),
-                    Content::Resource(_) if !caps.embedded_context => {
-                        Some("embedded resource")
-                    }
+                    Content::Resource(_) if !caps.embedded_context => Some("embedded resource"),
                     _ => None,
                 })
         });
@@ -828,7 +826,10 @@ impl AgentState {
             })
     }
 
-    pub(crate) fn on_config_response(&mut self, options: Vec<acp::SessionConfigOption>) -> Transition {
+    pub(crate) fn on_config_response(
+        &mut self,
+        options: Vec<acp::SessionConfigOption>,
+    ) -> Transition {
         let step = self.pending_config.first().cloned();
         self.replace_options(options);
         let mut transition = self.status_transition(AgentStatus::Idle);
@@ -1066,7 +1067,7 @@ impl AgentState {
                 transition = transition.event(AgentEvent::TranscriptChanged(change));
                 TurnOutcome::Cancelled
             }
-            Ok(response) => TurnOutcome::Completed(response.stop_reason.into()),
+            Ok(response) => TurnOutcome::Completed(StopReason::from_acp(response.stop_reason)),
         };
         transition.merge(self.status_transition(AgentStatus::Idle));
         transition.merge(self.settle(outcome));
@@ -1290,7 +1291,7 @@ impl AgentEntry {
 mod tests {
     use crate::agent::{AgentEvent, AgentStatus, StopReason, Turn, TurnOutcome};
     use crate::model::ModelConfig;
-    use crate::session::{ConfigOption, SessionId};
+    use crate::session::SessionId;
     use crate::submission::Submission;
     use crate::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
@@ -2162,6 +2163,31 @@ mod tests {
         wait_permission_idle(&agent).await;
     }
 
+    #[tokio::test]
+    async fn only_the_owning_agent_can_answer_the_active_permission() {
+        let backend = TestClient::start();
+        let first = backend.open_session("one").await;
+        let second = backend.open_session("two").await;
+        let (one, mut one_reply) = fixtures::permission("one");
+        let (two, mut two_reply) = fixtures::permission("two");
+        backend.feed(BackendEvent::Permission(Box::new(one))).await;
+        backend.feed(BackendEvent::Permission(Box::new(two))).await;
+        let active = wait_permission(&first).await;
+        assert!(second.snapshot().permission().is_none());
+        assert!(second.resolve_permission(active.id, None).await.is_err());
+        one_reply.assert_pending();
+        two_reply.assert_pending();
+        first.resolve_permission(active.id, None).await.unwrap();
+        one_reply.assert_cancelled();
+        let promoted = wait_permission(&second).await;
+        assert!(first.snapshot().permission().is_none());
+        second
+            .resolve_permission(promoted.id, Some("allow".into()))
+            .await
+            .unwrap();
+        two_reply.assert_selected("allow");
+    }
+
     async fn wait_permission(agent: &crate::Agent) -> crate::PermissionView {
         let mut watch = agent.watch();
         for _ in 0..500 {
@@ -2184,7 +2210,8 @@ mod tests {
             if watch.borrow_and_update().permission().is_none() {
                 return;
             }
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), watch.changed()).await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(20), watch.changed()).await;
         }
         panic!("the permission queue never emptied");
     }

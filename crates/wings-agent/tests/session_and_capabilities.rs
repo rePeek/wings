@@ -1,13 +1,14 @@
 #![cfg(feature = "testing")]
 
-use agent_client_protocol::schema::v1::PromptResponse;
+use agent_client_protocol::schema::v1::{
+    AgentCapabilities, PromptResponse, SessionCapabilities as AcpSessionCapabilities,
+    StopReason as AcpStopReason,
+};
 use std::{path::PathBuf, time::Duration};
 use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
 use wings_agent::{
-    AgentCapabilities, AgentEvent, AgentStatus, AudioContent, ContentBlock, EmbeddedResource,
-    EmbeddedResourceResource, ImageContent, ListSessionsRequest, ListSessionsResponse,
-    ResourceLink, SessionCapabilities, SessionId, SessionInfo, StopReason, Submission,
-    TextResourceContents, Turn, TurnOutcome,
+    AgentEvent, AgentStatus, Audio, Content, Image, Resource, ResourceKind, ResourceLink,
+    SessionId, SessionInfo, SessionQuery, StopReason, Submission, Turn, TurnOutcome,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -25,10 +26,10 @@ async fn capabilities_are_published_without_a_session_and_cleared_on_disconnect(
     let first = backend.create().await;
     assert!(first.snapshot().capabilities().is_none());
     let caps = backend.client().capabilities().await.unwrap();
-    assert!(caps.prompt_capabilities.image);
-    assert_eq!(first.snapshot().capabilities(), Some(caps.as_ref()));
+    assert!(caps.prompt.image);
+    assert_eq!(first.snapshot().capabilities(), Some(&caps));
     let second = backend.create().await;
-    assert_eq!(second.snapshot().capabilities(), Some(caps.as_ref()));
+    assert_eq!(second.snapshot().capabilities(), Some(&caps));
     assert!(backend.commands().is_empty());
 
     backend
@@ -38,7 +39,7 @@ async fn capabilities_are_published_without_a_session_and_cleared_on_disconnect(
         .wait(&first, |snapshot| snapshot.capabilities().is_none())
         .await;
     let reconnected = backend.client().capabilities().await.unwrap();
-    assert_eq!(second.snapshot().capabilities(), Some(reconnected.as_ref()));
+    assert_eq!(second.snapshot().capabilities(), Some(&reconnected));
     backend.client().shutdown().await.unwrap();
     assert!(second.snapshot().capabilities().is_none());
 }
@@ -50,20 +51,28 @@ async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_sessio
     let cases = [
         (
             "image",
-            ContentBlock::Image(ImageContent::new("aW1hZ2U=", "image/png")),
+            Content::Image(Image {
+                data: "aW1hZ2U=".into(),
+                mime_type: "image/png".into(),
+                uri: None,
+            }),
         ),
         (
             "audio",
-            ContentBlock::Audio(AudioContent::new("YXVkaW8=", "audio/wav")),
+            Content::Audio(Audio {
+                data: "YXVkaW8=".into(),
+                mime_type: "audio/wav".into(),
+            }),
         ),
         (
             "embedded resource",
-            ContentBlock::Resource(EmbeddedResource::new(
-                EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
-                    "note",
-                    "file:///note",
-                )),
-            )),
+            Content::Resource(Resource {
+                resource: ResourceKind::Text {
+                    text: "note".into(),
+                    uri: "file:///note".into(),
+                    mime_type: None,
+                },
+            }),
         ),
     ];
     for (kind, block) in cases {
@@ -82,7 +91,14 @@ async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_sessio
         assert!(backend.commands().is_empty());
     }
 
-    let link = ContentBlock::ResourceLink(ResourceLink::new("note", "file:///note"));
+    let link = Content::ResourceLink(ResourceLink {
+        name: "note".into(),
+        uri: "file:///note".into(),
+        description: None,
+        mime_type: None,
+        size: None,
+        title: None,
+    });
     let turn = agent
         .submit(Submission {
             input: vec![link.clone()],
@@ -101,7 +117,7 @@ async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_sessio
         panic!("expected the link prompt")
     };
     assert_eq!(content, vec![link]);
-    backend.stream_then_finish(&["done"], Ok(PromptResponse::new(StopReason::EndTurn)));
+    backend.stream_then_finish(&["done"], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
     assert_eq!(
         result(turn).await,
         TurnOutcome::Completed(StopReason::EndTurn)
@@ -109,7 +125,7 @@ async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_sessio
     assert!(
         backend
             .client()
-            .list_sessions_page(ListSessionsRequest::new())
+            .list_sessions_page(SessionQuery::new())
             .await
             .is_err()
     );
@@ -120,13 +136,18 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
     let backend = TestClient::start();
     let image_agent = backend.open_session("image").await;
     let text_agent = backend.open_session("text").await;
-    let image = ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png"));
-    let resource = ContentBlock::Resource(EmbeddedResource::new(
-        EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
-            "image context",
-            "file:///context.txt",
-        )),
-    ));
+    let image = Content::Image(Image {
+        data: "iVBORw0KGgo=".into(),
+        mime_type: "image/png".into(),
+        uri: None,
+    });
+    let resource = Content::Resource(Resource {
+        resource: ResourceKind::Text {
+            text: "image context".into(),
+            uri: "file:///context.txt".into(),
+            mime_type: None,
+        },
+    });
     let image_turn = image_agent
         .submit(Submission {
             input: vec!["describe".into()],
@@ -148,7 +169,7 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
     );
     backend.stream_then_finish(
         &["image answer"],
-        Ok(PromptResponse::new(StopReason::EndTurn)),
+        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
     );
     assert_eq!(
         result(image_turn).await,
@@ -158,7 +179,7 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
     assert_eq!(text_agent.status(), AgentStatus::Executing);
     backend.stream_then_finish(
         &["text answer"],
-        Ok(PromptResponse::new(StopReason::EndTurn)),
+        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
     );
     assert_eq!(
         result(text_turn).await,
@@ -171,14 +192,17 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
 async fn filtered_listing_preserves_cursors_and_the_directory_used_to_resume() {
     let backend = TestClient::start();
     let directory = std::env::temp_dir().join("wings-stored-project");
-    let request = ListSessionsRequest::new().cwd(directory.clone());
+    let request = SessionQuery::new().cwd(directory.clone());
     let first = {
         let fetch = backend.client().list_sessions_page(request.clone());
         let answer = async {
             assert_eq!(backend.next().await, Command::ListPage(request.clone()));
             backend
                 .feed(BackendEvent::Session(SessionEvent::ListedPage(
-                    ListSessionsResponse::new(vec![]).next_cursor("opaque:page-2".to_owned()),
+                    wings_agent::SessionPage {
+                        sessions: vec![],
+                        next_cursor: Some("opaque:page-2".to_owned()),
+                    },
                 )))
                 .await;
         };
@@ -220,7 +244,7 @@ async fn filtered_listing_preserves_cursors_and_the_directory_used_to_resume() {
     assert!(
         backend
             .client()
-            .list_sessions_page(ListSessionsRequest::new().cwd(PathBuf::from("relative")))
+            .list_sessions_page(SessionQuery::new().cwd(PathBuf::from("relative")))
             .await
             .is_err()
     );
@@ -235,7 +259,7 @@ async fn close_releases_a_binding_without_deleting_the_session() {
     let turn = agent.submit(Submission::text("hello")).await.unwrap();
     assert!(matches!(backend.next().await, Command::Prompt { .. }));
     assert!(agent.close().await.is_err());
-    backend.stream_then_finish(&["answer"], Ok(PromptResponse::new(StopReason::EndTurn)));
+    backend.stream_then_finish(&["answer"], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
     assert_eq!(
         result(turn).await,
         TurnOutcome::Completed(StopReason::EndTurn)
@@ -259,7 +283,7 @@ async fn close_is_local_when_the_backend_cannot_close_sessions() {
     let backend = TestClient::with_capabilities(
         AgentCapabilities::new()
             .load_session(true)
-            .session_capabilities(SessionCapabilities::new()),
+            .session_capabilities(AcpSessionCapabilities::new()),
     );
     let agent = backend.open_session("stored").await;
     agent.close().await.unwrap();
@@ -287,9 +311,7 @@ async fn a_load_abandoned_by_its_last_handle_closes_the_backend_session() {
 #[tokio::test]
 async fn shutdown_ends_a_pending_listing() {
     let backend = TestClient::start();
-    let fetch = backend
-        .client()
-        .list_sessions_page(ListSessionsRequest::new());
+    let fetch = backend.client().list_sessions_page(SessionQuery::new());
     let shutdown = async {
         assert_eq!(backend.next().await, Command::List);
         backend.client().shutdown().await.unwrap();
@@ -314,7 +336,14 @@ async fn turn_results_and_observers_preserve_protocol_stop_reasons() {
         let mut events = agent.subscribe();
         let turn = agent.submit(Submission::text("answer")).await.unwrap();
         assert!(matches!(backend.next().await, Command::Prompt { .. }));
-        backend.stream_then_finish(&[], Ok(PromptResponse::new(reason)));
+        let acp_reason = match reason {
+            StopReason::EndTurn => AcpStopReason::EndTurn,
+            StopReason::MaxTokens => AcpStopReason::MaxTokens,
+            StopReason::MaxTurnRequests => AcpStopReason::MaxTurnRequests,
+            StopReason::Refusal => AcpStopReason::Refusal,
+            StopReason::Cancelled => AcpStopReason::Cancelled,
+        };
+        backend.stream_then_finish(&[], Ok(PromptResponse::new(acp_reason)));
         let expected = if reason == StopReason::Cancelled {
             TurnOutcome::Cancelled
         } else {

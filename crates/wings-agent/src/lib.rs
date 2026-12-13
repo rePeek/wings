@@ -20,6 +20,7 @@ pub use permission::{PermissionId, PermissionSnapshot, PermissionView};
 pub use provider::{
     ConfigKey, Defaults, DeviceCode, Provider, ProviderModel, ProvidersSnapshot, RequestState,
 };
+pub use provider::{editable_keys, needs_sign_in, uses_api_key, visible_in_models};
 pub use session::{
     Capabilities, Command, ConfigChoice, ConfigOption, ConfigOptionKind, PromptCapabilities,
     SessionCapabilities, SessionId, SessionInfo, SessionPage, SessionQuery,

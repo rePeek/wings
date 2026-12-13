@@ -46,6 +46,9 @@ mod tests {
         assert_eq!(submission.input.len(), 1);
         assert!(submission.attachments.is_empty());
         assert_eq!(submission.input_text(), "keep me");
-        assert_eq!(submission.assemble(), vec![crate::Content::Text("keep me".into()).to_acp()]);
+        assert_eq!(
+            submission.assemble(),
+            vec![crate::Content::Text("keep me".into()).to_acp()]
+        );
     }
 }

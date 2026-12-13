@@ -230,10 +230,6 @@ impl Providers {
         self.snapshot.subscribe()
     }
 
-    pub fn model_config(&self, provider: &str, model: &str) -> Option<ModelConfig> {
-        self.snapshot().model_config(provider, model)
-    }
-
     pub fn default_model_config(&self) -> Option<ModelConfig> {
         self.snapshot().default_model_config()
     }
@@ -534,15 +530,16 @@ mod tests {
     fn a_provider_entry_becomes_a_model_config() {
         let (providers, _requests) = providers();
         providers.set_providers(vec![openai()]);
+        let snapshot = providers.snapshot();
         assert_eq!(
-            providers.model_config("openai", "gpt-5-mini"),
+            snapshot.model_config("openai", "gpt-5-mini"),
             Some(ModelConfig::new("openai", "gpt-5-mini"))
         );
         assert_eq!(
-            providers.model_config("openai", ""),
+            snapshot.model_config("openai", ""),
             Some(ModelConfig::new("openai", "gpt-5"))
         );
-        assert_eq!(providers.model_config("nobody", "gpt-5"), None);
+        assert_eq!(snapshot.model_config("nobody", "gpt-5"), None);
     }
 
     #[test]

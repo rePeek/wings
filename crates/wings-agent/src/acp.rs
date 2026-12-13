@@ -10,7 +10,9 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 use crate::permission::PermissionId;
-use crate::provider::{Defaults, DeviceCode, Provider, ProviderAction, ProviderResult, ProviderSetup};
+use crate::provider::{
+    Defaults, DeviceCode, Provider, ProviderAction, ProviderResult, ProviderSetup,
+};
 
 pub struct PendingPermission {
     id: PermissionId,
@@ -82,7 +84,6 @@ impl PendingPermission {
 }
 
 const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
-
 
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     let mut config = AcpAgentConfig::new("goose")
