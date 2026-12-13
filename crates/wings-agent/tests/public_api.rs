@@ -1,8 +1,7 @@
 use wings_agent::{
-    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, ListSessionsRequest,
-    Message, ModelConfig, StopReason, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
+    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, Message, ModelConfig,
+    SessionQuery, StopReason, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
 };
-
 #[test]
 fn the_public_api_needs_no_runtime() {
     let model = ModelConfig::new("openai", "gpt-5");
@@ -94,10 +93,10 @@ async fn the_client_lists_and_resumes_stored_sessions() {
         .capabilities()
         .await
         .expect("the backend initializes");
-    if capabilities.session_capabilities.list.is_none() {
+    if !capabilities.sessions.list {
         assert!(
             client
-                .list_sessions_page(ListSessionsRequest::new())
+                .list_sessions_page(SessionQuery::new())
                 .await
                 .is_err()
         );
@@ -106,7 +105,7 @@ async fn the_client_lists_and_resumes_stored_sessions() {
     }
     let page = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        client.list_sessions_page(ListSessionsRequest::new()),
+        client.list_sessions_page(SessionQuery::new()),
     )
     .await
     .expect("a listing answer")

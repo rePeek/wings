@@ -1288,15 +1288,36 @@ impl AgentEntry {
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::{AgentEvent, AgentStatus, Turn, TurnOutcome};
+    use crate::agent::{AgentEvent, AgentStatus, StopReason, Turn, TurnOutcome};
     use crate::model::ModelConfig;
+    use crate::session::{ConfigOption, SessionId};
     use crate::submission::Submission;
     use crate::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
     };
     use agent_client_protocol::schema::v1::{
-        PromptResponse, SessionConfigOptionValue, SessionId, StopReason,
+        PromptResponse, SessionConfigOptionValue, SessionId as AcpSessionId,
+        StopReason as AcpStopReason,
     };
+
+    fn acp_select(
+        id: &str,
+        current: &str,
+        choices: &[&str],
+    ) -> agent_client_protocol::schema::v1::SessionConfigOption {
+        use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigSelectOption};
+        SessionConfigOption::select(
+            id.to_owned(),
+            id.to_owned(),
+            current.to_owned(),
+            choices
+                .iter()
+                .map(|choice| {
+                    SessionConfigSelectOption::new((*choice).to_owned(), (*choice).to_owned())
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
 
     pub(super) async fn turn_result(turn: Turn) -> TurnOutcome {
         tokio::time::timeout(std::time::Duration::from_secs(5), turn.result())
@@ -1315,23 +1336,23 @@ mod tests {
         })
     }
 
-    fn select(
-        id: &str,
-        current: &str,
-        choices: &[&str],
-    ) -> agent_client_protocol::schema::v1::SessionConfigOption {
-        use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigSelectOption};
-        SessionConfigOption::select(
-            id.to_owned(),
-            id.to_owned(),
-            current.to_owned(),
-            choices
-                .iter()
-                .map(|choice| {
-                    SessionConfigSelectOption::new((*choice).to_owned(), (*choice).to_owned())
-                })
-                .collect::<Vec<_>>(),
-        )
+    fn select(id: &str, current: &str, choices: &[&str]) -> crate::session::ConfigOption {
+        use crate::session::{ConfigChoice, ConfigOptionKind};
+        crate::session::ConfigOption {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: None,
+            kind: ConfigOptionKind::Select {
+                current: current.to_owned(),
+                choices: choices
+                    .iter()
+                    .map(|choice| ConfigChoice {
+                        value: (*choice).to_owned(),
+                        label: (*choice).to_owned(),
+                    })
+                    .collect(),
+            },
+        }
     }
 
     fn model(provider: &str, model: &str, effort: Option<&str>) -> ModelConfig {
@@ -1441,7 +1462,7 @@ mod tests {
         agents
             .feed(BackendEvent::Session(SessionEvent::Finished {
                 id: SessionId::new("one"),
-                result: Ok(PromptResponse::new(StopReason::Cancelled)),
+                result: Ok(PromptResponse::new(AcpStopReason::Cancelled)),
             }))
             .await;
         assert_eq!(turn_result(turn).await, TurnOutcome::Cancelled);
@@ -1459,7 +1480,7 @@ mod tests {
         agents
             .feed(BackendEvent::Session(SessionEvent::Finished {
                 id: SessionId::new("one"),
-                result: Ok(PromptResponse::new(StopReason::EndTurn)),
+                result: Ok(PromptResponse::new(AcpStopReason::EndTurn)),
             }))
             .await;
         agents.wait_status(&agent, AgentStatus::Idle).await;
@@ -1467,7 +1488,7 @@ mod tests {
         agents
             .feed(BackendEvent::Session(SessionEvent::Finished {
                 id: SessionId::new("one"),
-                result: Ok(PromptResponse::new(StopReason::EndTurn)),
+                result: Ok(PromptResponse::new(AcpStopReason::EndTurn)),
             }))
             .await;
         assert_eq!(agent.snapshot().completed_turns(), 1);
@@ -1514,13 +1535,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_can_carry_more_than_prose() {
-        use agent_client_protocol::schema::v1::{ContentBlock, ResourceLink};
+        use crate::content::{Content, ResourceLink};
 
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let excerpt: ContentBlock = "Document excerpt".to_owned().into();
-        let link: ContentBlock =
-            ContentBlock::ResourceLink(ResourceLink::new("file:///doc.pdf", "doc.pdf"));
+        let excerpt: Content = "Document excerpt".into();
+        let link: Content = Content::ResourceLink(ResourceLink {
+            name: "doc.pdf".into(),
+            uri: "file:///doc.pdf".into(),
+            description: None,
+            mime_type: None,
+            size: None,
+            title: None,
+        });
         agents.prompt_blocks(&agent, vec![excerpt, link]).await;
 
         let Command::Prompt { content, .. } = agents.next().await else {
@@ -1762,7 +1789,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
-        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         assert_eq!(
             turn_result(turn).await,
             TurnOutcome::Completed(StopReason::EndTurn)
@@ -1790,11 +1817,11 @@ mod tests {
 
         let mut state = AgentState::new(AgentId::new(1), model("first", "model-a", Some("high")));
         state.bind(
-            SessionId::new("one"),
+            AcpSessionId::new("one"),
             vec![
-                select("provider", "first", &["first", "alias"]),
-                select("model", "model-a", &["model-a"]),
-                select("thinking_effort", "high", &["high"]),
+                acp_select("provider", "first", &["first", "alias"]),
+                acp_select("model", "model-a", &["model-a"]),
+                acp_select("thinking_effort", "high", &["high"]),
             ],
         );
         assert_eq!(state.snapshot().model().effort(), Some("high"));
@@ -1805,8 +1832,8 @@ mod tests {
         assert_eq!(state.requested.model(), Some("model-a"));
 
         let response = state.on_config_response(vec![
-            select("provider", "canonical", &["first", "canonical"]),
-            select("model", "model-b", &["model-b"]),
+            acp_select("provider", "canonical", &["first", "canonical"]),
+            acp_select("model", "model-b", &["model-b"]),
         ]);
         assert!(response.request.is_none());
         assert_eq!(state.status(), AgentStatus::Idle);
@@ -1867,7 +1894,7 @@ mod tests {
             .await;
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
         assert_eq!(agent.snapshot().model().model(), Some("model-a"));
-        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         assert_eq!(
             turn_result(turn).await,
             TurnOutcome::Completed(StopReason::EndTurn)
@@ -1957,7 +1984,7 @@ mod tests {
                 content: vec!["question".into(), "context".into()],
             }
         );
-        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         assert_eq!(
             turn_result(retry).await,
             TurnOutcome::Completed(StopReason::EndTurn)
@@ -2015,7 +2042,7 @@ mod tests {
         assert_eq!(first.snapshot().messages().len(), 1);
         assert_eq!(second.snapshot().messages()[1].text(), "answer two");
 
-        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         assert_eq!(
             turn_result(first_turn).await,
             TurnOutcome::Completed(StopReason::EndTurn)
@@ -2032,7 +2059,7 @@ mod tests {
     fn history(session: &str, text: &str) -> BackendEvent {
         BackendEvent::Session(SessionEvent::Update(Box::new(
             agent_client_protocol::schema::v1::SessionNotification::new(
-                SessionId::new(session.to_owned()),
+                AcpSessionId::new(session.to_owned()),
                 agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
                     agent_client_protocol::schema::v1::ContentChunk::new(text.to_owned().into()),
                 ),
@@ -2071,13 +2098,12 @@ mod tests {
         };
         agents
             .feed(BackendEvent::Session(SessionEvent::Listed {
-                sessions: vec![
-                    agent_client_protocol::schema::v1::SessionInfo::new(
-                        SessionId::new("one"),
-                        std::path::PathBuf::from("/"),
-                    )
-                    .title("First chat"),
-                ],
+                sessions: vec![crate::session::SessionInfo {
+                    session_id: SessionId::new("one"),
+                    cwd: std::path::PathBuf::from("/"),
+                    title: Some("First chat".into()),
+                    additional_directories: Vec::new(),
+                }],
             }))
             .await;
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
@@ -2086,13 +2112,12 @@ mod tests {
             .expect("the client is alive");
         assert_eq!(
             event,
-            crate::ClientEvent::Listed(vec![
-                agent_client_protocol::schema::v1::SessionInfo::new(
-                    SessionId::new("one"),
-                    std::path::PathBuf::from("/"),
-                )
-                .title("First chat")
-            ])
+            crate::ClientEvent::Listed(vec![crate::session::SessionInfo {
+                session_id: SessionId::new("one"),
+                cwd: std::path::PathBuf::from("/"),
+                title: Some("First chat".into()),
+                additional_directories: Vec::new(),
+            }])
         );
     }
 
@@ -2118,45 +2143,29 @@ mod tests {
     #[tokio::test]
     async fn permissions_are_queued_only_for_sessions_an_agent_holds() {
         let agents = TestClient::start();
-        let permissions = agents.client().permissions();
         let (unknown, mut unknown_reply) = fixtures::permission("nobody");
         agents
             .feed(BackendEvent::Permission(Box::new(unknown)))
             .await;
         unknown_reply.assert_cancelled();
 
-        let _agent = agents.open_session("one").await;
+        let agent = agents.open_session("one").await;
         let (known, mut known_reply) = fixtures::permission("one");
         agents.feed(BackendEvent::Permission(Box::new(known))).await;
-        let active = wait_permission(&permissions, |snapshot| snapshot.active.is_some()).await;
+        let permission = wait_permission(&agent).await;
         known_reply.assert_pending();
-        permissions
-            .resolve(active.id, Some("allow".into()))
+        agent
+            .resolve_permission(permission.id, Some("allow".into()))
             .await
             .expect("the answer is accepted");
         known_reply.assert_selected("allow");
-        let mut watch = permissions.subscribe();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if watch.borrow_and_update().active.is_none() {
-                    return;
-                }
-                let _ = watch.changed().await;
-            }
-        })
-        .await
-        .expect("the queue is empty");
+        wait_permission_idle(&agent).await;
     }
 
-    async fn wait_permission(
-        permissions: &crate::Permissions,
-        reached: impl Fn(&crate::PermissionSnapshot) -> bool,
-    ) -> crate::PermissionView {
-        let mut watch = permissions.subscribe();
+    async fn wait_permission(agent: &crate::Agent) -> crate::PermissionView {
+        let mut watch = agent.watch();
         for _ in 0..500 {
-            if reached(&watch.borrow_and_update())
-                && let Some(active) = permissions.active()
-            {
+            if let Some(active) = watch.borrow_and_update().permission().cloned() {
                 return active;
             }
             if tokio::time::timeout(std::time::Duration::from_millis(20), watch.changed())
@@ -2166,7 +2175,18 @@ mod tests {
                 continue;
             }
         }
-        panic!("the permission queue did not reach the expected state");
+        panic!("the agent never observed its permission");
+    }
+
+    async fn wait_permission_idle(agent: &crate::Agent) {
+        let mut watch = agent.watch();
+        for _ in 0..500 {
+            if watch.borrow_and_update().permission().is_none() {
+                return;
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), watch.changed()).await;
+        }
+        panic!("the permission queue never emptied");
     }
 
     #[tokio::test]
@@ -2319,7 +2339,7 @@ mod tests {
 
         agents.stream_then_finish(
             &["first ", "answer"],
-            Ok(PromptResponse::new(StopReason::EndTurn)),
+            Ok(PromptResponse::new(AcpStopReason::EndTurn)),
         );
         let completed = TurnOutcome::Completed(StopReason::EndTurn);
         assert_eq!(turn_result(turn).await, completed);
@@ -2396,7 +2416,7 @@ mod tests {
             }))
             .await;
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
-        agents.stream_then_finish(&[], Ok(PromptResponse::new(StopReason::EndTurn)));
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         assert_eq!(
             turn_result(turn).await,
             TurnOutcome::Completed(StopReason::EndTurn)
@@ -2410,7 +2430,7 @@ mod tests {
 
         let (commands, _) = async_channel::unbounded();
         let (mut entry, agent) = AgentEntry::new(AgentId::new(1), ModelConfig::default(), commands);
-        let transition = entry.state.bind(SessionId::new("one"), Vec::new());
+        let transition = entry.state.bind(AcpSessionId::new("one"), Vec::new());
         entry.publish(transition);
         let submission = Submission::text("keep me");
         let (mut receipt, transition) = entry.state.submit(submission.clone()).unwrap();
@@ -2423,7 +2443,7 @@ mod tests {
         entry.publish(transition);
         let transition = entry
             .state
-            .finish(receipt.id, Ok(PromptResponse::new(StopReason::EndTurn)));
+            .finish(receipt.id, Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         entry.publish(transition);
 
         let TurnOutcome::Rejected(rejection) = receipt.outcome.try_recv().unwrap() else {
@@ -2440,11 +2460,12 @@ mod tests {
 
 #[cfg(test)]
 mod closing_tests {
-    use crate::agent::AgentStatus;
-    use crate::agent::TurnOutcome;
+    use crate::agent::{AgentStatus, StopReason, TurnOutcome};
+    use crate::session::SessionId;
     use crate::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
     use agent_client_protocol::schema::v1::{
-        ContentChunk, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+        ContentChunk, PromptResponse, SessionId as AcpSessionId, SessionNotification,
+        SessionUpdate, StopReason as AcpStopReason,
     };
 
     #[tokio::test]
@@ -2479,7 +2500,7 @@ mod closing_tests {
         agents
             .feed(BackendEvent::Session(SessionEvent::Finished {
                 id: SessionId::new("one"),
-                result: Ok(PromptResponse::new(StopReason::EndTurn)),
+                result: Ok(PromptResponse::new(AcpStopReason::EndTurn)),
             }))
             .await;
         agents.wait_status(&agent, AgentStatus::Idle).await;
@@ -2545,7 +2566,7 @@ mod closing_tests {
 
     fn chunk(session: &str, text: &str) -> BackendEvent {
         BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
-            SessionId::new(session),
+            AcpSessionId::new(session),
             SessionUpdate::AgentMessageChunk(ContentChunk::new(text.to_owned().into())),
         ))))
     }
@@ -2554,11 +2575,12 @@ mod closing_tests {
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+    use crate::content::{Content, Image, ResourceLink};
+    use crate::session::SessionId;
     use crate::submission::Submission;
     use crate::testing::{BackendEvent, Command, SessionEvent, TestClient};
-    use agent_client_protocol::schema::v1::{ContentBlock, ImageContent, ResourceLink, SessionId};
 
-    fn block(text: &str) -> ContentBlock {
+    fn block(text: &str) -> Content {
         text.to_owned().into()
     }
 
@@ -2571,8 +2593,19 @@ mod submission_tests {
             input: vec![block("the question")],
             attachments: vec![
                 block("the file"),
-                ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png")),
-                ContentBlock::ResourceLink(ResourceLink::new("file:///doc.pdf", "doc.pdf")),
+                Content::Image(Image {
+                    data: "iVBORw0KGgo=".into(),
+                    mime_type: "image/png".into(),
+                    uri: None,
+                }),
+                Content::ResourceLink(ResourceLink {
+                    name: "doc.pdf".into(),
+                    uri: "file:///doc.pdf".into(),
+                    description: None,
+                    mime_type: None,
+                    size: None,
+                    title: None,
+                }),
             ],
         };
         agent
@@ -2588,8 +2621,19 @@ mod submission_tests {
             vec![
                 block("the question"),
                 block("the file"),
-                ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png")),
-                ContentBlock::ResourceLink(ResourceLink::new("file:///doc.pdf", "doc.pdf")),
+                Content::Image(Image {
+                    data: "iVBORw0KGgo=".into(),
+                    mime_type: "image/png".into(),
+                    uri: None,
+                }),
+                Content::ResourceLink(ResourceLink {
+                    name: "doc.pdf".into(),
+                    uri: "file:///doc.pdf".into(),
+                    description: None,
+                    mime_type: None,
+                    size: None,
+                    title: None,
+                }),
             ]
         );
 
@@ -2664,7 +2708,7 @@ mod submission_tests {
         agents
             .feed(BackendEvent::Session(SessionEvent::Update(Box::new(
                 agent_client_protocol::schema::v1::SessionNotification::new(
-                    SessionId::new("one"),
+                    agent_client_protocol::schema::v1::SessionId::new("one"),
                     agent_client_protocol::schema::v1::SessionUpdate::UserMessageChunk(
                         agent_client_protocol::schema::v1::ContentChunk::new(
                             "replayed".to_owned().into(),
@@ -2693,20 +2737,24 @@ mod submission_tests {
 
 #[cfg(test)]
 mod multimodal_submission_tests {
+    use crate::content::{Content, Image};
     use crate::submission::Submission;
     use crate::testing::{Command, TestClient};
-    use agent_client_protocol::schema::v1::{ContentBlock, ImageContent};
 
     #[tokio::test]
     async fn an_image_input_survives_assembly() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let image = ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png"));
+        let image = Content::Image(Image {
+            data: "iVBORw0KGgo=".into(),
+            mime_type: "image/png".into(),
+            uri: None,
+        });
         let expected = image.clone();
 
         agent
             .submit(Submission {
-                input: vec![block("tell me"), image],
+                input: vec![Content::from("tell me"), image],
                 ..Submission::default()
             })
             .await
@@ -2718,21 +2766,22 @@ mod multimodal_submission_tests {
         assert_eq!(content.len(), 2);
         assert_eq!(content.last(), Some(&expected));
     }
-
-    fn block(text: &str) -> ContentBlock {
-        text.to_owned().into()
-    }
 }
 
 #[cfg(test)]
 mod available_command_tests {
     use super::AgentStatus;
+    use crate::session::Command as SlashCommand;
     use crate::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
     use agent_client_protocol::schema::v1::{
         AvailableCommand, AvailableCommandsUpdate, SessionNotification, SessionUpdate,
     };
 
-    async fn report(agents: &TestClient, session: &str, commands: Vec<AvailableCommand>) {
+    async fn report(agents: &TestClient, session: &str, commands: Vec<SlashCommand>) {
+        let commands = commands
+            .into_iter()
+            .map(|command| AvailableCommand::new(command.name, command.description))
+            .collect();
         agents
             .feed(BackendEvent::Session(SessionEvent::Update(Box::new(
                 SessionNotification::new(
@@ -2743,8 +2792,12 @@ mod available_command_tests {
             .await;
     }
 
-    fn command(name: &str) -> AvailableCommand {
-        AvailableCommand::new(name, "A test command")
+    fn command(name: &str) -> SlashCommand {
+        SlashCommand {
+            name: name.to_owned(),
+            description: "A test command".to_owned(),
+            input_hint: None,
+        }
     }
 
     #[tokio::test]

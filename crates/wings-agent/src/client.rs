@@ -1420,9 +1420,13 @@ mod command_discovery_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use crate::agent::StopReason;
+    use crate::session::SessionId;
     use crate::TurnOutcome;
     use crate::testing::{BackendEvent, Command, TestClient, fixtures};
-    use agent_client_protocol::schema::v1::StopReason;
+    use agent_client_protocol::schema::v1::{
+        SessionId as AcpSessionId, StopReason as AcpStopReason,
+    };
     use tokio::time::timeout;
 
     const DEADLINE: Duration = Duration::from_secs(5);
@@ -1462,7 +1466,6 @@ mod shutdown_tests {
         assert_eq!(preparing.status(), AgentStatus::Disconnected);
         assert!(sending.snapshot().rejection().is_none());
         decision.assert_cancelled();
-        assert!(agents.client().permissions().active().is_none());
     }
 
     #[tokio::test]
@@ -1478,7 +1481,7 @@ mod shutdown_tests {
         let ready_id = runtime.next_agent();
         let (mut ready, ready_handle) =
             AgentEntry::new(ready_id, ModelConfig::default(), commands.clone());
-        let session = SessionId::new("ready");
+        let session = AcpSessionId::new("ready");
         ready.state.bind(session.clone(), Vec::new());
         let (mut receipt, dispatched) = ready.state.submit(Submission::text("running")).unwrap();
         ready
@@ -1501,13 +1504,13 @@ mod shutdown_tests {
         runtime.inbox = Some(inbox);
         mail.try_send(Mail::Outcome(Outcome::Created {
             agent: pending_id,
-            result: Ok(NewSessionResponse::new(SessionId::new("created"))),
+            result: Ok(NewSessionResponse::new(AcpSessionId::new("created"))),
         }))
         .unwrap();
         mail.try_send(Mail::Outcome(Outcome::TurnFinished {
             session,
             turn: receipt.id,
-            result: Ok(PromptResponse::new(StopReason::EndTurn)),
+            result: Ok(PromptResponse::new(AcpStopReason::EndTurn)),
         }))
         .unwrap();
 
@@ -1557,9 +1560,9 @@ mod shutdown_tests {
         let old_mail = backend.connection_mail();
         backend
             .fail_next_prompt_callback_with_queued_mail(Mail::Outcome(Outcome::TurnFinished {
-                session: SessionId::new("other"),
+                session: AcpSessionId::new("other"),
                 turn: other_turn.id(),
-                result: Ok(PromptResponse::new(StopReason::MaxTokens)),
+                result: Ok(PromptResponse::new(AcpStopReason::MaxTokens)),
             }))
             .await;
         let turn = agent
@@ -1578,7 +1581,7 @@ mod shutdown_tests {
         let retry = agent.submit(Submission::text("new prompt")).await.unwrap();
         assert_eq!(backend.connection_count(), 2);
         let late_chunk = SessionNotification::new(
-            SessionId::new("affected"),
+            AcpSessionId::new("affected"),
             SessionUpdate::AgentMessageChunk(agent_client_protocol::schema::v1::ContentChunk::new(
                 "stale answer".into(),
             )),

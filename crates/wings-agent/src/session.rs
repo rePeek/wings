@@ -67,6 +67,12 @@ impl SessionInfo {
             additional_directories: info.additional_directories,
         }
     }
+
+    pub(crate) fn to_acp(&self) -> acp::SessionInfo {
+        acp::SessionInfo::new(self.session_id.to_acp(), self.cwd.clone())
+            .title(self.title.clone())
+            .additional_directories(self.additional_directories.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,6 +101,13 @@ impl SessionQuery {
             .cwd(self.cwd.clone())
             .cursor(self.cursor.clone())
     }
+
+    pub(crate) fn from_acp(request: acp::ListSessionsRequest) -> Self {
+        Self {
+            cwd: request.cwd,
+            cursor: request.cursor,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -109,6 +122,13 @@ impl SessionPage {
             sessions: page.sessions.into_iter().map(SessionInfo::from_acp).collect(),
             next_cursor: page.next_cursor,
         }
+    }
+
+    pub(crate) fn to_acp(&self) -> acp::ListSessionsResponse {
+        acp::ListSessionsResponse::new(
+            self.sessions.iter().map(SessionInfo::to_acp).collect(),
+        )
+        .next_cursor(self.next_cursor.clone())
     }
 }
 
@@ -229,6 +249,28 @@ impl ConfigOption {
             name: option.name.clone(),
             description: option.description.clone(),
             kind,
+        }
+    }
+
+    pub(crate) fn to_acp(&self) -> acp::SessionConfigOption {
+        match &self.kind {
+            ConfigOptionKind::Select { current, choices } => acp::SessionConfigOption::select(
+                self.id.clone(),
+                self.name.clone(),
+                current.clone(),
+                choices
+                    .iter()
+                    .map(|choice| {
+                        acp::SessionConfigSelectOption::new(
+                            choice.value.clone(),
+                            choice.label.clone(),
+                        )
+                    })
+                    .collect::<Vec<acp::SessionConfigSelectOption>>(),
+            ),
+            ConfigOptionKind::Boolean { current } => {
+                acp::SessionConfigOption::boolean(self.id.clone(), self.name.clone(), *current)
+            }
         }
     }
 }

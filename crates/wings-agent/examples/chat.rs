@@ -1,8 +1,8 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::path::Path;
 use wings_agent::{
-    AgentClient, AgentError, ContentBlock, ImageContent, Launch, ModelConfig, StopReason,
-    Submission, TurnOutcome,
+    AgentClient, AgentError, Content, Image, Launch, ModelConfig, StopReason, Submission,
+    TurnOutcome,
 };
 
 #[tokio::main]
@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn image_attachment(path: &Path) -> Result<ContentBlock, Box<dyn std::error::Error>> {
+fn image_attachment(path: &Path) -> Result<Content, Box<dyn std::error::Error>> {
     let mime = match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -78,8 +78,9 @@ fn image_attachment(path: &Path) -> Result<ContentBlock, Box<dyn std::error::Err
         _ => return Err("expected a PNG, JPEG, WebP, or GIF image".into()),
     };
     let bytes = std::fs::read(path)?;
-    Ok(ContentBlock::Image(ImageContent::new(
-        STANDARD.encode(bytes),
-        mime,
-    )))
+    Ok(Content::Image(Image {
+        data: STANDARD.encode(bytes),
+        mime_type: mime.to_owned(),
+        uri: None,
+    }))
 }

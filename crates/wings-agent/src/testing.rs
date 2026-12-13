@@ -1,5 +1,8 @@
-pub use crate::acp::{Defaults, ProviderAction, ProviderSetup};
-
+use crate::content::Content;
+use crate::session::{
+    ConfigOption, SessionId as DomainSessionId, SessionInfo as DomainSessionInfo,
+    SessionPage as DomainSessionPage, SessionQuery as DomainSessionQuery,
+};
 use crate::acp::{Connection, PendingPermission};
 use crate::agent::{Agent, AgentEvent, AgentSnapshot, AgentStatus};
 use crate::client::Mail;
@@ -10,11 +13,11 @@ use crate::provider::Providers;
 use crate::submission::Submission;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, ContentBlock, InitializeRequest,
+    AgentCapabilities, CancelNotification, CloseSessionRequest, InitializeRequest,
     InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
     LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
     PromptResponse, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
-    SessionConfigOptionValue, SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
+    SessionConfigOptionValue, SessionId, SessionListCapabilities, SessionNotification,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
@@ -61,22 +64,22 @@ pub enum Command {
         provider: Option<String>,
     },
     List,
-    ListPage(ListSessionsRequest),
+    ListPage(DomainSessionQuery),
     Load {
-        id: SessionId,
+        id: DomainSessionId,
         working_dir: PathBuf,
     },
     Prompt {
-        session: SessionId,
-        content: Vec<ContentBlock>,
+        session: DomainSessionId,
+        content: Vec<Content>,
     },
     SetConfigOption {
-        session: SessionId,
+        session: DomainSessionId,
         config_id: String,
         value: SessionConfigOptionValue,
     },
-    Cancel(SessionId),
-    Close(SessionId),
+    Cancel(DomainSessionId),
+    Close(DomainSessionId),
 }
 
 pub enum ConnectionEvent {
@@ -85,40 +88,40 @@ pub enum ConnectionEvent {
 
 pub enum SessionEvent {
     Created {
-        id: SessionId,
-        options: Vec<SessionConfigOption>,
+        id: DomainSessionId,
+        options: Vec<ConfigOption>,
     },
     Loaded {
-        id: SessionId,
-        options: Vec<SessionConfigOption>,
+        id: DomainSessionId,
+        options: Vec<ConfigOption>,
     },
     Update(Box<SessionNotification>),
     Finished {
-        id: SessionId,
+        id: DomainSessionId,
         result: Result<PromptResponse, Error>,
     },
     CreateFailed {
         message: String,
     },
     LoadFailed {
-        id: SessionId,
+        id: DomainSessionId,
         message: String,
     },
     ListFailed {
         message: String,
     },
     ConfigOptions {
-        id: SessionId,
-        options: Vec<SessionConfigOption>,
+        id: DomainSessionId,
+        options: Vec<ConfigOption>,
     },
     ConfigFailed {
-        id: SessionId,
+        id: DomainSessionId,
         message: String,
     },
     Listed {
-        sessions: Vec<SessionInfo>,
+        sessions: Vec<DomainSessionInfo>,
     },
-    ListedPage(ListSessionsResponse),
+    ListedPage(DomainSessionPage),
 }
 
 pub enum BackendEvent {
@@ -279,11 +282,11 @@ impl TestClient {
         self.open_session_with(id, Vec::new()).await
     }
 
-    pub async fn open_session_with(&self, id: &str, options: Vec<SessionConfigOption>) -> Agent {
+    pub async fn open_session_with(&self, id: &str, options: Vec<ConfigOption>) -> Agent {
         let agent = self.request_session(id).await;
         self.load_request().await;
         self.feed(BackendEvent::Session(SessionEvent::Loaded {
-            id: SessionId::new(id),
+            id: DomainSessionId::new(id),
             options,
         }))
         .await;
@@ -302,7 +305,7 @@ impl TestClient {
             .expect("the submission is accepted");
     }
 
-    pub async fn prompt_blocks(&self, agent: &Agent, content: Vec<ContentBlock>) {
+    pub async fn prompt_blocks(&self, agent: &Agent, content: Vec<Content>) {
         agent
             .submit(Submission {
                 input: content,
@@ -360,12 +363,23 @@ impl TestClient {
                 let _ = handled.await;
             }
             SessionEvent::Created { id, options } => {
-                self.answer(Kind::New, Reply::Created { id, options });
+                self.answer(
+                    Kind::New,
+                    Reply::Created {
+                        id: id.to_acp(),
+                        options: options.into_iter().map(|o| o.to_acp()).collect(),
+                    },
+                );
             }
             SessionEvent::CreateFailed { message } => self.fail(Kind::New, message),
             SessionEvent::Loaded { id, options } => {
                 let _ = id;
-                self.answer(Kind::Load, Reply::Loaded { options });
+                self.answer(
+                    Kind::Load,
+                    Reply::Loaded {
+                        options: options.into_iter().map(|o| o.to_acp()).collect(),
+                    },
+                );
             }
             SessionEvent::LoadFailed { id, message } => {
                 let _ = id;
@@ -377,7 +391,10 @@ impl TestClient {
             }
             SessionEvent::ConfigOptions { id, options } => {
                 let _ = id;
-                self.answer(Kind::Config, Reply::Config(Ok(options)));
+                self.answer(
+                    Kind::Config,
+                    Reply::Config(Ok(options.into_iter().map(|o| o.to_acp()).collect())),
+                );
             }
             SessionEvent::ConfigFailed { id, message } => {
                 let _ = id;
@@ -386,10 +403,14 @@ impl TestClient {
             SessionEvent::Listed { sessions } => {
                 self.answer(
                     Kind::List,
-                    Reply::Listed(ListSessionsResponse::new(sessions)),
+                    Reply::Listed(ListSessionsResponse::new(
+                        sessions.iter().map(DomainSessionInfo::to_acp).collect(),
+                    )),
                 );
             }
-            SessionEvent::ListedPage(page) => self.answer(Kind::List, Reply::Listed(page)),
+            SessionEvent::ListedPage(page) => {
+                self.answer(Kind::List, Reply::Listed(page.to_acp()));
+            }
             SessionEvent::ListFailed { message } => self.fail(Kind::List, message),
         }
     }
@@ -407,13 +428,9 @@ impl TestClient {
     }
 
     fn take(&self, kind: Kind) -> Option<oneshot::Sender<Reply>> {
-        self.answers
-            .lock()
-            .expect("connection answers")
-            .lock()
-            .expect("answers")
-            .get_mut(&kind)
-            .and_then(VecDeque::pop_front)
+        let queue = self.answers.lock().expect("answers").clone();
+        let mut answers = queue.lock().expect("queue");
+        answers.get_mut(&kind).and_then(VecDeque::pop_front)
     }
 
     fn disconnect(&self) {
@@ -594,7 +611,7 @@ async fn serve(
             async move |request: LoadSessionRequest, responder, cx| {
                 let reply = slot(&load_answers, Kind::Load);
                 let _ = load_calls.try_send(Command::Load {
-                    id: request.session_id,
+                    id: DomainSessionId::from_acp(&request.session_id),
                     working_dir: request.cwd,
                 });
                 cx.spawn(async move {
@@ -618,7 +635,7 @@ async fn serve(
                 let call = if request == ListSessionsRequest::new() {
                     Command::List
                 } else {
-                    Command::ListPage(request)
+                    Command::ListPage(DomainSessionQuery::from_acp(request))
                 };
                 let _ = list_calls.try_send(call);
                 cx.spawn(async move {
@@ -641,8 +658,8 @@ async fn serve(
                 let reply = slot(&prompt_answers, Kind::Prompt);
                 let session = request.session_id.clone();
                 let _ = prompt_calls.try_send(Command::Prompt {
-                    session: request.session_id,
-                    content: request.prompt,
+                    session: DomainSessionId::from_acp(&request.session_id),
+                    content: request.prompt.into_iter().filter_map(Content::from_acp).collect(),
                 });
                 let connection = cx.clone();
                 cx.spawn(async move {
@@ -683,7 +700,7 @@ async fn serve(
             async move |request: SetSessionConfigOptionRequest, responder, cx| {
                 let reply = slot(&config_answers, Kind::Config);
                 let _ = config_calls.try_send(Command::SetConfigOption {
-                    session: request.session_id,
+                    session: DomainSessionId::from_acp(&request.session_id),
                     config_id: request.config_id.to_string(),
                     value: request.value,
                 });
@@ -705,14 +722,18 @@ async fn serve(
         )
         .on_receive_notification(
             async move |notification: CancelNotification, _cx| {
-                let _ = cancel_calls.try_send(Command::Cancel(notification.session_id));
+                let _ = cancel_calls.try_send(Command::Cancel(DomainSessionId::from_acp(
+                    &notification.session_id,
+                )));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
             async move |request: CloseSessionRequest, responder, _cx| {
-                let _ = close_calls.try_send(Command::Close(request.session_id));
+                let _ = close_calls.try_send(Command::Close(DomainSessionId::from_acp(
+                    &request.session_id,
+                )));
                 responder.respond(agent_client_protocol::schema::v1::CloseSessionResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
@@ -721,11 +742,11 @@ async fn serve(
         .await
 }
 
-pub fn prompt_text(content: &[ContentBlock]) -> String {
+pub fn prompt_text(content: &[Content]) -> String {
     content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.clone()),
+            Content::Text(text) => Some(text.clone()),
             _ => None,
         })
         .collect()
