@@ -464,3 +464,15 @@ The transcript records the assembled content and keeps the original submission
 as `Option<Arc<Submission>>`. Chat displays local user input inline and puts
 attachments in one collapsed section. History replay has `submission: None`
 and displays the original content as received.
+
+### Available commands
+
+For a live session, applications read ACP-native command descriptors from
+`AgentSnapshot::available_commands()` and observe changes with `Agent::watch()`.
+Updates replace the whole list; early updates are scoped to their create or
+load, and disconnect clears the live list.
+
+Before a session exists, `AgentClient::list_available_commands()` asks Goose
+for commands in the client's working directory. This opens the connection on
+demand but does not create a session. An unsupported extension returns an empty
+list; other discovery errors are returned to the caller independently of chat.

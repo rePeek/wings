@@ -99,6 +99,9 @@ pub(crate) enum ClientCommand {
     ListSessions {
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
+    ListAvailableCommands {
+        reply: oneshot::Sender<Result<Vec<AvailableCommand>, AgentError>>,
+    },
     /// One provider flow: Goose's own catalog and credential extension methods.
     Providers {
         action: crate::acp::ProviderAction,
@@ -326,6 +329,16 @@ impl AgentClient {
         .await
     }
 
+    /// Discovers commands for the client's working directory without creating a
+    /// session. Use the agent snapshot once a session reports its own commands.
+    /// A backend without Goose's discovery extension returns an empty list.
+    pub async fn list_available_commands(&self) -> Result<Vec<AvailableCommand>, AgentError> {
+        ask(&self.inner.commands, |reply| {
+            ClientCommand::ListAvailableCommands { reply }
+        })
+        .await
+    }
+
     /// Stops the runtime and waits for the agent process to be gone.
     pub async fn shutdown(&self) -> Result<(), AgentError> {
         let (reply, done) = oneshot::channel();
@@ -541,6 +554,24 @@ impl AgentRuntime {
                     return true;
                 }
                 let _ = reply.send(Ok(()));
+            }
+            ClientCommand::ListAvailableCommands { reply } => {
+                if let Err(error) = self.connected().await {
+                    let _ = reply.send(Err(error));
+                    return true;
+                }
+                let Some(live) = self.connection.as_ref() else {
+                    let _ = reply.send(Err(AgentError::new("the connection is gone")));
+                    return true;
+                };
+                let to = live.to().clone();
+                let cwd = self.working_dir.clone();
+                tokio::spawn(async move {
+                    let result = crate::acp::list_available_commands(&to, cwd)
+                        .await
+                        .map_err(AgentError::from_any);
+                    let _ = reply.send(result);
+                });
             }
             ClientCommand::Providers { action, reply } => {
                 if let Err(error) = self.connected().await {
@@ -1243,5 +1274,29 @@ impl AgentRuntime {
             inbox: None,
             next_agent: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod command_discovery_tests {
+    use crate::testing::{Command, TestClient};
+
+    #[tokio::test]
+    async fn unsupported_discovery_keeps_sessions_lazy_and_chat_usable() {
+        let agents = TestClient::start();
+        let agent = agents.create().await;
+        let commands = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            agents.client().list_available_commands(),
+        )
+        .await
+        .expect("discovery responds")
+        .expect("an unsupported extension is not an error");
+        assert!(commands.is_empty());
+        assert!(agent.snapshot().session_id().is_none());
+        assert!(agents.commands().is_empty());
+
+        agents.prompt(&agent, "hello").await;
+        assert!(matches!(agents.next().await, Command::New { .. }));
     }
 }

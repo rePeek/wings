@@ -354,6 +354,33 @@ async fn apply(connection: &ConnectionTo<Agent>, action: ProviderAction) -> Prov
     })
 }
 
+pub(crate) async fn list_available_commands(
+    connection: &ConnectionTo<Agent>,
+    cwd: std::path::PathBuf,
+) -> Result<Vec<AvailableCommand>, agent_client_protocol::Error> {
+    match connection
+        .send_request(ListAvailableCommandsRequest { cwd })
+        .block_task()
+        .await
+    {
+        Ok(response) => Ok(response.available_commands),
+        Err(error) if error.code == ErrorCode::MethodNotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_goose/unstable/slash-commands/list", response = ListAvailableCommandsResponse)]
+struct ListAvailableCommandsRequest {
+    cwd: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct ListAvailableCommandsResponse {
+    available_commands: Vec<AvailableCommand>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_goose/unstable/providers/list", response = ListProvidersResponse)]
 #[serde(rename_all = "camelCase")]

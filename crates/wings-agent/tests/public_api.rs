@@ -140,3 +140,27 @@ async fn the_client_lists_and_resumes_stored_sessions() {
 
     client.shutdown().await.expect("the runtime stops");
 }
+
+#[tokio::test]
+#[ignore = "spawns goose acp with the slash command discovery extension"]
+async fn goose_discovers_commands_before_a_session_exists() {
+    let client = AgentClient::start_with(Launch {
+        goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
+        working_dir: std::env::current_dir().ok(),
+    })
+    .expect("the client starts");
+    let agent = client
+        .create(ModelConfig::default())
+        .await
+        .expect("an agent");
+    let commands = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.list_available_commands(),
+    )
+    .await
+    .expect("command discovery responds")
+    .expect("Goose lists its available commands");
+    assert!(!commands.is_empty(), "Goose should advertise commands");
+    assert!(agent.snapshot().session_id().is_none());
+    client.shutdown().await.expect("the runtime stops");
+}
