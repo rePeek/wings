@@ -277,7 +277,7 @@ impl Agent {
 
     pub async fn submit(&self, submission: Submission) -> Result<Turn, AgentError> {
         let id = self.id;
-        let (turn, outcome) = crate::client::ask(&self.lifetime().commands, move |reply| {
+        let receipt = crate::client::ask(&self.lifetime().commands, move |reply| {
             ClientCommand::Submit {
                 agent: id,
                 submission,
@@ -286,8 +286,8 @@ impl Agent {
         })
         .await?;
         Ok(Turn {
-            id: turn,
-            outcome,
+            id: receipt.id,
+            outcome: receipt.outcome,
             _lifetime: self._lifetime.clone(),
         })
     }
@@ -447,7 +447,7 @@ struct Step {
     required: bool,
 }
 
-fn steps(model: &ModelConfig) -> Vec<Step> {
+fn model_configuration_steps(model: &ModelConfig) -> Vec<Step> {
     let mut steps = Vec::new();
     if let Some(provider) = model.provider() {
         steps.push(Step {
@@ -471,6 +471,11 @@ fn steps(model: &ModelConfig) -> Vec<Step> {
         });
     }
     steps
+}
+
+pub(crate) struct TurnReceipt {
+    pub(crate) id: TurnId,
+    pub(crate) outcome: oneshot::Receiver<TurnOutcome>,
 }
 
 struct ActiveTurn {
@@ -582,24 +587,20 @@ impl AgentState {
     pub(crate) fn submit(
         &mut self,
         submission: Submission,
-    ) -> Result<(TurnId, oneshot::Receiver<TurnOutcome>, Transition), AgentError> {
+    ) -> Result<(TurnReceipt, Transition), AgentError> {
         if let Some(error) = &self.model_refused {
             return Err(error.clone());
         }
-        if self.status.is_busy() {
-            return Err(AgentError::new(match self.status {
-                AgentStatus::Executing => "the agent is still answering",
-                AgentStatus::Cancelling => "the agent is still stopping",
-                _ => "the agent is busy",
-            }));
-        }
-        if !self.status.is_ready() {
-            return Err(AgentError::new(match self.status {
-                AgentStatus::Creating => "the agent is starting a session",
-                AgentStatus::Loading => "the agent is loading a session",
-                AgentStatus::Configuring => "a configuration change is in flight",
-                _ => "the agent is busy",
-            }));
+        let refusal = match self.status {
+            AgentStatus::Ready | AgentStatus::Idle | AgentStatus::Disconnected => None,
+            AgentStatus::Creating => Some("the agent is starting a session"),
+            AgentStatus::Loading => Some("the agent is loading a session"),
+            AgentStatus::Configuring => Some("a configuration change is in flight"),
+            AgentStatus::Executing => Some("the agent is still answering"),
+            AgentStatus::Cancelling => Some("the agent is still stopping"),
+        };
+        if let Some(message) = refusal {
+            return Err(AgentError::new(message));
         }
         let unsupported = self.capabilities.as_ref().and_then(|caps| {
             let caps = &caps.prompt_capabilities;
@@ -617,10 +618,11 @@ impl AgentState {
                 })
         });
         debug_assert!(self.active_turn.is_none());
-        let turn = TurnId::next();
+        let id = TurnId::next();
         let (result, outcome) = oneshot::channel();
+        let receipt = TurnReceipt { id, outcome };
         self.active_turn = Some(ActiveTurn {
-            id: turn,
+            id,
             result,
             unsent: Some(submission),
         });
@@ -628,20 +630,20 @@ impl AgentState {
             let error = AgentError::new(format!(
                 "the backend does not advertise support for {kind} content in prompts"
             ));
-            return Ok((turn, outcome, self.reject_unsent(error)));
+            return Ok((receipt, self.reject_unsent(error)));
         }
         let transition = match self.session_id.clone() {
             Some(session) if self.status == AgentStatus::Disconnected => self
                 .status_transition(AgentStatus::Loading)
                 .request(Request::LoadSession { session }),
-            Some(session) => self.deliver(session),
+            Some(session) => self.prepare_prompt_for(session),
             None => {
                 let provider = self.requested.provider().map(str::to_owned);
                 self.status_transition(AgentStatus::Creating)
                     .request(Request::CreateSession { provider })
             }
         };
-        Ok((turn, outcome, transition))
+        Ok((receipt, transition))
     }
 
     pub(crate) fn bind(
@@ -654,9 +656,9 @@ impl AgentState {
         self.replace_options(config_options);
         self.error = None;
         self.model_refused = None;
-        self.pending_config = steps(&self.requested);
+        self.pending_config = model_configuration_steps(&self.requested);
         transition.merge(self.status_transition(AgentStatus::Idle));
-        transition.merge(self.configure());
+        transition.merge(self.advance_model_configuration());
         transition
     }
 
@@ -670,36 +672,36 @@ impl AgentState {
         self.transcript = transcript;
         self.replace_options(config_options);
         self.error = None;
-        self.pending_config = if self.applied() {
+        self.pending_config = if self.requested_model_is_applied() {
             Vec::new()
         } else {
-            steps(&self.requested)
+            model_configuration_steps(&self.requested)
         };
         let mut transition =
             Transition::default().event(AgentEvent::TranscriptChanged(TranscriptChange::Reset));
         transition.merge(self.status_transition(AgentStatus::Idle));
-        transition.merge(self.configure());
+        transition.merge(self.advance_model_configuration());
         transition
     }
 
-    fn configure(&mut self) -> Transition {
+    fn advance_model_configuration(&mut self) -> Transition {
         let mut transition = Transition::default();
         loop {
             let Some(step) = self.pending_config.first().cloned() else {
-                if self.applied() {
+                if self.requested_model_is_applied() {
                     self.model_refused = None;
                 }
-                transition.merge(self.flush());
+                transition.merge(self.prepare_pending_prompt());
                 return transition;
             };
-            let current = self.current(step.id);
+            let current = self.reported_option_value(step.id);
             if current.as_deref() == Some(step.value.as_str()) {
                 self.pending_config.remove(0);
                 continue;
             }
             let Some(session) = self.session_id.clone() else {
                 self.pending_config.clear();
-                transition.merge(self.flush());
+                transition.merge(self.prepare_pending_prompt());
                 return transition;
             };
             if current.is_none() {
@@ -724,7 +726,7 @@ impl AgentState {
         }
     }
 
-    fn current(&self, id: &str) -> Option<String> {
+    fn reported_option_value(&self, id: &str) -> Option<String> {
         let option = self
             .config_options
             .iter()
@@ -736,25 +738,28 @@ impl AgentState {
         })
     }
 
-    fn applied(&self) -> bool {
-        steps(&self.requested).iter().all(|step| {
-            !step.required || self.current(step.id).as_deref() == Some(step.value.as_str())
-        })
+    fn requested_model_is_applied(&self) -> bool {
+        model_configuration_steps(&self.requested)
+            .iter()
+            .all(|step| {
+                !step.required
+                    || self.reported_option_value(step.id).as_deref() == Some(step.value.as_str())
+            })
     }
 
-    pub(crate) fn set_config_options(&mut self, options: Vec<SessionConfigOption>) -> Transition {
+    pub(crate) fn on_config_response(&mut self, options: Vec<SessionConfigOption>) -> Transition {
         let step = self.pending_config.first().cloned();
         self.replace_options(options);
         self.sync_model();
         let mut transition = self.status_transition(AgentStatus::Idle);
         let Some(step) = step else {
-            transition.merge(self.configure());
+            transition.merge(self.advance_model_configuration());
             return transition;
         };
         self.pending_config.remove(0);
-        if self.current(step.id).as_deref() != Some(step.value.as_str()) {
+        if self.reported_option_value(step.id).as_deref() != Some(step.value.as_str()) {
             let reported = self
-                .current(step.id)
+                .reported_option_value(step.id)
                 .unwrap_or_else(|| "nothing".to_owned());
             let error = AgentError::new(format!(
                 "the agent reports {} '{reported}' after being asked for '{}'",
@@ -766,11 +771,11 @@ impl AgentState {
             }
             self.error = Some(error);
         }
-        transition.merge(self.configure());
+        transition.merge(self.advance_model_configuration());
         transition
     }
 
-    pub(crate) fn config_failed(&mut self, message: String) -> Transition {
+    pub(crate) fn on_config_failure(&mut self, message: String) -> Transition {
         let error = AgentError::new(message);
         self.error = Some(error.clone());
         let mut transition = self.status_transition(AgentStatus::Idle);
@@ -786,7 +791,7 @@ impl AgentState {
                 return transition;
             }
         }
-        transition.merge(self.configure());
+        transition.merge(self.advance_model_configuration());
         transition
     }
 
@@ -945,7 +950,11 @@ impl AgentState {
         self.disconnect(None)
     }
 
-    pub(crate) fn send_failed(&mut self, request: &Request, error: AgentError) -> Transition {
+    pub(crate) fn on_dispatch_failure(
+        &mut self,
+        request: &Request,
+        error: AgentError,
+    ) -> Transition {
         match request {
             Request::Cancel { .. } => {
                 self.error = Some(error);
@@ -955,7 +964,7 @@ impl AgentState {
         }
     }
 
-    pub(crate) fn request_sent(&mut self, request: &Request) -> Transition {
+    pub(crate) fn record_prompt_handoff(&mut self, request: &Request) -> Transition {
         let Request::Prompt { turn, content, .. } = request else {
             return Transition::default();
         };
@@ -984,7 +993,7 @@ impl AgentState {
         Transition::default().event(AgentEvent::StatusChanged(status))
     }
 
-    fn deliver(&mut self, session: SessionId) -> Transition {
+    fn prepare_prompt_for(&mut self, session: SessionId) -> Transition {
         let Some(active) = &self.active_turn else {
             return Transition::default();
         };
@@ -1001,10 +1010,11 @@ impl AgentState {
             .request(request)
     }
 
-    fn flush(&mut self) -> Transition {
-        self.session_id
-            .clone()
-            .map_or_else(Transition::default, |session| self.deliver(session))
+    fn prepare_pending_prompt(&mut self) -> Transition {
+        let Some(session) = self.session_id.clone() else {
+            return Transition::default();
+        };
+        self.prepare_prompt_for(session)
     }
 
     pub(crate) fn resume(&mut self) -> Transition {
@@ -1014,7 +1024,7 @@ impl AgentState {
         if self.status != AgentStatus::Disconnected {
             return Transition::default();
         }
-        self.pending_config = steps(&self.requested);
+        self.pending_config = model_configuration_steps(&self.requested);
         let mut transition = self.status_transition(AgentStatus::Loading);
         transition = transition.request(Request::LoadSession { session });
         transition
@@ -1064,16 +1074,16 @@ impl AgentState {
     }
 
     fn sync_model(&mut self) {
-        if let Some(provider) = self.current("provider") {
+        if let Some(provider) = self.reported_option_value("provider") {
             self.model.provider_id = provider;
         }
-        if let Some(model) = self.current("model") {
+        if let Some(model) = self.reported_option_value("model") {
             self.model.model_id = model;
         }
-        if let Some(effort) = self.current("thinking_effort") {
+        if let Some(effort) = self.reported_option_value("thinking_effort") {
             self.model.thinking_effort = Some(effort);
         }
-        if self.model_refused.is_some() && self.applied() {
+        if self.model_refused.is_some() && self.requested_model_is_applied() {
             self.model_refused = None;
         }
     }
@@ -2012,20 +2022,20 @@ mod tests {
         let transition = entry.state.bind(SessionId::new("one"), Vec::new());
         entry.publish(transition);
         let submission = Submission::text("keep me");
-        let (turn, mut outcome, transition) = entry.state.submit(submission.clone()).unwrap();
+        let (mut receipt, transition) = entry.state.submit(submission.clone()).unwrap();
         let request = transition.request.unwrap();
         let transition = entry
             .state
-            .send_failed(&request, AgentError::new("could not dispatch"));
+            .on_dispatch_failure(&request, AgentError::new("could not dispatch"));
         entry.publish(transition);
         let transition = entry.state.disconnect(None);
         entry.publish(transition);
         let transition = entry
             .state
-            .finish(turn, Ok(PromptResponse::new(StopReason::EndTurn)));
+            .finish(receipt.id, Ok(PromptResponse::new(StopReason::EndTurn)));
         entry.publish(transition);
 
-        let TurnOutcome::Rejected(rejection) = outcome.try_recv().unwrap() else {
+        let TurnOutcome::Rejected(rejection) = receipt.outcome.try_recv().unwrap() else {
             panic!("the original submission should be recovered");
         };
         assert_eq!(rejection.submission, submission);

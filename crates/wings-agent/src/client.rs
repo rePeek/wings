@@ -1,6 +1,6 @@
 use crate::acp::{Connection, PermissionId, TurnId};
 use crate::agent::{
-    Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnOutcome,
+    Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnReceipt,
 };
 use crate::model::ModelConfig;
 use crate::permission::{PermissionQueue, Permissions};
@@ -16,6 +16,7 @@ use agent_client_protocol::schema::v1::{
     SetSessionConfigOptionResponse,
 };
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,6 +45,8 @@ impl ClientEventReceiver {
     }
 }
 
+type SessionPageReply = oneshot::Sender<Result<ListSessionsResponse, AgentError>>;
+
 pub(crate) enum ClientCommand {
     Create {
         model: ModelConfig,
@@ -63,7 +66,7 @@ pub(crate) enum ClientCommand {
     Submit {
         agent: AgentId,
         submission: Submission,
-        reply: oneshot::Sender<Result<(TurnId, oneshot::Receiver<TurnOutcome>), AgentError>>,
+        reply: oneshot::Sender<Result<TurnReceipt, AgentError>>,
     },
     Cancel {
         agent: AgentId,
@@ -84,7 +87,7 @@ pub(crate) enum ClientCommand {
     },
     ListSessionsPage {
         request: ListSessionsRequest,
-        reply: oneshot::Sender<Result<ListSessionsResponse, AgentError>>,
+        reply: SessionPageReply,
     },
     ListAvailableCommands {
         reply: oneshot::Sender<Result<Vec<AvailableCommand>, AgentError>>,
@@ -371,7 +374,7 @@ pub(crate) enum Outcome {
     },
     Listed {
         result: Result<ListSessionsResponse, Error>,
-        reply: Option<oneshot::Sender<Result<ListSessionsResponse, AgentError>>>,
+        reply: Option<SessionPageReply>,
     },
 }
 
@@ -401,14 +404,26 @@ pub(crate) struct AgentRuntime {
     next_agent: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowUps {
+    Dispatch,
+    PublishOnly,
+}
+
+enum ConnectionEnd {
+    Disconnected,
+    InitializationFailed(AgentError),
+    Shutdown,
+}
+
 enum DispatchError {
-    NotSent(AgentError),
+    NoPromptHandoff(AgentError),
     PromptUnobservable(AgentError),
 }
 
 impl From<AgentError> for DispatchError {
     fn from(error: AgentError) -> Self {
-        Self::NotSent(error)
+        Self::NoPromptHandoff(error)
     }
 }
 
@@ -420,19 +435,19 @@ impl AgentRuntime {
             tokio::select! {
                 command = mailbox.recv() => match command {
                     Ok(command) => {
-                        if !self.handle(command).await {
+                        if self.handle_command(command).await.is_break() {
                             return;
                         }
                     }
                     Err(_) => break,
                 },
                 mail = recv(inbox) => match mail {
-                    Some(mail) => self.on_mail(mail).await,
+                    Some(mail) => self.on_mail(mail, FollowUps::Dispatch),
                     None => break,
                 },
                 _ = closed(closing) => {
-                    self.settle_connection().await;
-                    self.connection_lost(None, false);
+                    self.close_and_drain_connection().await;
+                    self.finalize_connection_end(ConnectionEnd::Disconnected);
                 }
             }
         }
@@ -442,16 +457,16 @@ impl AgentRuntime {
 
     async fn shutdown(&mut self) {
         self.commands.close();
-        self.settle_connection().await;
-        self.connection_lost(None, true);
+        self.close_and_drain_connection().await;
+        self.finalize_connection_end(ConnectionEnd::Shutdown);
     }
 
-    async fn handle(&mut self, command: ClientCommand) -> bool {
+    async fn handle_command(&mut self, command: ClientCommand) -> ControlFlow<()> {
         match command {
             ClientCommand::Shutdown { reply } => {
                 self.shutdown().await;
                 let _ = reply.send(());
-                return false;
+                return ControlFlow::Break(());
             }
             ClientCommand::Create { model, reply } => {
                 let id = self.next_agent();
@@ -465,7 +480,7 @@ impl AgentRuntime {
                 self.agents.insert(id, entry);
                 let _ = reply.send(Ok(handle));
             }
-            ClientCommand::Release { agent } => self.release(agent).await,
+            ClientCommand::Release { agent } => self.release(agent),
             ClientCommand::CloseSession { agent, reply } => {
                 let _ = reply.send(self.unbind_session(agent));
             }
@@ -491,61 +506,19 @@ impl AgentRuntime {
                 let _ = reply.send(Ok(()));
             }
             ClientCommand::ListSessions { reply } => {
-                if let Err(error) = self.connected().await {
-                    let _ = reply.send(Err(error));
-                    return true;
-                }
-                let Some(live) = self.connection.as_ref() else {
-                    let _ = reply.send(Err(AgentError::new("the connection is gone")));
-                    return true;
-                };
-                let supported = live.supports_list();
-                let to = live.to().clone();
-                let Some(mail) = self.mail.clone() else {
-                    let _ = reply.send(Err(AgentError::new("the connection is gone")));
-                    return true;
-                };
-                let sent = supported.then(|| to.send_request(ListSessionsRequest::new()));
-                let registered =
-                    Self::await_outcome::<ListSessionsResponse>(sent, mail.clone(), |result| {
-                        Outcome::Listed {
-                            result,
-                            reply: None,
-                        }
-                    });
-                if registered.is_err() {
-                    let _ = reply.send(Err(AgentError::new("the connection is gone")));
-                    return true;
-                }
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(self.request_session_listing().await);
             }
             ClientCommand::ListSessionsPage { request, reply } => {
-                if let Err(error) = self.connected().await {
-                    let _ = reply.send(Err(error));
-                    return true;
-                }
-                let live = self.connection.as_ref().expect("connected");
-                if !live.supports_list() {
-                    let _ = reply.send(Err(AgentError::new(
-                        "the backend does not advertise session listing",
-                    )));
-                    return true;
-                }
-                let mail = self.mail.clone().expect("connected mailbox");
-                let sent = live.to().send_request(request);
-                let _ = Self::await_outcome(Some(sent), mail, |result| Outcome::Listed {
-                    result,
-                    reply: Some(reply),
-                });
+                self.request_session_page(request, reply).await;
             }
             ClientCommand::ListAvailableCommands { reply } => {
                 if let Err(error) = self.connected().await {
                     let _ = reply.send(Err(error));
-                    return true;
+                    return ControlFlow::Continue(());
                 }
                 let Some(live) = self.connection.as_ref() else {
                     let _ = reply.send(Err(AgentError::new("the connection is gone")));
-                    return true;
+                    return ControlFlow::Continue(());
                 };
                 let to = live.to().clone();
                 let cwd = self.working_dir.clone();
@@ -559,11 +532,11 @@ impl AgentRuntime {
             ClientCommand::Providers { action, reply } => {
                 if let Err(error) = self.connected().await {
                     let _ = reply.send(Err(error.message().to_owned()));
-                    return true;
+                    return ControlFlow::Continue(());
                 }
                 let Some(live) = self.connection.as_ref() else {
                     let _ = reply.send(Err("the connection is gone".to_owned()));
-                    return true;
+                    return ControlFlow::Continue(());
                 };
                 let to = live.to().clone();
                 tokio::spawn(async move {
@@ -572,7 +545,7 @@ impl AgentRuntime {
             }
             ClientCommand::Open { session, reply } => match self.connected().await {
                 Ok(()) => {
-                    let agent = self.open(session).await;
+                    let agent = self.open(session);
                     let _ = reply.send(agent);
                 }
                 Err(error) => {
@@ -584,28 +557,12 @@ impl AgentRuntime {
                 submission,
                 reply,
             } => {
-                if let Err(error) = self.connected().await {
-                    let _ = reply.send(Err(error));
-                    return true;
-                }
-                let Some(entry) = self.agents.get_mut(&agent) else {
-                    let _ = reply.send(Err(AgentError::new("the agent is gone")));
-                    return true;
-                };
-                match entry.state.submit(submission) {
-                    Ok((turn, outcome, transition)) => {
-                        let _ = reply.send(Ok((turn, outcome)));
-                        self.advance(agent, transition).await;
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                    }
-                }
+                self.submit_turn(agent, submission, reply).await;
             }
             ClientCommand::Cancel { agent, reply } => {
                 let Some(entry) = self.agents.get_mut(&agent) else {
                     let _ = reply.send(Err(AgentError::new("the agent is gone")));
-                    return true;
+                    return ControlFlow::Continue(());
                 };
                 let session = entry.state.session_id().cloned();
                 match entry.state.cancel() {
@@ -614,7 +571,7 @@ impl AgentRuntime {
                             self.queue.cancel_for_session(&session);
                         }
                         let _ = reply.send(Ok(()));
-                        self.advance(agent, transition).await;
+                        self.apply_transition(agent, transition, FollowUps::Dispatch);
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -629,16 +586,16 @@ impl AgentRuntime {
             } => {
                 if let Err(error) = self.connected().await {
                     let _ = reply.send(Err(error));
-                    return true;
+                    return ControlFlow::Continue(());
                 }
                 let Some(entry) = self.agents.get_mut(&agent) else {
                     let _ = reply.send(Err(AgentError::new("the agent is gone")));
-                    return true;
+                    return ControlFlow::Continue(());
                 };
                 match entry.state.set_config_choice(config_id, value) {
                     Ok(transition) => {
                         let _ = reply.send(Ok(()));
-                        self.advance(agent, transition).await;
+                        self.apply_transition(agent, transition, FollowUps::Dispatch);
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -647,11 +604,75 @@ impl AgentRuntime {
             }
             #[cfg(any(test, feature = "testing"))]
             ClientCommand::TestNotice { mail: item, reply } => {
-                self.on_mail(item).await;
+                self.on_mail(item, FollowUps::Dispatch);
                 let _ = reply.send(());
             }
         }
-        true
+        ControlFlow::Continue(())
+    }
+
+    async fn submit_turn(
+        &mut self,
+        agent: AgentId,
+        submission: Submission,
+        reply: oneshot::Sender<Result<TurnReceipt, AgentError>>,
+    ) {
+        if let Err(error) = self.connected().await {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let Some(entry) = self.agents.get_mut(&agent) else {
+            let _ = reply.send(Err(AgentError::new("the agent is gone")));
+            return;
+        };
+        match entry.state.submit(submission) {
+            Ok((receipt, transition)) => {
+                let _ = reply.send(Ok(receipt));
+                self.apply_transition(agent, transition, FollowUps::Dispatch);
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    async fn request_session_listing(&mut self) -> Result<(), AgentError> {
+        self.connected().await?;
+        self.register_session_listing(ListSessionsRequest::new(), None)
+            .map_err(|_| AgentError::new("the connection is gone"))
+    }
+
+    async fn request_session_page(
+        &mut self,
+        request: ListSessionsRequest,
+        reply: SessionPageReply,
+    ) {
+        if let Err(error) = self.connected().await {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let _ = self.register_session_listing(request, Some(reply));
+    }
+
+    fn register_session_listing(
+        &self,
+        request: ListSessionsRequest,
+        reply: Option<SessionPageReply>,
+    ) -> Result<(), AgentError> {
+        let live = self.connection.as_ref().expect("connected");
+        let mail = self.mail.clone().expect("connected mailbox");
+        let supported = live.supports_list();
+        let reply = match (supported, reply) {
+            (false, Some(reply)) => {
+                let _ = reply.send(Err(AgentError::new(
+                    "the backend does not advertise session listing",
+                )));
+                return Ok(());
+            }
+            (_, reply) => reply,
+        };
+        let sent = supported.then(|| live.to().send_request(request));
+        Self::register_response_callback(sent, mail, |result| Outcome::Listed { result, reply })
     }
 
     async fn connected(&mut self) -> Result<(), AgentError> {
@@ -674,23 +695,23 @@ impl AgentRuntime {
             Err(error) => {
                 self.providers.on_failed(Some(error.clone()));
                 let error = AgentError::new(error);
-                self.connection_lost(Some(error.clone()), false);
+                self.finalize_connection_end(ConnectionEnd::InitializationFailed(error.clone()));
                 Err(error)
             }
         }
     }
 
-    async fn open(&mut self, session: SessionId) -> Result<Agent, AgentError> {
+    fn open(&mut self, session: SessionId) -> Result<Agent, AgentError> {
         if let Some(agent) = self.sessions.get(&session).copied() {
             if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
                 let transition = match self.agents.get_mut(&agent) {
                     Some(entry) => entry.state.resume(),
                     None => Transition::default(),
                 };
-                self.advance(agent, transition).await;
+                self.apply_transition(agent, transition, FollowUps::Dispatch);
                 return Ok(handle);
             }
-            self.release(agent).await;
+            self.release(agent);
         }
         if let Some(loading) = self.loading.get(&session) {
             for agent in [loading.waiting, loading.agent].into_iter().flatten() {
@@ -721,11 +742,11 @@ impl AgentRuntime {
             },
         );
         let transition = Transition::default().request(Request::LoadSession { session });
-        self.advance(id, transition).await;
+        self.apply_transition(id, transition, FollowUps::Dispatch);
         Ok(handle)
     }
 
-    async fn release(&mut self, agent: AgentId) {
+    fn release(&mut self, agent: AgentId) {
         let Some(entry) = self.agents.remove(&agent) else {
             return;
         };
@@ -767,7 +788,7 @@ impl AgentRuntime {
         Ok(())
     }
 
-    async fn apply(&mut self, notification: SessionNotification) {
+    fn apply_session_update(&mut self, notification: SessionNotification, follow_ups: FollowUps) {
         let session = notification.session_id.clone();
         if let Some(loading) = self.loading.get_mut(&session) {
             match notification.update {
@@ -785,7 +806,7 @@ impl AgentRuntime {
                 Some(entry) => entry.state.apply(notification.update),
                 None => return,
             };
-            self.advance(agent, transition).await;
+            self.apply_transition(agent, transition, follow_ups);
         } else if self.creating != 0
             && let SessionUpdate::AvailableCommandsUpdate(update) = notification.update
         {
@@ -794,9 +815,9 @@ impl AgentRuntime {
         }
     }
 
-    async fn on_mail(&mut self, mail: Mail) {
+    fn on_mail(&mut self, mail: Mail, follow_ups: FollowUps) {
         match mail {
-            Mail::Session(notification) => self.apply(*notification).await,
+            Mail::Session(notification) => self.apply_session_update(*notification, follow_ups),
             Mail::Permission(permission) => {
                 let permission = *permission;
                 let session = permission.session().clone();
@@ -807,11 +828,11 @@ impl AgentRuntime {
                 }
             }
             Mail::DeviceCode(code) => self.providers.on_device_code(code),
-            Mail::Outcome(outcome) => self.on_outcome(outcome).await,
+            Mail::Outcome(outcome) => self.on_outcome(outcome, follow_ups),
         }
     }
 
-    async fn on_outcome(&mut self, outcome: Outcome) {
+    fn on_outcome(&mut self, outcome: Outcome, follow_ups: FollowUps) {
         match outcome {
             Outcome::Created { agent, result } => {
                 self.creating -= 1;
@@ -823,7 +844,9 @@ impl AgentRuntime {
                     self.early_commands.clear();
                 }
                 if !self.agents.contains_key(&agent) {
-                    if let Ok(response) = result {
+                    if follow_ups == FollowUps::Dispatch
+                        && let Ok(response) = result
+                    {
                         self.close_session(response.session_id);
                     }
                     return;
@@ -842,7 +865,7 @@ impl AgentRuntime {
                                 .bind(session, response.config_options.unwrap_or_default())
                         });
                         if let Some(transition) = transition {
-                            self.advance(agent, transition).await;
+                            self.apply_transition(agent, transition, follow_ups);
                         }
                     }
                     Err(error) => {
@@ -851,7 +874,7 @@ impl AgentRuntime {
                             .get_mut(&agent)
                             .map(|entry| entry.state.abandon(AgentError::from_any(error)));
                         if let Some(transition) = transition {
-                            self.advance(agent, transition).await;
+                            self.apply_transition(agent, transition, follow_ups);
                         }
                     }
                 }
@@ -883,13 +906,13 @@ impl AgentRuntime {
                             )
                         });
                         if let Some(transition) = transition {
-                            self.advance(agent, transition).await;
+                            self.apply_transition(agent, transition, follow_ups);
                         }
                     }
                     Ok(_) => {
                         if waiting.is_some_and(|id| self.agents.contains_key(&id)) {
-                            self.load_again(session, waiting).await;
-                        } else {
+                            self.load_for_waiting_agent(session, waiting, follow_ups);
+                        } else if follow_ups == FollowUps::Dispatch {
                             self.close_session(session);
                         }
                     }
@@ -900,10 +923,10 @@ impl AgentRuntime {
                                 .get_mut(&agent)
                                 .map(|entry| entry.state.abandon(AgentError::from_any(error)));
                             if let Some(transition) = transition {
-                                self.advance(agent, transition).await;
+                                self.apply_transition(agent, transition, follow_ups);
                             }
                         }
-                        self.load_again(session, waiting).await;
+                        self.load_for_waiting_agent(session, waiting, follow_ups);
                     }
                 }
             }
@@ -924,7 +947,7 @@ impl AgentRuntime {
                     Some(entry) => entry.state.finish(turn, result),
                     None => return,
                 };
-                self.advance(agent, transition).await;
+                self.apply_transition(agent, transition, follow_ups);
             }
             Outcome::Options { session, result } => {
                 let Some(agent) = self.sessions.get(&session).copied() else {
@@ -932,12 +955,12 @@ impl AgentRuntime {
                 };
                 let transition = match (self.agents.get_mut(&agent), result) {
                     (Some(entry), Ok(response)) => {
-                        entry.state.set_config_options(response.config_options)
+                        entry.state.on_config_response(response.config_options)
                     }
-                    (Some(entry), Err(error)) => entry.state.config_failed(error.to_string()),
+                    (Some(entry), Err(error)) => entry.state.on_config_failure(error.to_string()),
                     (None, _) => return,
                 };
-                self.advance(agent, transition).await;
+                self.apply_transition(agent, transition, follow_ups);
             }
             Outcome::Listed { result, reply } => {
                 if let Ok(response) = &result {
@@ -959,7 +982,12 @@ impl AgentRuntime {
         }
     }
 
-    async fn load_again(&mut self, session: SessionId, waiting: Option<AgentId>) {
+    fn load_for_waiting_agent(
+        &mut self,
+        session: SessionId,
+        waiting: Option<AgentId>,
+        follow_ups: FollowUps,
+    ) {
         let Some(agent) = waiting else {
             return;
         };
@@ -967,7 +995,7 @@ impl AgentRuntime {
             return;
         }
         let transition = Transition::default().request(Request::LoadSession { session });
-        self.advance(agent, transition).await;
+        self.apply_transition(agent, transition, follow_ups);
     }
 
     fn close_session(&self, session: SessionId) {
@@ -982,7 +1010,7 @@ impl AgentRuntime {
             .detach();
     }
 
-    async fn settle_connection(&mut self) {
+    async fn close_and_drain_connection(&mut self) {
         if let Some(live) = self.connection.take() {
             live.end().await;
         }
@@ -990,26 +1018,30 @@ impl AgentRuntime {
             return;
         };
         while let Ok(mail) = inbox.try_recv() {
-            self.on_mail(mail).await;
+            self.on_mail(mail, FollowUps::PublishOnly);
         }
     }
 
-    fn connection_lost(&mut self, failure: Option<AgentError>, shutdown: bool) {
+    fn finalize_connection_end(&mut self, end: ConnectionEnd) {
         debug_assert!(self.connection.is_none());
         self.mail = None;
         self.inbox = None;
         self.creating = 0;
         self.early_commands.clear();
         self.loading.clear();
-        if failure.is_none() {
-            self.providers.on_disconnected();
-        }
+        let failure = match &end {
+            ConnectionEnd::InitializationFailed(error) => Some(error),
+            ConnectionEnd::Disconnected | ConnectionEnd::Shutdown => {
+                self.providers.on_disconnected();
+                None
+            }
+        };
         self.queue.clear();
 
         for entry in self.agents.values_mut() {
             entry.state.set_capabilities(None);
             let status = entry.state.status();
-            let transition = if shutdown {
+            let transition = if matches!(end, ConnectionEnd::Shutdown) {
                 let reason =
                     (!status.is_ready()).then(|| AgentError::new("the agent runtime shut down"));
                 entry.state.disconnect(reason)
@@ -1018,42 +1050,50 @@ impl AgentRuntime {
                     AgentStatus::Ready => Transition::default(),
                     AgentStatus::Creating | AgentStatus::Loading => entry.state.abandon(
                         failure
-                            .clone()
+                            .cloned()
                             .unwrap_or_else(|| AgentError::new("the connection dropped")),
                     ),
-                    _ => entry.state.disconnect(failure.clone()),
+                    _ => entry.state.disconnect(failure.cloned()),
                 }
             };
             entry.publish(transition);
         }
     }
 
-    async fn advance(&mut self, agent: AgentId, mut transition: Transition) {
+    fn apply_transition(
+        &mut self,
+        agent: AgentId,
+        mut transition: Transition,
+        follow_ups: FollowUps,
+    ) {
         loop {
             let request = transition.request.take();
             if let Some(entry) = self.agents.get(&agent) {
                 entry.publish(transition);
             }
-            let Some(request) = request.filter(|_| self.connection.is_some()) else {
+            if follow_ups == FollowUps::PublishOnly {
                 return;
-            };
-            let result = self.perform(agent, &request);
+            }
+            let Some(request) = request else { return };
+            let result = self.dispatch_request(agent, &request);
             let Some(entry) = self.agents.get_mut(&agent) else {
                 return;
             };
             transition = match result {
-                Ok(()) => entry.state.request_sent(&request),
-                Err(DispatchError::NotSent(error)) => entry.state.send_failed(&request, error),
+                Ok(()) => entry.state.record_prompt_handoff(&request),
+                Err(DispatchError::NoPromptHandoff(error)) => {
+                    entry.state.on_dispatch_failure(&request, error)
+                }
                 Err(DispatchError::PromptUnobservable(error)) => {
-                    let mut sent = entry.state.request_sent(&request);
-                    sent.merge(entry.state.disconnect(Some(error)));
-                    sent
+                    let mut handoff = entry.state.record_prompt_handoff(&request);
+                    handoff.merge(entry.state.disconnect(Some(error)));
+                    handoff
                 }
             };
         }
     }
 
-    fn perform(&mut self, agent: AgentId, request: &Request) -> Result<(), DispatchError> {
+    fn dispatch_request(&mut self, agent: AgentId, request: &Request) -> Result<(), DispatchError> {
         let Some(mail) = self.mail.clone() else {
             return Err(AgentError::new("the connection is gone").into());
         };
@@ -1075,7 +1115,7 @@ impl AgentRuntime {
                 }
                 let request = NewSessionRequest::new(self.working_dir.clone())
                     .meta(crate::acp::session_meta(provider.as_deref()));
-                Self::await_outcome::<NewSessionResponse>(
+                Self::register_response_callback::<NewSessionResponse>(
                     Some(to.send_request(request)),
                     mail.clone(),
                     move |result| Outcome::Created { agent, result },
@@ -1105,18 +1145,17 @@ impl AgentRuntime {
                 loading.available_commands.clear();
                 let sent = supported
                     .then(|| to.send_request(LoadSessionRequest::new(session.clone(), dir)));
-                let awaited = Self::await_outcome::<LoadSessionResponse>(sent, mail.clone(), {
-                    let session = session.clone();
-                    move |result| Outcome::Loaded {
+                let response_session = session.clone();
+                let registered =
+                    Self::register_response_callback(sent, mail, move |result| Outcome::Loaded {
                         agent,
-                        session,
+                        session: response_session,
                         result,
-                    }
-                });
-                if awaited.is_err() {
+                    });
+                if registered.is_err() {
                     self.loading.remove(&session);
                 }
-                awaited?;
+                registered?;
                 Ok(())
             }
             Request::Prompt {
@@ -1127,7 +1166,7 @@ impl AgentRuntime {
                 let (session, turn) = (session.clone(), *turn);
                 let request = PromptRequest::new(session.clone(), content.clone());
                 let sent = to.send_request(request);
-                Self::await_outcome::<PromptResponse>(Some(sent), mail.clone(), move |result| {
+                Self::register_response_callback(Some(sent), mail, move |result| {
                     Outcome::TurnFinished {
                         session,
                         turn,
@@ -1145,7 +1184,7 @@ impl AgentRuntime {
                 let request =
                     SetSessionConfigOptionRequest::new(session.clone(), config_id.clone(), value);
                 let sent = to.send_request(request);
-                Self::await_outcome::<SetSessionConfigOptionResponse>(
+                Self::register_response_callback::<SetSessionConfigOptionResponse>(
                     Some(sent),
                     mail.clone(),
                     move |result| Outcome::Options { session, result },
@@ -1160,7 +1199,7 @@ impl AgentRuntime {
         }
     }
 
-    fn await_outcome<Response: Send + 'static>(
+    fn register_response_callback<Response: Send + 'static>(
         sent: Option<agent_client_protocol::SentRequest<Response>>,
         mail: async_channel::Sender<Mail>,
         map: impl FnOnce(Result<Response, Error>) -> Outcome + Send + 'static,
@@ -1253,6 +1292,7 @@ mod command_discovery_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use crate::TurnOutcome;
     use crate::testing::{BackendEvent, Command, TestClient, fixtures};
     use agent_client_protocol::schema::v1::StopReason;
     use tokio::time::timeout;
@@ -1312,16 +1352,17 @@ mod shutdown_tests {
             AgentEntry::new(ready_id, ModelConfig::default(), commands.clone());
         let session = SessionId::new("ready");
         ready.state.bind(session.clone(), Vec::new());
-        let (turn, mut result, dispatched) =
-            ready.state.submit(Submission::text("running")).unwrap();
-        ready.state.request_sent(&dispatched.request.unwrap());
+        let (mut receipt, dispatched) = ready.state.submit(Submission::text("running")).unwrap();
+        ready
+            .state
+            .record_prompt_handoff(&dispatched.request.unwrap());
         runtime.sessions.insert(session.clone(), ready_id);
         runtime.agents.insert(ready_id, ready);
 
         let pending_id = runtime.next_agent();
         let (mut pending, pending_handle) =
             AgentEntry::new(pending_id, ModelConfig::default(), commands);
-        let (_, mut pending_result, _) = pending
+        let (mut pending_receipt, _) = pending
             .state
             .submit(Submission::text("held for creation"))
             .unwrap();
@@ -1337,19 +1378,25 @@ mod shutdown_tests {
         .unwrap();
         mail.try_send(Mail::Outcome(Outcome::TurnFinished {
             session,
-            turn,
+            turn: receipt.id,
             result: Ok(PromptResponse::new(StopReason::EndTurn)),
         }))
         .unwrap();
 
         let (reply, mut stopped) = oneshot::channel();
-        assert!(!runtime.handle(ClientCommand::Shutdown { reply }).await);
+        assert!(
+            runtime
+                .handle_command(ClientCommand::Shutdown { reply })
+                .await
+                .is_break()
+        );
         stopped.try_recv().unwrap();
-        assert_eq!(result.try_recv().unwrap(), TurnOutcome::Completed);
-        let TurnOutcome::Rejected(rejection) = pending_result.try_recv().unwrap() else {
+        assert_eq!(receipt.outcome.try_recv().unwrap(), TurnOutcome::Completed);
+        let TurnOutcome::Rejected(rejection) = pending_receipt.outcome.try_recv().unwrap() else {
             panic!("session creation must not dispatch the held prompt during shutdown");
         };
         assert_eq!(rejection.submission.input_text(), "held for creation");
+        assert_eq!(rejection.error.message(), "the agent runtime shut down");
         assert!(pending_handle.snapshot().messages().is_empty());
         assert_eq!(ready_handle.snapshot().completed_turns(), 1);
         assert_eq!(
