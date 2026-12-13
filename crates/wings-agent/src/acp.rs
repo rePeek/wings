@@ -1,10 +1,3 @@
-//! Agent communication: the ACP connection, its Goose launch configuration, and
-//! Goose's provider extension methods.
-//!
-//! This is the only module that holds an ACP `ConnectionTo<Agent>`. The agent
-//! runtime receives a [`Connection`] and sends ACP requests through it directly;
-//! nothing above this module names a `_goose/unstable/*` method.
-
 use crate::client::Mail;
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{
@@ -16,11 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
-// ---------------------------------------------------------------------------
-// Provider catalog types, shared with Goose's extension methods.
-// ---------------------------------------------------------------------------
-
-/// One provider as Goose reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Provider {
@@ -38,7 +26,6 @@ pub struct Provider {
     pub config_keys: Vec<ConfigKey>,
 }
 
-/// A configuration field a provider needs, such as an API key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConfigKey {
@@ -55,7 +42,6 @@ pub struct ProviderModel {
     pub id: String,
 }
 
-/// Goose owns and persists these defaults; Wings only displays its response.
 #[derive(
     Clone,
     Debug,
@@ -72,7 +58,6 @@ pub struct Defaults {
     pub model_id: Option<String>,
 }
 
-/// A sign-in code Goose asks the person to enter on another device.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct DeviceCode {
     #[serde(rename = "providerId")]
@@ -83,7 +68,6 @@ pub struct DeviceCode {
     pub uri: String,
 }
 
-/// A provider request the window sends to the agent thread.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProviderAction {
     List,
@@ -131,7 +115,6 @@ pub struct ProviderSetup {
 
 pub(crate) type ProviderResult = Result<ProviderSetup, String>;
 
-/// Identifies one permission request, so a stale dialog cannot answer a newer one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PermissionId(u64);
 
@@ -142,7 +125,6 @@ impl PermissionId {
     }
 }
 
-/// Identifies one accepted submission, independently of the session and connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TurnId(u64);
 
@@ -153,7 +135,6 @@ impl TurnId {
     }
 }
 
-/// Owns the SDK permission request and its reply channel.
 pub struct PendingPermission {
     id: PermissionId,
     request: RequestPermissionRequest,
@@ -169,7 +150,6 @@ impl PendingPermission {
         &self.request.session_id
     }
 
-    /// Human-readable description of what the agent wants to do.
     pub(crate) fn description(&self) -> String {
         self.request
             .tool_call
@@ -186,7 +166,6 @@ impl PendingPermission {
             .unwrap_or_else(|| "The agent needs permission".to_owned())
     }
 
-    /// Option ID and label pairs, in the order the agent offered them.
     pub(crate) fn options(&self) -> Vec<(String, String)> {
         self.request
             .options
@@ -195,8 +174,6 @@ impl PendingPermission {
             .collect()
     }
 
-    /// Answers with an offered option; unknown IDs or no selection cancel the request.
-    /// Builds a request the way the connection does, for tests.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn for_testing(
         request: RequestPermissionRequest,
@@ -227,28 +204,14 @@ impl PendingPermission {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Goose: launch configuration and extension methods.
-// ---------------------------------------------------------------------------
-
-/// Goose's provider sign-in code arrives as this extension notification.
 const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
 
-/// How the agent runtime launches Goose.
-///
-/// The crate never guesses where an application keeps its data: the caller says
-/// which directory Goose should use, and where new sessions work.
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
-    /// `GOOSE_PATH_ROOT` for the agent process. `None` leaves Goose its own
-    /// default, and `GOOSE_PATH_ROOT` in the environment still wins.
     pub goose_root: Option<std::path::PathBuf>,
-    /// The directory new sessions work in. `None` uses the process directory.
     pub working_dir: Option<std::path::PathBuf>,
 }
 
-/// Goose requires an absolute root when one is given; never fall back to the
-/// user's global config silently.
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     let mut config = AcpAgentConfig::new("goose")
         .arg("acp")
@@ -258,7 +221,7 @@ fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     }
     config
 }
-/// Goose's extension notifications are declared through ACP client meta.
+
 fn client_meta() -> Meta {
     let mut meta = Meta::new();
     meta.insert(
@@ -268,8 +231,6 @@ fn client_meta() -> Meta {
     meta
 }
 
-/// The provider for a new session travels in ACP's `_meta`, which is where Goose
-/// reads it: without one the session runs on whatever Goose was configured with.
 pub(crate) fn session_meta(provider: Option<&str>) -> Option<Meta> {
     let provider = provider?;
     let mut meta = Meta::new();
@@ -287,8 +248,6 @@ pub(crate) fn apply_providers(
     Box::pin(apply(connection, action))
 }
 
-/// Runs one action and answers with the refreshed provider list, so the window
-/// never has to reconcile incremental updates.
 async fn apply(connection: &ConnectionTo<Agent>, action: ProviderAction) -> ProviderResult {
     match action {
         ProviderAction::List => {}
@@ -451,16 +410,6 @@ struct DefaultsSaveRequest {
     model_id: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// One live connection.
-// ---------------------------------------------------------------------------
-
-/// One live ACP connection, kept alive by the task that serves it.
-///
-/// The connection is a `ConnectionTo<Agent>` plus the task that owns the
-/// transport, so the agent runtime can send requests and notifications directly
-/// instead of asking a second command loop to do it. Nothing here is spawned
-/// until a caller opens a connection.
 pub(crate) struct Connection {
     to: ConnectionTo<Agent>,
     caps: Arc<AgentCapabilities>,
@@ -470,7 +419,6 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    /// Starts `goose acp` and waits until it answers `initialize`.
     pub(crate) async fn open(
         goose_root: Option<std::path::PathBuf>,
         mail: async_channel::Sender<Mail>,
@@ -478,7 +426,6 @@ impl Connection {
         Self::open_with(AcpAgent::new(agent_config(goose_root.as_deref())), mail).await
     }
 
-    /// The same over any transport: a test supplies an in-process counterpart.
     pub(crate) async fn open_with(
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
         mail: async_channel::Sender<Mail>,
@@ -500,20 +447,16 @@ impl Connection {
         let device_mail = mail;
 
         let mut task = tokio::spawn(async move {
-            // Drop wakes the runtime even if the SDK exits without clean EOF.
             let _running = task_running;
             Client
                 .builder()
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        // Never waits: a handler that did would hold up the dispatch
-                        // of everything behind it, responses included.
                         let _ = session_mail.try_send(Mail::Session(Box::new(notification)));
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
                 )
-                // Goose's provider sign-in code arrives as an extension notification.
                 .on_receive_notification(
                     async move |notification: UntypedMessage, _cx| {
                         if notification.method == DEVICE_CODE_METHOD
@@ -536,8 +479,6 @@ impl Connection {
                                 reply,
                             },
                         )));
-                        // Waiting for a person must not hold up protocol dispatch,
-                        // so the wait happens outside the dispatch loop.
                         tokio::spawn(async move {
                             let response = response.await.unwrap_or_else(|_| {
                                 RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
@@ -561,7 +502,6 @@ impl Connection {
 
         let initialize = async {
             let Ok(to) = ready_rx.await else {
-                // The task reports the underlying transport error in the other branch.
                 return std::future::pending().await;
             };
             let mut request = InitializeRequest::new(ProtocolVersion::V1);
@@ -623,8 +563,6 @@ impl Connection {
         self.caps.session_capabilities.close.is_some()
     }
 
-    /// A cheap handle that resolves when the transport is gone. It owns its own
-    /// reference, so an owner can keep using the connection while it waits.
     pub(crate) fn closing(&self) -> Closing {
         Closing {
             to: self.to.clone(),
@@ -632,7 +570,6 @@ impl Connection {
         }
     }
 
-    /// Stops serving and waits for the process to be gone.
     pub(crate) async fn end(self) {
         stop_connection(self.stop, self.task).await;
     }
@@ -650,7 +587,6 @@ async fn stop_connection(
             .await
             .is_err()
     {
-        // Dropping the SDK transport also terminates its child process.
         task.abort();
         let _ = task.await;
     }
@@ -662,7 +598,6 @@ pub(crate) struct Closing {
 }
 
 impl Closing {
-    /// The agent exited or the pipe closed.
     pub(crate) async fn wait(mut self) {
         tokio::select! {
             _ = self.to.incoming_closed() => {},
@@ -769,7 +704,6 @@ mod goose_tests {
             config.environment().get("GOOSE_PATH_ROOT"),
             Some(&"/tmp/wings-goose".to_owned())
         );
-        // Without a root the process environment decides.
         assert!(
             !agent_config(None)
                 .environment()

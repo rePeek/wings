@@ -1,24 +1,8 @@
-//! The transcript of one session as a viewer shows it.
-//!
-//! The agent owns session history and persistence. This holds what a screen
-//! renders: messages from one role, each made of content blocks, so a streamed
-//! answer grows one block instead of one row per chunk.
-//!
-//! Messages are the unit of identity; blocks are the unit of folding.
-//!
-//! [`Transcript`] holds `Arc<Vec<Message>>` so handing the transcript out is
-//! free: a viewer keeps the same buffer until the next chunk arrives, and the
-//! runtime is the only writer. Mutation goes through `Arc::make_mut`, which copies
-//! only when a viewer still holds the previous buffer — which is exactly when a
-//! copy is needed for that viewer's changed message to be seen.
-
 use crate::submission::Submission;
 use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate, ToolCall};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Ids stay unique across transcripts so switching sessions cannot resurrect a
-/// view that belonged to the previous one.
 static MESSAGE_IDS: AtomicU64 = AtomicU64::new(0);
 
 fn next_message_id() -> MessageId {
@@ -51,14 +35,10 @@ pub struct Message {
     pub id: MessageId,
     pub role: Role,
     pub content: Vec<MessageContent>,
-    /// What the person submitted, when this message was their turn. Restored
-    /// history has none: Goose replays content but not the origin split.
     pub submission: Option<Arc<Submission>>,
 }
 
 impl Message {
-    /// Everything this message says as prose; reasoning and tool calls are not
-    /// part of it.
     pub fn text(&self) -> String {
         self.content
             .iter()
@@ -74,34 +54,18 @@ impl Message {
 pub enum MessageContent {
     Text(String),
     Thinking(String),
-    /// The agent's own tool call, as it reported it. Updates are merged into it
-    /// instead of into a second card type of our own.
     Tool(Box<ToolCall>),
-    /// Any other content block, kept whole: nothing a viewer might want is
-    /// reduced to a MIME type or a summary.
     Content(Box<ContentBlock>),
-    /// The turn stopped early; `replied` says whether anything was answered.
-    Stopped {
-        replied: bool,
-    },
+    Stopped { replied: bool },
 }
 
-/// What changed in a transcript, so a screen can touch one message instead of
-/// walking all of them. An index names a position in the transcript as it stands
-/// in the snapshot published with the change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranscriptChange {
-    Appended {
-        index: usize,
-    },
-    Updated {
-        index: usize,
-    },
-    /// The whole transcript was replaced.
+    Appended { index: usize },
+    Updated { index: usize },
     Reset,
 }
 
-/// Which prose block a streamed chunk extends.
 #[derive(Clone, Copy)]
 enum Block {
     Text,
@@ -118,14 +82,10 @@ impl Transcript {
         Self::default()
     }
 
-    /// The transcript as it currently stands. Cheap: the screen and the session
-    /// share one buffer until something changes.
     pub(crate) fn shared(&self) -> Arc<Vec<Message>> {
         self.messages.clone()
     }
 
-    /// Records the assembled prompt and retains its input and attachments
-    /// separately for viewers, without assembling the prompt again.
     pub(crate) fn push_submission(
         &mut self,
         submission: Submission,
@@ -133,8 +93,6 @@ impl Transcript {
     ) -> TranscriptChange {
         let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
         if blocks.is_empty() {
-            // A submission the screen cannot draw still gets a row, so the
-            // turn has a message the answer can follow.
             blocks.push(MessageContent::Text(String::new()));
         }
         let messages = Arc::make_mut(&mut self.messages);
@@ -153,7 +111,6 @@ impl Transcript {
         self.push_message(Role::Assistant, MessageContent::Stopped { replied })
     }
 
-    /// Applies one agent update and reports what it touched.
     pub(crate) fn apply(&mut self, update: SessionUpdate) -> Vec<TranscriptChange> {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -221,9 +178,6 @@ impl Transcript {
         }
     }
 
-    /// The blocks of the message being streamed, opening a message if the last
-    /// one belongs to the other role. Returns the message index and whether it
-    /// is new, which is exactly what the screen needs to know.
     fn blocks(&mut self, role: Role) -> (usize, bool) {
         let messages = Arc::make_mut(&mut self.messages);
         let opened = messages.last().map(|message| message.role) != Some(role);
@@ -238,7 +192,6 @@ impl Transcript {
         (messages.len() - 1, opened)
     }
 
-    /// The blocks of the last message, without opening one.
     fn last_blocks(&mut self) -> &mut Vec<MessageContent> {
         &mut Arc::make_mut(&mut self.messages)
             .last_mut()
@@ -246,8 +199,6 @@ impl Transcript {
             .content
     }
 
-    /// Appends prose to the block being streamed, so a streamed answer grows one
-    /// block instead of creating one per chunk.
     fn append(&mut self, role: Role, block: Block, content: ContentBlock) -> Vec<TranscriptChange> {
         let text = match content {
             ContentBlock::Text(text) => text.text,
@@ -274,7 +225,6 @@ impl Transcript {
         }]
     }
 
-    /// Attaches a non-text block as itself, so the screen can say what it is.
     fn attach(&mut self, role: Role, block: Block, content: ContentBlock) -> Vec<TranscriptChange> {
         let Some(content) = display(content) else {
             return Vec::new();
@@ -289,14 +239,11 @@ impl Transcript {
         }]
     }
 
-    /// The message at `index`, for a screen that only updates what changed.
     pub(crate) fn message(&self, index: usize) -> Option<&Message> {
         self.messages.get(index)
     }
 }
 
-/// One content block as the transcript shows it. Every block the agent sends is
-/// kept whole, so a viewer can draw what it understands and name the rest.
 fn display(content: ContentBlock) -> Option<MessageContent> {
     match content {
         ContentBlock::Text(text) => Some(MessageContent::Text(text.text)),

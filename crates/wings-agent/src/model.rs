@@ -1,16 +1,5 @@
-//! The model an agent runs on: the one value a provider and an agent share.
-//!
-//! It holds no connection, entity, credential or execution state, so it can be
-//! cloned, stored and passed around freely. A provider entry produces one, an
-//! agent consumes one, and neither side knows the other exists.
-//!
-//! Where a caller keeps its default model is its own business: this crate never
-//! reads a file.
-
 use serde::{Deserialize, Serialize};
 
-/// Which provider and model an agent should use, and how hard it should think.
-/// An empty field means "leave this to Goose".
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelConfig {
@@ -28,17 +17,14 @@ impl ModelConfig {
         }
     }
 
-    /// The provider, when one was named.
     pub fn provider(&self) -> Option<&str> {
         named(&self.provider_id)
     }
 
-    /// The model, when one was named.
     pub fn model(&self) -> Option<&str> {
         named(&self.model_id)
     }
 
-    /// The thinking effort, when one was named.
     pub fn effort(&self) -> Option<&str> {
         self.thinking_effort.as_deref().and_then(named)
     }

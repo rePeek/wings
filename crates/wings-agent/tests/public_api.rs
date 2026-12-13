@@ -1,7 +1,3 @@
-//! The crate as a consumer sees it: only `pub` items, no `testing` feature, no
-//! GPUI. The turn-level test spawns the real agent and is ignored like the
-//! crate's own integration tests.
-
 use wings_agent::{
     Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, ListSessionsRequest,
     Message, ModelConfig, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
@@ -23,11 +19,9 @@ fn the_public_api_needs_no_runtime() {
     assert!(status.is_ready());
     assert!(!status.is_busy());
 
-    // A launch configuration is a value; nothing is started by making one.
     let launch = Launch::default();
     assert!(launch.goose_root.is_none());
 
-    // The types a view stores are nameable and `Send` without the framework.
     fn send<T: Send>() {}
     send::<Agent>();
     send::<AgentClient>();
@@ -40,7 +34,6 @@ fn the_public_api_needs_no_runtime() {
     send::<TurnOutcome>();
 }
 
-/// The acceptance program: an agent, a model, a prompt, a turn — no window.
 #[tokio::test]
 #[ignore = "spawns goose acp; requires GOOSE_PROVIDER and GOOSE_MODEL"]
 async fn an_agent_runs_a_turn_on_a_real_goose() {
@@ -89,8 +82,6 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
     client.shutdown().await.expect("the runtime stops");
 }
 
-/// Listing is the other half of a session picker: it must come back from Goose
-/// as `SessionInfo`, and resuming one of those sessions must work.
 #[tokio::test]
 #[ignore = "spawns goose acp; lists and resumes stored sessions"]
 async fn the_client_lists_and_resumes_stored_sessions() {

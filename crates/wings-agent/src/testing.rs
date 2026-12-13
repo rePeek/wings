@@ -1,10 +1,3 @@
-//! A client driven by a test instead of by a Goose process.
-//!
-//! The runtime is the real one: it opens a real ACP connection and sends real
-//! requests. The counterpart is an in-process agent that forwards every request
-//! to the test, which answers it the way a scripted Goose would. Tests therefore
-//! drive the protocol the runtime actually speaks, without a process or a model.
-
 pub use crate::acp::{Defaults, ProviderAction, ProviderSetup};
 
 use crate::acp::{Connection, PendingPermission};
@@ -32,7 +25,6 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, oneshot};
 
-/// What the test owes one request.
 enum Reply {
     Created {
         id: SessionId,
@@ -44,17 +36,13 @@ enum Reply {
     Listed(ListSessionsResponse),
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
-    /// A prompt the agent answers after streaming these chunks, so a test can
-    /// exercise the order between a turn's chunks and its response.
     PromptStream {
         chunks: Vec<String>,
         result: Result<PromptResponse, Error>,
     },
-    /// The agent refused the request; the message reaches the caller.
     Failed(String),
 }
 
-/// The kinds of request a test answers, so an event finds the right one.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Kind {
     New,
@@ -64,15 +52,12 @@ enum Kind {
     Config,
 }
 
-/// The replies the test has not given yet, oldest first per kind.
 type Answers = Arc<Mutex<HashMap<Kind, VecDeque<oneshot::Sender<Reply>>>>>;
 
-/// One protocol request, as the runtime sent it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     New {
         working_dir: PathBuf,
-        /// Goose picks the session's provider from this before it starts it.
         provider: Option<String>,
     },
     List,
@@ -94,13 +79,10 @@ pub enum Command {
     Close(SessionId),
 }
 
-/// What a connection told the runtime.
 pub enum ConnectionEvent {
-    /// The agent process is gone. Sessions keep their transcript but cannot answer.
     Disconnected,
 }
 
-/// What happened to a session or to one of its turns.
 pub enum SessionEvent {
     Created {
         id: SessionId,
@@ -110,7 +92,6 @@ pub enum SessionEvent {
         id: SessionId,
         options: Vec<SessionConfigOption>,
     },
-    /// Streamed content, or history while a session is loading.
     Update(Box<SessionNotification>),
     Finished {
         id: SessionId,
@@ -140,21 +121,17 @@ pub enum SessionEvent {
     ListedPage(ListSessionsResponse),
 }
 
-/// Everything a test can feed the runtime, grouped by who acts on it.
 pub enum BackendEvent {
     Connection(ConnectionEvent),
     Session(SessionEvent),
     Permission(Box<PendingPermission>),
 }
 
-/// An `AgentClient` whose agent is an in-process counterpart.
 pub struct TestClient {
     client: AgentClient,
     calls: async_channel::Receiver<Command>,
     answers: Answers,
     fake: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    /// The runtime this harness drives. It is only owned when the caller is not
-    /// already inside one, which is how a test without an executor uses it.
     runtime: Option<Runtime>,
 }
 
@@ -198,8 +175,6 @@ impl TestClient {
         let answers: Answers = Arc::default();
         let fake_task: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
 
-        // Every connection attempt gets a fresh counterpart, so a reconnect is a
-        // new conversation with a new fake agent.
         let connect: crate::client::Connect = {
             let calls = calls.clone();
             let answers = answers.clone();
@@ -257,15 +232,12 @@ impl TestClient {
         self.client.create(model).await.expect("an agent")
     }
 
-    /// Asks for a stored session and answers the load.
     pub async fn open_session(&self, id: &str) -> Agent {
         self.open_session_with(id, Vec::new()).await
     }
 
     pub async fn open_session_with(&self, id: &str, options: Vec<SessionConfigOption>) -> Agent {
         let agent = self.request_session(id).await;
-        // The load is on its way; taking the request from the test keeps the
-        // command stream in step with what the test answers.
         self.load_request().await;
         self.feed(BackendEvent::Session(SessionEvent::Loaded {
             id: SessionId::new(id),
@@ -276,7 +248,6 @@ impl TestClient {
         agent
     }
 
-    /// Asks for a stored session and leaves the load outstanding.
     pub async fn request_session(&self, id: &str) -> Agent {
         self.client.open(id).await.expect("an agent")
     }
@@ -288,7 +259,6 @@ impl TestClient {
             .expect("the submission is accepted");
     }
 
-    /// Sends a submission whose input is the blocks a viewer would build.
     pub async fn prompt_blocks(&self, agent: &Agent, content: Vec<ContentBlock>) {
         agent
             .submit(Submission {
@@ -299,7 +269,6 @@ impl TestClient {
             .expect("the submission is accepted");
     }
 
-    /// Answers the oldest outstanding request a session event belongs to.
     pub async fn feed(&self, event: BackendEvent) {
         match event {
             BackendEvent::Connection(ConnectionEvent::Disconnected) => self.disconnect(),
@@ -319,9 +288,6 @@ impl TestClient {
         }
     }
 
-    /// Answers the pending prompt after streaming `chunks`, the way an agent that
-    /// writes before it finishes does. The protocol orders the two, so the runtime
-    /// must see the chunks first.
     pub fn stream_then_finish(&self, chunks: &[&str], result: Result<PromptResponse, Error>) {
         self.answer(
             Kind::Prompt,
@@ -332,7 +298,6 @@ impl TestClient {
         );
     }
 
-    /// The blocking form of [`Self::feed`], for tests without an executor.
     pub fn feed_blocking(&self, event: BackendEvent) {
         self.block_on(self.feed(event));
     }
@@ -406,7 +371,6 @@ impl TestClient {
             .and_then(VecDeque::pop_front)
     }
 
-    /// Ends the connection the way an exited agent would.
     fn disconnect(&self) {
         for fake in self.fake.lock().expect("fake task").drain(..) {
             fake.abort();
@@ -417,7 +381,6 @@ impl TestClient {
         &self.calls
     }
 
-    /// The next command the runtime sent, waiting for it to arrive.
     pub async fn next(&self) -> Command {
         tokio::time::timeout(Duration::from_secs(2), self.calls.recv())
             .await
@@ -425,7 +388,6 @@ impl TestClient {
             .expect("the command channel is open")
     }
 
-    /// The blocking form of [`Self::next`], for tests without an executor.
     pub fn next_blocking(&self) -> Command {
         self.block_on(self.next())
     }
@@ -452,7 +414,6 @@ impl TestClient {
         self.block_on(self.load_request())
     }
 
-    /// Waits until the agent's published state satisfies `reached`.
     pub async fn wait(&self, agent: &Agent, reached: impl Fn(&AgentSnapshot) -> bool) {
         let mut watch = agent.watch();
         for _ in 0..500 {
@@ -477,7 +438,6 @@ impl TestClient {
             .await;
     }
 
-    /// The blocking form of [`Self::wait`], for tests without an executor.
     pub fn wait_blocking(&self, agent: &Agent, reached: impl Fn(&AgentSnapshot) -> bool) {
         self.block_on(self.wait(agent, reached));
     }
@@ -489,7 +449,6 @@ impl TestClient {
         runtime.block_on(future)
     }
 
-    /// Records every event one agent emits.
     pub fn record(&self, agent: &Agent) -> Arc<Mutex<Vec<AgentEvent>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
@@ -514,16 +473,6 @@ impl TestClient {
     }
 }
 
-/// The in-process agent: it forwards every request and waits to be answered.
-///
-/// Each handler registers its reply slot before the call reaches the test, so an
-/// answer can never arrive before the request it belongs to.
-/// The in-process agent: it forwards every request and answers when told to.
-///
-/// The handler itself only registers its slot and forwards the call; the wait for
-/// an answer happens on a task of its own, because a handler that waits would
-/// hold up the dispatch of everything behind it — the same reason the real
-/// permission handler does not wait for a person.
 async fn serve(
     transport: Channel,
     calls: async_channel::Sender<Command>,
@@ -653,8 +602,6 @@ async fn serve(
                 let connection = cx.clone();
                 cx.spawn(async move {
                     match reply.await {
-                        // A scripted stream: the chunks go out first, and the
-                        // response that ends the turn follows them on the wire.
                         Ok(Reply::PromptStream { chunks, result }) => {
                             for chunk in chunks {
                                 let notification = SessionNotification::new(
@@ -729,7 +676,6 @@ async fn serve(
         .await
 }
 
-/// The prose of a prompt as it crossed the protocol.
 pub fn prompt_text(content: &[ContentBlock]) -> String {
     content
         .iter()
@@ -740,7 +686,6 @@ pub fn prompt_text(content: &[ContentBlock]) -> String {
         .collect()
 }
 
-/// Requests a test builds by hand, the way an agent would send them.
 pub mod fixtures {
     use super::*;
     use agent_client_protocol::schema::v1::{
@@ -748,7 +693,6 @@ pub mod fixtures {
         RequestPermissionResponse, ToolCallUpdate, ToolCallUpdateFields,
     };
 
-    /// The reply the runtime will give, so a test can assert on it.
     pub struct PermissionReply(oneshot::Receiver<RequestPermissionResponse>);
 
     impl PermissionReply {

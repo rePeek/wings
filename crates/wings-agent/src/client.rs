@@ -1,20 +1,3 @@
-//! The agent service an application starts once.
-//!
-//! [`AgentClient`] owns the ACP connection, the agents it has created, the
-//! sessions those agents are bound to, the provider catalog and the permission
-//! queue. It runs on its own thread with one Tokio runtime, shared with the ACP
-//! connection: every agent state is advanced there and published as a snapshot,
-//! so a caller never locks and never awaits a lock.
-//!
-//! There is one command channel — the business one. Once a connection exists the
-//! runtime sends ACP requests through the SDK's `ConnectionTo<Agent>` directly;
-//! the results come back as [`Outcome`]s tagged with the agent or session they
-//! belong to, so the protocol's own request ids never leave this file.
-//!
-//! Callers hold handles: [`crate::Agent`], [`crate::Providers`],
-//! [`crate::Permissions`] and the client's own event stream. The runtime lives
-//! until the client is shut down, or until the last [`AgentClient`] is dropped.
-
 use crate::acp::{Connection, PermissionId, TurnId};
 use crate::agent::{
     Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnOutcome,
@@ -39,23 +22,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 
-/// What the client reports about the application's sessions rather than about
-/// one agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientEvent {
-    /// The sessions Goose has stored, as it reported them.
     Listed(Vec<SessionInfo>),
-    /// A listing failed. The connection is unaffected.
     ListFailed(String),
 }
 
-/// The client's events. Dropping the receiver is how a subscriber stops.
 pub struct ClientEventReceiver {
     events: broadcast::Receiver<ClientEvent>,
 }
 
 impl ClientEventReceiver {
-    /// The next event, or `None` once the client runtime is gone.
     pub async fn recv(&mut self) -> Option<ClientEvent> {
         loop {
             match self.events.recv().await {
@@ -67,8 +44,6 @@ impl ClientEventReceiver {
     }
 }
 
-/// What a handle asks the runtime to do. This is the only command channel: once
-/// connected, the runtime speaks ACP itself.
 pub(crate) enum ClientCommand {
     Create {
         model: ModelConfig,
@@ -114,7 +89,6 @@ pub(crate) enum ClientCommand {
     ListAvailableCommands {
         reply: oneshot::Sender<Result<Vec<AvailableCommand>, AgentError>>,
     },
-    /// One provider flow: Goose's own catalog and credential extension methods.
     Providers {
         action: crate::acp::ProviderAction,
         reply: oneshot::Sender<crate::acp::ProviderResult>,
@@ -124,16 +98,12 @@ pub(crate) enum ClientCommand {
         selection: Option<String>,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
-    /// The last handle to an agent was dropped. Sent by the handle itself, so
-    /// releasing an agent needs no cooperation from its owner.
     Release {
         agent: AgentId,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
-    /// A notice the SDK would have delivered, for tests that drive the runtime
-    /// without an agent process.
     #[cfg(any(test, feature = "testing"))]
     TestNotice {
         mail: Mail,
@@ -141,9 +111,6 @@ pub(crate) enum ClientCommand {
     },
 }
 
-/// Sends one command and awaits the answer it asks for. Every reply is a
-/// `Result<T, AgentError>`, and a reply that never comes means the runtime is
-/// gone — the handle may have outlived it.
 pub(crate) async fn ask<T>(
     commands: &async_channel::Sender<ClientCommand>,
     make: impl FnOnce(oneshot::Sender<Result<T, AgentError>>) -> ClientCommand,
@@ -164,36 +131,27 @@ struct ClientInner {
     providers: Providers,
     permissions: Permissions,
     events: broadcast::Sender<ClientEvent>,
-    /// The runtime the agent service runs on, so a caller without an executor
-    /// can still use the async API.
     runtime: tokio::runtime::Handle,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for ClientInner {
-    /// The last client is gone, so the runtime has nobody left to serve. Nothing
-    /// is joined here: the thread finishes on its own, which is what makes
-    /// dropping a client in the middle of a turn safe.
     fn drop(&mut self) {
         let (reply, _) = oneshot::channel();
         let _ = self.commands.try_send(ClientCommand::Shutdown { reply });
     }
 }
 
-/// The service every business shares. Cheap to clone; the runtime is one.
 #[derive(Clone)]
 pub struct AgentClient {
     inner: Arc<ClientInner>,
 }
 
 impl AgentClient {
-    /// Starts the runtime. Nothing is spawned until the first request, so this is
-    /// the only thing an application does at start-up.
     pub fn start() -> Result<Self, AgentError> {
         Self::start_with(crate::acp::Launch::default())
     }
 
-    /// Starts the runtime with the caller's launch configuration.
     pub fn start_with(launch: crate::acp::Launch) -> Result<Self, AgentError> {
         let working_dir = launch
             .working_dir
@@ -250,7 +208,6 @@ impl AgentClient {
             .name("wings-agent".into())
             .spawn(move || {
                 runtime.block_on(actor.run(mailbox));
-                // Never hang an application on a lingering task or child process.
                 runtime.shutdown_timeout(Duration::from_secs(2));
                 closed_tx.close();
             })
@@ -260,7 +217,6 @@ impl AgentClient {
         Ok(Self { inner })
     }
 
-    /// A client over channels the caller owns, for tests.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn from_parts(
         commands: async_channel::Sender<ClientCommand>,
@@ -283,9 +239,6 @@ impl AgentClient {
         }
     }
 
-    /// Runs a future on the agent runtime and waits for it. A caller without an
-    /// executor uses this; a window should spawn instead, so it never blocks the
-    /// thread that draws.
     pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.inner.runtime.block_on(future)
     }
@@ -295,25 +248,20 @@ impl AgentClient {
         self.inner.commands.clone()
     }
 
-    /// The provider catalog. A provider entry produces a [`ModelConfig`].
     pub fn providers(&self) -> Providers {
         self.inner.providers.clone()
     }
 
-    /// The permission queue: what is on screen and how to answer it.
     pub fn permissions(&self) -> Permissions {
         self.inner.permissions.clone()
     }
 
-    /// Session listings and their failures.
     pub fn subscribe(&self) -> ClientEventReceiver {
         ClientEventReceiver {
             events: self.inner.events.subscribe(),
         }
     }
 
-    /// A new agent on a model. Its session is created by the first prompt, so
-    /// nothing is spawned until a business needs it.
     pub async fn create(&self, model: ModelConfig) -> Result<Agent, AgentError> {
         ask(&self.inner.commands, move |reply| ClientCommand::Create {
             model,
@@ -322,9 +270,6 @@ impl AgentClient {
         .await
     }
 
-    /// The agent for a stored session. It runs on the stored model and directory.
-    /// Asking for it twice returns one agent. If the handle is still loading,
-    /// observe [`Agent::watch`] for `Idle` or for an error before submitting.
     pub async fn open(&self, session: impl Into<String>) -> Result<Agent, AgentError> {
         let session = SessionId::new(session.into());
         ask(&self.inner.commands, move |reply| ClientCommand::Open {
@@ -334,7 +279,6 @@ impl AgentClient {
         .await
     }
 
-    /// Asks Goose for the sessions it has stored; the answer is a [`ClientEvent`].
     pub async fn list_sessions(&self) -> Result<(), AgentError> {
         ask(&self.inner.commands, |reply| ClientCommand::ListSessions {
             reply,
@@ -342,9 +286,6 @@ impl AgentClient {
         .await
     }
 
-    /// Fetches one page directly, without subscribing to client events. Pass the
-    /// returned `next_cursor` unchanged to fetch another page with the same filter.
-    /// Returns an error if the backend does not advertise `session/list`.
     pub async fn list_sessions_page(
         &self,
         request: ListSessionsRequest,
@@ -360,8 +301,6 @@ impl AgentClient {
         .await
     }
 
-    /// Initializes the backend without creating a session and returns its native
-    /// ACP capabilities. Existing agent snapshots receive the same capabilities.
     pub async fn capabilities(&self) -> Result<Arc<AgentCapabilities>, AgentError> {
         ask(&self.inner.commands, |reply| ClientCommand::Capabilities {
             reply,
@@ -369,9 +308,6 @@ impl AgentClient {
         .await
     }
 
-    /// Discovers commands for the client's working directory without creating a
-    /// session. Use the agent snapshot once a session reports its own commands.
-    /// A backend without Goose's discovery extension returns an empty list.
     pub async fn list_available_commands(&self) -> Result<Vec<AvailableCommand>, AgentError> {
         ask(&self.inner.commands, |reply| {
             ClientCommand::ListAvailableCommands { reply }
@@ -379,7 +315,6 @@ impl AgentClient {
         .await
     }
 
-    /// Stops the runtime and waits for the agent process to be gone.
     pub async fn shutdown(&self) -> Result<(), AgentError> {
         let (reply, done) = oneshot::channel();
         if self
@@ -400,8 +335,6 @@ impl AgentClient {
     }
 }
 
-/// How the runtime gets a connection: a `goose acp` process, or a test's own
-/// counterpart. Nothing is spawned until something asks.
 pub(crate) type Connect = Arc<
     dyn Fn(
             async_channel::Sender<Mail>,
@@ -410,29 +343,13 @@ pub(crate) type Connect = Arc<
         + Sync,
 >;
 
-/// Everything that can arrive from the agent, in one channel.
-///
-/// A notification and the response to a request are ordered by ACP: a turn's
-/// last chunk arrives before the response that ends it. Keeping them in one
-/// channel — and filling it from the SDK's ordered response callback — is what
-/// preserves that order, so a transcript is complete before its turn is reported
-/// finished.
 pub(crate) enum Mail {
-    /// Streamed content, or history while a session is being loaded.
     Session(Box<SessionNotification>),
-    /// The agent wants a person to approve something.
     Permission(Box<crate::acp::PendingPermission>),
-    /// Goose's provider sign-in code.
     DeviceCode(crate::acp::DeviceCode),
-    /// What a request came back with.
     Outcome(Outcome),
 }
 
-/// What a request issued on the connection came back with.
-///
-/// The ACP responses are kept whole: the runtime reads the fields it needs from
-/// the response instead of unpacking it into a second set of success/failure
-/// variants.
 pub(crate) enum Outcome {
     Created {
         agent: AgentId,
@@ -458,50 +375,33 @@ pub(crate) enum Outcome {
     },
 }
 
-/// A session whose history is still being streamed, and the transcript the stream
-/// is collected into.
 struct Loading {
-    /// The agent that asked for this history, if it still exists.
     agent: Option<AgentId>,
-    /// The agent waiting to load the same session once this load ends.
     waiting: Option<AgentId>,
     transcript: Transcript,
     available_commands: Vec<AvailableCommand>,
 }
 
-/// The runtime's state. It is owned by the runtime task, never shared.
 pub(crate) struct AgentRuntime {
     connect: Connect,
     working_dir: PathBuf,
-    /// The mailbox, so a new agent can be given a sender by its own handles.
     commands: async_channel::Sender<ClientCommand>,
     providers: Providers,
     queue: PermissionQueue,
     events: broadcast::Sender<ClientEvent>,
     agents: HashMap<AgentId, AgentEntry>,
-    /// Goose's session id for each live agent. An index, not a second copy of the
-    /// agent state: at most one agent exists per stored session.
     sessions: HashMap<SessionId, AgentId>,
-    /// Sessions whose history is being loaded. A second request for the same one
-    /// joins the first instead of loading it twice.
     loading: HashMap<SessionId, Loading>,
     creating: usize,
-    /// A new session's id is only known once its create response arrives.
     early_commands: HashMap<SessionId, Vec<AvailableCommand>>,
-    /// Where each stored session works, so resuming one uses its own directory
-    /// rather than whatever the application happens to be in now.
     dirs: HashMap<SessionId, PathBuf>,
-    /// Both ends of the conversation with the agent, once something needs one.
     connection: Option<Connection>,
-    /// The live connection's mailbox: one channel per connection, so a message
-    /// from a connection that was replaced cannot be read by the one after it.
     mail: Option<async_channel::Sender<Mail>>,
     inbox: Option<async_channel::Receiver<Mail>>,
     next_agent: u64,
 }
 
 enum DispatchError {
-    /// This dispatch did not hand a new prompt to the SDK.
     NotSent(AgentError),
     PromptUnobservable(AgentError),
 }
@@ -515,14 +415,7 @@ impl From<AgentError> for DispatchError {
 impl AgentRuntime {
     pub(crate) async fn run(mut self, mailbox: async_channel::Receiver<ClientCommand>) {
         loop {
-            // One channel per connection carries both the notifications and the
-            // responses, so a turn's last chunk and the response that ends it keep
-            // the order the SDK delivered them in. A channel that belonged to a
-            // connection this runtime has replaced has no reader, which is what
-            // keeps its late messages from touching the new one.
             let inbox = self.inbox.clone();
-            // A handle to the live connection, so the `select!` below can await its
-            // end without borrowing the runtime's own state.
             let closing = self.connection.as_ref().map(Connection::closing);
             tokio::select! {
                 command = mailbox.recv() => match command {
@@ -538,10 +431,6 @@ impl AgentRuntime {
                     None => break,
                 },
                 _ = closed(closing) => {
-                    // What the connection already delivered still counts: let its
-                    // task finish, then read everything it queued before deciding
-                    // the connection is lost. A turn answered just before the pipe
-                    // closed is finished, not interrupted.
                     self.settle_connection().await;
                     self.connection_lost(None, false);
                 }
@@ -557,7 +446,6 @@ impl AgentRuntime {
         self.connection_lost(None, true);
     }
 
-    /// Returns false when the client should stop.
     async fn handle(&mut self, command: ClientCommand) -> bool {
         match command {
             ClientCommand::Shutdown { reply } => {
@@ -626,7 +514,6 @@ impl AgentRuntime {
                         }
                     });
                 if registered.is_err() {
-                    // Nothing can be delivered any more; the connection is going.
                     let _ = reply.send(Err(AgentError::new("the connection is gone")));
                     return true;
                 }
@@ -767,8 +654,6 @@ impl AgentRuntime {
         true
     }
 
-    /// Opens a connection if this runtime has none. Nothing is spawned until
-    /// something needs the agent, which is what makes start-up immediate.
     async fn connected(&mut self) -> Result<(), AgentError> {
         if self.connection.is_some() {
             return Ok(());
@@ -795,17 +680,9 @@ impl AgentRuntime {
         }
     }
 
-    /// The agent for a stored session, loading it when it is not loaded yet.
-    ///
-    /// At most one agent exists per session, and at most one load is in flight:
-    /// a second caller joins the load that is running, and a caller whose
-    /// predecessor was released waits for that load to end instead of starting a
-    /// second stream into the same session.
     async fn open(&mut self, session: SessionId) -> Result<Agent, AgentError> {
         if let Some(agent) = self.sessions.get(&session).copied() {
             if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
-                // A session that lost its connection is loaded again so it can
-                // answer; one that is still live is shown as it is.
                 let transition = match self.agents.get_mut(&agent) {
                     Some(entry) => entry.state.resume(),
                     None => Transition::default(),
@@ -813,7 +690,6 @@ impl AgentRuntime {
                 self.advance(agent, transition).await;
                 return Ok(handle);
             }
-            // The last handle was dropped while its release is still queued.
             self.release(agent).await;
         }
         if let Some(loading) = self.loading.get(&session) {
@@ -831,9 +707,6 @@ impl AgentRuntime {
             .set_capabilities(self.connection.as_ref().map(Connection::capabilities));
         entry.publish(Transition::default());
         self.agents.insert(id, entry);
-        // A load that is still running cannot be replaced: its history is still
-        // arriving, and it belongs to the session, not to the agent that asked
-        // for it. This one starts when that load ends.
         if let Some(loading) = self.loading.get_mut(&session) {
             loading.waiting = Some(id);
             return Ok(handle);
@@ -852,8 +725,6 @@ impl AgentRuntime {
         Ok(handle)
     }
 
-    /// Frees an agent whose last handle is gone. Its session index goes too, and
-    /// the agent is asked to close the session if it supports that.
     async fn release(&mut self, agent: AgentId) {
         let Some(entry) = self.agents.remove(&agent) else {
             return;
@@ -896,8 +767,6 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Collects history for a session that is still loading; the current
-    /// transcript keeps rendering until the load succeeds.
     async fn apply(&mut self, notification: SessionNotification) {
         let session = notification.session_id.clone();
         if let Some(loading) = self.loading.get_mut(&session) {
@@ -925,7 +794,6 @@ impl AgentRuntime {
         }
     }
 
-    /// One message from the live connection, in the order the SDK delivered it.
     async fn on_mail(&mut self, mail: Mail) {
         match mail {
             Mail::Session(notification) => self.apply(*notification).await,
@@ -954,9 +822,6 @@ impl AgentRuntime {
                 if self.creating == 0 {
                     self.early_commands.clear();
                 }
-                // The agent may have been released while its session was being
-                // made: the session it asked for is then nobody's, so it is
-                // closed rather than left behind as an index entry.
                 if !self.agents.contains_key(&agent) {
                     if let Ok(response) = result {
                         self.close_session(response.session_id);
@@ -996,7 +861,6 @@ impl AgentRuntime {
                 session,
                 result,
             } => {
-                // Only the load whose agent asked for this history may apply it.
                 let owner = self.loading.get(&session).and_then(|loading| loading.agent);
                 if owner != Some(agent) {
                     return;
@@ -1022,10 +886,6 @@ impl AgentRuntime {
                             self.advance(agent, transition).await;
                         }
                     }
-                    // The agent is gone or the load failed: its history is
-                    // dropped, and whoever waited for the same session starts a
-                    // load of its own — after this one has ended, so the two
-                    // streams cannot mix.
                     Ok(_) => {
                         if waiting.is_some_and(|id| self.agents.contains_key(&id)) {
                             self.load_again(session, waiting).await;
@@ -1055,8 +915,6 @@ impl AgentRuntime {
                 let Some(agent) = self.sessions.get(&session).copied() else {
                     return;
                 };
-                // A request that failed because the transport closed is a dropped
-                // connection, not something the agent reported.
                 let interrupted = result
                     .as_ref()
                     .err()
@@ -1101,8 +959,6 @@ impl AgentRuntime {
         }
     }
 
-    /// Starts the load a released agent's successor is waiting for, now that the
-    /// previous load of the same session has ended.
     async fn load_again(&mut self, session: SessionId, waiting: Option<AgentId>) {
         let Some(agent) = waiting else {
             return;
@@ -1114,7 +970,6 @@ impl AgentRuntime {
         self.advance(agent, transition).await;
     }
 
-    /// Closes a session the runtime will not keep, when the agent supports it.
     fn close_session(&self, session: SessionId) {
         let Some(live) = self.connection.as_ref() else {
             return;
@@ -1122,20 +977,13 @@ impl AgentRuntime {
         if !live.supports_close() {
             return;
         }
-        // Queue the close before any later load on this connection. Local
-        // release does not wait for a backend acknowledgement.
         live.to()
             .send_request(CloseSessionRequest::new(session))
             .detach();
     }
 
-    /// Waits for the connection task to end and folds in what it queued. After it
-    /// returns the mailbox is final: no callback can add to it any more.
     async fn settle_connection(&mut self) {
         if let Some(live) = self.connection.take() {
-            // Stopping it is what unblocks its main task on this side; the SDK only
-            // returns once its dispatch loop — the thing that runs the response
-            // callbacks — has finished, so everything it delivered is queued.
             live.end().await;
         }
         let Some(inbox) = self.inbox.clone() else {
@@ -1146,9 +994,6 @@ impl AgentRuntime {
         }
     }
 
-    /// The connection is gone: every agent loses its turn, and a prompt that never
-    /// left goes back to the business that sent it. Session ids stay, so the next
-    /// prompt resumes the session it had.
     fn connection_lost(&mut self, failure: Option<AgentError>, shutdown: bool) {
         debug_assert!(self.connection.is_none());
         self.mail = None;
@@ -1183,19 +1028,12 @@ impl AgentRuntime {
         }
     }
 
-    /// Publishes what a transition produced and sends the request after it, so a
-    /// subscriber reacting to an event already sees the new state. A transition
-    /// carries at most one request, and what that request causes is another
-    /// transition — so this is a loop, not a queue.
     async fn advance(&mut self, agent: AgentId, mut transition: Transition) {
         loop {
             let request = transition.request.take();
             if let Some(entry) = self.agents.get(&agent) {
                 entry.publish(transition);
             }
-            // Preserve the state and events in responses drained from a stopped
-            // connection, but don't dispatch follow-up requests. Teardown will
-            // settle any remaining turns once all queued responses are read.
             let Some(request) = request.filter(|_| self.connection.is_some()) else {
                 return;
             };
@@ -1215,9 +1053,6 @@ impl AgentRuntime {
         }
     }
 
-    /// Hands a request to the SDK here on the runtime task, so a cancel cannot
-    /// overtake its prompt. Only awaiting the result is delegated to the SDK's
-    /// ordered callback. Handing it off is not proof of delivery to the backend.
     fn perform(&mut self, agent: AgentId, request: &Request) -> Result<(), DispatchError> {
         let Some(mail) = self.mail.clone() else {
             return Err(AgentError::new("the connection is gone").into());
@@ -1231,8 +1066,6 @@ impl AgentRuntime {
         }
         match request {
             Request::CreateSession { provider } => {
-                // One create per agent: a second prompt while the first session is
-                // still being made waits for it instead of starting another.
                 if self
                     .loading
                     .values()
@@ -1258,9 +1091,6 @@ impl AgentRuntime {
                     .cloned()
                     .unwrap_or_else(|| self.working_dir.clone());
                 let session = session.clone();
-                // One load per session: this request owns the session's entry now,
-                // and collects its history from scratch. The entry also exists when a
-                // disconnected agent resumes, not just for a picked session.
                 let loading = self
                     .loading
                     .entry(session.clone())
@@ -1284,7 +1114,6 @@ impl AgentRuntime {
                     }
                 });
                 if awaited.is_err() {
-                    // No load response can be observed on this connection.
                     self.loading.remove(&session);
                 }
                 awaited?;
@@ -1305,7 +1134,6 @@ impl AgentRuntime {
                         result,
                     }
                 })
-                // send_request may already have handed work to the peer.
                 .map_err(DispatchError::PromptUnobservable)
             }
             Request::SetConfigOption {
@@ -1332,17 +1160,12 @@ impl AgentRuntime {
         }
     }
 
-    /// Registers the SDK's ordered response callback, which fills the same channel
-    /// as the notifications. The callback acknowledges the response before the
-    /// dispatch loop continues, so the outcome cannot overtake the chunks that
-    /// came before it. Registration failure does not prove non-delivery.
     fn await_outcome<Response: Send + 'static>(
         sent: Option<agent_client_protocol::SentRequest<Response>>,
         mail: async_channel::Sender<Mail>,
         map: impl FnOnce(Result<Response, Error>) -> Outcome + Send + 'static,
     ) -> Result<(), AgentError> {
         let Some(sent) = sent else {
-            // The agent cannot serve this; the caller learns from the outcome.
             let _ = mail.try_send(Mail::Outcome(map(Err(Error::method_not_found()))));
             return Ok(());
         };
@@ -1359,7 +1182,6 @@ impl AgentRuntime {
     }
 }
 
-/// The next message from a connection, or never without one.
 async fn recv(inbox: Option<async_channel::Receiver<Mail>>) -> Option<Mail> {
     match inbox {
         Some(inbox) => inbox.recv().await.ok(),
@@ -1367,7 +1189,6 @@ async fn recv(inbox: Option<async_channel::Receiver<Mail>>) -> Option<Mail> {
     }
 }
 
-/// Resolves when the connection's transport is gone; never, without one.
 async fn closed(connection: Option<crate::acp::Closing>) {
     match connection {
         Some(connection) => connection.wait().await,
@@ -1375,7 +1196,6 @@ async fn closed(connection: Option<crate::acp::Closing>) {
     }
 }
 
-/// A runtime driven by a test instead of by an agent process.
 #[cfg(any(test, feature = "testing"))]
 impl AgentRuntime {
     pub(crate) fn for_testing(

@@ -1,11 +1,3 @@
-//! A conversation with no window and no UI framework.
-//!
-//! ```sh
-//! GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
-//!     cargo run -p wings-agent --example chat -- "hello"
-//! ```
-//! For a model that supports images, pass `--image ./picture.png` before the prompt.
-
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::path::Path;
 use wings_agent::{
@@ -50,7 +42,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let turn = agent.submit(submission).await?;
     let outcome = turn.result().await?;
 
-    // What the turn produced, as the agent published it.
     let snapshot = agent.snapshot();
     for message in snapshot.messages().iter() {
         let role = match message.role {

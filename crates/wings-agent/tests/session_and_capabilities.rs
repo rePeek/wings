@@ -1,4 +1,3 @@
-//! Consumer-level acceptance over a real ACP connection with an in-process peer.
 #![cfg(feature = "testing")]
 
 use agent_client_protocol::schema::v1::{PromptResponse, StopReason};
@@ -83,7 +82,6 @@ async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_sessio
         assert!(backend.commands().is_empty());
     }
 
-    // Links do not require embedded-resource support, even on a text-only agent.
     let link = ContentBlock::ResourceLink(ResourceLink::new("note", "file:///note"));
     let turn = agent
         .submit(Submission {
@@ -258,7 +256,6 @@ async fn a_load_abandoned_by_its_last_handle_closes_the_backend_session() {
     let id = SessionId::new("abandoned");
     assert!(matches!(backend.next().await, Command::Load { .. }));
     drop(agent);
-    // Wait for a later command so release is processed before delivering the load response.
     backend.create().await;
     backend
         .feed(BackendEvent::Session(SessionEvent::Loaded {

@@ -1,20 +1,9 @@
-//! Provider catalog and the flows that change it.
-//!
-//! Goose owns providers, credentials and defaults; this module only tracks what
-//! Goose has reported and asks it to change something. It is a handle over the
-//! same backend the agents use, not a second source of truth.
-//!
-//! [`Providers::model_config`] and [`Providers::default_model_config`] are the
-//! whole connection between this catalog and an agent: they produce a
-//! [`ModelConfig`], and the catalog stays unaware of how many agents exist.
-
 use crate::acp::{ConfigKey, Defaults, DeviceCode, Provider, ProviderAction, ProviderSetup};
 use crate::client::ClientCommand;
 use crate::model::ModelConfig;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// What a provider request is doing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RequestState {
     #[default]
@@ -33,7 +22,6 @@ impl RequestState {
     }
 }
 
-/// The catalog as it stands, for a page that renders it.
 #[derive(Clone, Debug, Default)]
 pub struct ProvidersSnapshot {
     pub providers: Vec<Provider>,
@@ -68,8 +56,6 @@ impl ProvidersSnapshot {
         self.state.is_authenticating(provider)
     }
 
-    /// The model configuration for one of this provider's models. An empty model
-    /// name means the provider's own default.
     pub fn model_config(&self, provider: &str, model: &str) -> Option<ModelConfig> {
         let entry = self.providers.iter().find(|entry| entry.id == provider)?;
         let model = if model.trim().is_empty() {
@@ -83,7 +69,6 @@ impl ProvidersSnapshot {
         Some(ModelConfig::new(entry.id.clone(), model))
     }
 
-    /// The model Goose itself considers the default.
     pub fn default_model_config(&self) -> Option<ModelConfig> {
         let provider = self.defaults.provider_id.as_deref()?;
         let model = self.defaults.model_id.as_deref().unwrap_or_default();
@@ -98,8 +83,6 @@ struct State {
     request: RequestState,
     device_code: Option<DeviceCode>,
     error: Option<String>,
-    /// Which request owns the answer that is still in flight. A disconnect or a
-    /// newer request moves it on, so a late answer from an older one is dropped.
     ticket: u64,
 }
 
@@ -115,8 +98,6 @@ impl State {
     }
 }
 
-/// A cloneable handle to the provider catalog. Methods that talk to Goose are
-/// async; the result is published to everyone watching the snapshot.
 #[derive(Clone)]
 pub struct Providers {
     commands: async_channel::Sender<ClientCommand>,
@@ -142,21 +123,14 @@ impl Providers {
         self.snapshot.subscribe()
     }
 
-    /// The model configuration for one of this provider's models.
     pub fn model_config(&self, provider: &str, model: &str) -> Option<ModelConfig> {
         self.snapshot().model_config(provider, model)
     }
 
-    /// The model Goose itself considers the default.
-    ///
-    /// This reads what the catalog last reported and never talks to Goose, so it
-    /// is safe to call while drawing. Use [`Self::load_default_model`] when the
-    /// answer has to be current.
     pub fn default_model_config(&self) -> Option<ModelConfig> {
         self.snapshot().default_model_config()
     }
 
-    /// The default model, asking Goose first if the catalog has never been read.
     pub async fn load_default_model(&self) -> Option<ModelConfig> {
         if self.snapshot().providers.is_empty() {
             self.refresh().await;
@@ -185,7 +159,6 @@ impl Providers {
             .await;
     }
 
-    /// Goose's provider sign-in code arrives as an extension notification.
     pub(crate) fn on_device_code(&self, code: DeviceCode) {
         {
             let mut state = self.lock();
@@ -201,8 +174,6 @@ impl Providers {
         self.on_failed(None);
     }
 
-    /// A connection failure ends whatever the page was waiting for; `None` is a
-    /// drop without a message.
     pub(crate) fn on_failed(&self, message: Option<String>) {
         {
             let mut state = self.lock();
@@ -214,8 +185,6 @@ impl Providers {
         self.publish();
     }
 
-    /// Sends one action and replaces the list with Goose's answer, so a page
-    /// never has to guess whether a change took effect.
     async fn run(&self, action: ProviderAction) {
         let ticket;
         {
@@ -231,8 +200,6 @@ impl Providers {
                 _ => RequestState::Loading,
             };
             state.error = None;
-            // This request owns the answer that is coming; anything that invalidates
-            // it (a disconnect, a newer request) takes the ticket away.
             state.ticket += 1;
             ticket = state.ticket;
         }
@@ -258,7 +225,6 @@ impl Providers {
         self.publish();
     }
 
-    /// Asks the agent thread to run one provider flow; it owns the connection.
     async fn ask(&self, action: ProviderAction) -> Result<ProviderSetup, String> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.commands
@@ -275,8 +241,6 @@ impl Providers {
     }
 
     fn publish(&self) {
-        // `send_replace`, not `send`: with no subscriber a `send` would drop the
-        // value and the next reader would see the state before this change.
         self.snapshot.send_replace(self.lock().snapshot());
     }
 
@@ -299,27 +263,18 @@ impl State {
             self.request = RequestState::Idle;
             self.device_code = None;
         }
-        // Whatever was in flight no longer owns the answer it will eventually get.
         self.ticket += 1;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Provider classification. These are policy, not protocol DTOs.
-// ---------------------------------------------------------------------------
-
-/// Models configures Goose's model services, not external agent runtimes.
 pub fn visible_in_models(provider: &Provider) -> bool {
     provider.visible_in_setup && !provider.deprecated && !provider.acp
 }
 
-/// API-key setup requires an editable secret; endpoint-only local services
-/// are deliberately omitted until Models supports local configuration.
 pub fn uses_api_key(provider: &Provider) -> bool {
     !needs_sign_in(provider) && editable_keys(provider).any(|key| key.secret)
 }
 
-/// Fields a person can fill in. OAuth providers have none.
 pub fn editable_keys(provider: &Provider) -> impl Iterator<Item = &ConfigKey> {
     provider
         .config_keys
@@ -327,7 +282,6 @@ pub fn editable_keys(provider: &Provider) -> impl Iterator<Item = &ConfigKey> {
         .filter(|key| !key.oauth_flow && !key.device_code_flow)
 }
 
-/// Goose signs this provider in through its own provider-owned flow.
 pub fn needs_sign_in(provider: &Provider) -> bool {
     provider
         .config_keys
@@ -477,7 +431,6 @@ mod tests {
             providers.model_config("openai", "gpt-5-mini"),
             Some(ModelConfig::new("openai", "gpt-5-mini"))
         );
-        // An empty model name means the provider's own default.
         assert_eq!(
             providers.model_config("openai", ""),
             Some(ModelConfig::new("openai", "gpt-5"))
@@ -498,7 +451,6 @@ mod tests {
             Some(ModelConfig::new("openai", "gpt-5-mini"))
         );
 
-        // Nothing configured yet: the caller decides, not Providers.
         let (empty, _requests) = super::tests::providers();
         assert_eq!(empty.default_model_config(), None);
     }
@@ -509,7 +461,6 @@ mod tests {
 
         let sign_in = providers.sign_in("copilot".into());
         tokio::pin!(sign_in);
-        // The sign-in request is in flight; a second request is not sent.
         tokio::select! {
             _ = &mut sign_in => panic!("sign-in should wait for the answer"),
             command = requests.recv() => {
@@ -539,8 +490,6 @@ mod tests {
         assert!(snapshot.error().is_some());
     }
 
-    /// A request that started before a disconnect must not overwrite the state
-    /// after it: its answer belongs to a connection that is gone.
     #[tokio::test]
     async fn an_answer_from_before_a_disconnect_is_dropped() {
         let (providers, requests) = super::tests::providers();
@@ -554,7 +503,6 @@ mod tests {
                 let ClientCommand::Providers { reply, .. } = command.unwrap() else {
                     panic!("expected a provider request")
                 };
-                // The connection drops while the request is in flight.
                 providers.on_disconnected();
                 reply
                     .send(Ok(ProviderSetup {
