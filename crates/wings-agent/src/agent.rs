@@ -22,7 +22,7 @@
 use crate::acp::TurnId;
 use crate::client::ClientCommand;
 use crate::model::ModelConfig;
-use crate::prompt::Prompt;
+use crate::submission::Submission;
 use crate::transcript::{Message, Role, Transcript, TranscriptChange};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
@@ -55,7 +55,7 @@ pub enum AgentStatus {
     Idle,
     /// A configuration change is on its way; prompts wait for the answer.
     Configuring,
-    Prompting,
+    Executing,
     /// Cancel was sent; the agent has not confirmed the turn ended yet.
     Cancelling,
     Disconnected,
@@ -63,7 +63,7 @@ pub enum AgentStatus {
 
 impl AgentStatus {
     pub fn is_busy(self) -> bool {
-        matches!(self, Self::Prompting | Self::Cancelling)
+        matches!(self, Self::Executing | Self::Cancelling)
     }
 
     pub fn is_cancelling(self) -> bool {
@@ -105,8 +105,8 @@ impl std::error::Error for AgentError {}
 /// A prompt that never reached the agent. The caller still owns it, so a composer
 /// can put the text back.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PromptRejection {
-    pub prompt: Prompt,
+pub struct SubmissionRejection {
+    pub submission: Submission,
     pub error: AgentError,
 }
 
@@ -169,7 +169,7 @@ pub struct AgentSnapshot {
     transcript: Transcript,
     config_options: Arc<Vec<SessionConfigOption>>,
     error: Option<AgentError>,
-    rejection: Option<PromptRejection>,
+    rejection: Option<SubmissionRejection>,
     /// Counts rejections, so a reader can tell a new one from the same one.
     rejections: u64,
     completed_turns: u64,
@@ -232,7 +232,7 @@ impl AgentSnapshot {
     /// The last prompt that never reached the agent, if any. A rejection is a
     /// result, not a notification: it is here even for a subscriber that fell
     /// behind, and `rejections` says whether it is a new one.
-    pub fn rejection(&self) -> Option<&PromptRejection> {
+    pub fn rejection(&self) -> Option<&SubmissionRejection> {
         self.rejection.as_ref()
     }
 
@@ -300,15 +300,15 @@ impl Agent {
         self.snapshot.borrow().session_id.clone()
     }
 
-    /// Sends a prompt. `Ok` means the agent took it: it has reached Goose, or it
+    /// Submits a turn. `Ok` means the agent took it: it has reached Goose, or it
     /// is held until the session exists and the model is applied. `Err` means it
-    /// never left, so the caller still owns the text.
-    pub async fn prompt(&self, prompt: Prompt) -> Result<(), AgentError> {
+    /// never left, so the caller still owns the submission.
+    pub async fn submit(&self, submission: Submission) -> Result<(), AgentError> {
         let id = self.id;
         crate::client::ask(&self.lifetime().commands, move |reply| {
-            ClientCommand::Prompt {
+            ClientCommand::Submit {
                 agent: id,
-                prompt,
+                submission,
                 reply,
             }
         })
@@ -447,7 +447,7 @@ pub(crate) struct Transition {
     pub(crate) request: Option<Request>,
     /// A prompt that never left, and why. Published in the snapshot, so the
     /// caller keeps the text even if it misses the event stream.
-    pub(crate) rejection: Option<PromptRejection>,
+    pub(crate) rejection: Option<SubmissionRejection>,
 }
 
 impl Transition {
@@ -461,8 +461,8 @@ impl Transition {
         self
     }
 
-    fn reject(mut self, prompt: Prompt, error: AgentError) -> Self {
-        self.rejection = Some(PromptRejection { prompt, error });
+    fn reject(mut self, submission: Submission, error: AgentError) -> Self {
+        self.rejection = Some(SubmissionRejection { submission, error });
         self
     }
 
@@ -530,7 +530,7 @@ pub(crate) struct AgentState {
     status: AgentStatus,
     active_turn: Option<TurnId>,
     /// A prompt this agent accepted but has not handed to Goose yet.
-    pending_prompt: Option<Prompt>,
+    pending_submission: Option<Submission>,
     /// The model configuration steps still to apply before this agent may prompt.
     pending_config: Vec<Step>,
     /// What the agent reports it offers, shared with readers of the snapshot.
@@ -541,8 +541,8 @@ pub(crate) struct AgentState {
     model_refused: Option<AgentError>,
     /// A prompt handed to the runtime whose send has not succeeded yet, so a
     /// failure can still give it back.
-    in_flight_prompt: Option<Prompt>,
-    rejection: Option<PromptRejection>,
+    in_flight_submission: Option<Submission>,
+    rejection: Option<SubmissionRejection>,
     rejections: u64,
     completed_turns: u64,
     outcome: Option<TurnOutcome>,
@@ -559,12 +559,12 @@ impl AgentState {
             transcript: Transcript::new(),
             status: AgentStatus::Ready,
             active_turn: None,
-            pending_prompt: None,
+            pending_submission: None,
             pending_config: Vec::new(),
             config_options: Arc::default(),
             error: None,
             model_refused: None,
-            in_flight_prompt: None,
+            in_flight_submission: None,
             rejection: None,
             rejections: 0,
             completed_turns: 0,
@@ -607,15 +607,15 @@ impl AgentState {
         }
     }
 
-    /// Sends a prompt, creating or resuming the session first if needed.
-    pub(crate) fn prompt(&mut self, prompt: Prompt) -> Result<Transition, AgentError> {
-        // A prompt is not run on a model nobody asked for.
+    /// Submits a turn, creating or resuming the session first if needed.
+    pub(crate) fn submit(&mut self, submission: Submission) -> Result<Transition, AgentError> {
+        // A submission is not run on a model nobody asked for.
         if let Some(error) = &self.model_refused {
             return Err(error.clone());
         }
         if self.status.is_busy() {
             return Err(AgentError::new(match self.status {
-                AgentStatus::Prompting => "the agent is still answering",
+                AgentStatus::Executing => "the agent is still answering",
                 AgentStatus::Cancelling => "the agent is still stopping",
                 _ => "the agent is busy",
             }));
@@ -631,9 +631,9 @@ impl AgentState {
         match self.session_id.clone() {
             // A session that lost its connection is loaded again rather than
             // replaced: Goose may already have run part of the lost turn.
-            Some(_) if self.status == AgentStatus::Disconnected => self.request_load(prompt),
-            Some(session) => Ok(self.deliver(session, prompt)),
-            None => self.request_new(prompt),
+            Some(_) if self.status == AgentStatus::Disconnected => self.request_load(submission),
+            Some(session) => Ok(self.deliver(session, submission)),
+            None => self.request_new(submission),
         }
     }
 
@@ -862,14 +862,14 @@ impl AgentState {
             AgentStatus::Ready
         };
         let mut transition = self.status_transition(status);
-        if let Some(prompt) = self.pending_prompt.take() {
-            transition.merge(self.rejection(prompt, error));
+        if let Some(submission) = self.pending_submission.take() {
+            transition.merge(self.rejection(submission, error));
         }
         transition
     }
 
     /// The connection is gone: the transcript stays readable, but nothing can be
-    /// approved or answered. A prompt that was never delivered goes back; the
+    /// approved or answered. A submission that was never delivered goes back; the
     /// model is applied again on the session that replaces this one.
     pub(crate) fn disconnect(&mut self, error: Option<AgentError>) -> Transition {
         let running = self.active_turn.is_some();
@@ -883,7 +883,7 @@ impl AgentState {
         self.pending_config.clear();
         self.model_refused = None;
         self.active_turn = None;
-        self.in_flight_prompt = None;
+        self.in_flight_submission = None;
         let mut transition = self.status_transition(AgentStatus::Disconnected);
         // A turn that was running when the connection went away still ends:
         // nobody can tell whether Goose finished it, so it is `Interrupted`
@@ -893,9 +893,9 @@ impl AgentState {
             self.outcome = Some(TurnOutcome::Interrupted);
             transition = transition.event(AgentEvent::TurnFinished(TurnOutcome::Interrupted));
         }
-        if let Some(prompt) = self.pending_prompt.take() {
-            let error = AgentError::new("the connection dropped; the prompt was not sent");
-            transition.merge(self.rejection(prompt, error));
+        if let Some(submission) = self.pending_submission.take() {
+            let error = AgentError::new("the connection dropped; the submission was not sent");
+            transition.merge(self.rejection(submission, error));
         }
         transition
     }
@@ -903,7 +903,7 @@ impl AgentState {
     /// Asks the agent to stop the running turn. The agent is not idle until the
     /// agent confirms it, and a second cancel is not sent.
     pub(crate) fn cancel(&mut self) -> Result<Transition, AgentError> {
-        if self.status != AgentStatus::Prompting {
+        if self.status != AgentStatus::Executing {
             return Err(AgentError::new("the agent is not answering"));
         }
         let Some(session) = self.session_id.clone() else {
@@ -977,7 +977,7 @@ impl AgentState {
             return Transition::default();
         }
         self.active_turn = None;
-        self.in_flight_prompt = None;
+        self.in_flight_submission = None;
         self.error = Some(AgentError::new(
             "the connection dropped; the answer is unknown",
         ));
@@ -995,10 +995,10 @@ impl AgentState {
         match request {
             Request::Prompt { .. } => {
                 self.error = Some(error.clone());
-                let prompt = self.in_flight_prompt.take();
+                let submission = self.in_flight_submission.take();
                 let mut transition = self.status_transition(AgentStatus::Disconnected);
-                if let Some(prompt) = prompt {
-                    transition.merge(self.rejection(prompt, error));
+                if let Some(submission) = submission {
+                    transition.merge(self.rejection(submission, error));
                 }
                 transition
             }
@@ -1011,16 +1011,16 @@ impl AgentState {
         }
     }
 
-    /// The runtime sent what this state asked for, so a prompt is now part of the
-    /// transcript. A prompt that failed to send never appears there.
+    /// The runtime sent what this state asked for, so a submission is now part of
+    /// the transcript. A submission that failed to send never appears there.
     pub(crate) fn request_sent(&mut self, request: &Request) -> Transition {
         let Request::Prompt { .. } = request else {
             return Transition::default();
         };
-        let Some(prompt) = self.in_flight_prompt.take() else {
+        let Some(submission) = self.in_flight_submission.take() else {
             return Transition::default();
         };
-        let change = self.transcript.push_user_prompt(prompt.content());
+        let change = self.transcript.push_submission(&submission);
         Transition::default().event(AgentEvent::TranscriptChanged(change))
     }
 
@@ -1032,52 +1032,54 @@ impl AgentState {
         Transition::default().event(AgentEvent::StatusChanged(status))
     }
 
-    /// Records the prompt as active and returns the step that sends it.
-    fn deliver(&mut self, session: SessionId, prompt: Prompt) -> Transition {
+    /// Records the submission as active, assembles it, and returns the step that
+    /// sends it — the one place input, instructions and context collapse into the
+    /// ACP prompt.
+    fn deliver(&mut self, session: SessionId, submission: Submission) -> Transition {
         let turn = TurnId::next();
         self.active_turn = Some(turn);
         self.error = None;
-        self.in_flight_prompt = Some(prompt.clone());
+        self.in_flight_submission = Some(submission.clone());
         let mut transition = Transition::default().request(Request::Prompt {
             session,
             turn,
-            content: prompt.content().to_vec(),
+            content: submission.assemble(),
         });
-        transition.merge(self.status_transition(AgentStatus::Prompting));
+        transition.merge(self.status_transition(AgentStatus::Executing));
         transition
     }
 
     /// Sends what was held while the session did not exist yet.
     fn flush(&mut self) -> Transition {
-        let Some(prompt) = self.pending_prompt.take() else {
+        let Some(submission) = self.pending_submission.take() else {
             return Transition::default();
         };
         let Some(session) = self.session_id.clone() else {
-            self.pending_prompt = Some(prompt);
+            self.pending_submission = Some(submission);
             return Transition::default();
         };
-        self.deliver(session, prompt)
+        self.deliver(session, submission)
     }
 
-    fn request_new(&mut self, prompt: Prompt) -> Result<Transition, AgentError> {
-        self.pending_prompt = Some(prompt);
+    fn request_new(&mut self, submission: Submission) -> Result<Transition, AgentError> {
+        self.pending_submission = Some(submission);
         let provider = self.requested.provider().map(str::to_owned);
         let mut transition = self.status_transition(AgentStatus::Creating);
         transition = transition.request(Request::CreateSession { provider });
         Ok(transition)
     }
 
-    fn request_load(&mut self, prompt: Prompt) -> Result<Transition, AgentError> {
+    fn request_load(&mut self, submission: Submission) -> Result<Transition, AgentError> {
         let Some(session) = self.session_id.clone() else {
             return Err(AgentError::new("the agent has no session to resume"));
         };
-        self.pending_prompt = Some(prompt);
+        self.pending_submission = Some(submission);
         let mut transition = self.status_transition(AgentStatus::Loading);
         transition = transition.request(Request::LoadSession { session });
         Ok(transition)
     }
 
-    /// Loads this agent's stored session again, keeping any prompt it holds.
+    /// Loads this agent's stored session again, keeping any submission it holds.
     ///
     /// The status moves to `Loading` before the request goes out, so a caller can
     /// see that the agent is recovering rather than idle, and a second request is
@@ -1100,33 +1102,33 @@ impl AgentState {
         self.error = Some(error.clone());
         self.pending_config.clear();
         let mut transition = self.status_transition(AgentStatus::Disconnected);
-        if let Some(prompt) = self.pending_prompt.take() {
-            transition.merge(self.rejection(prompt, error));
+        if let Some(submission) = self.pending_submission.take() {
+            transition.merge(self.rejection(submission, error));
         }
         transition
     }
 
-    /// The model could not be applied: the held prompt goes back and later
-    /// prompts are refused until someone chooses a working model.
+    /// The model could not be applied: the held submission goes back and later
+    /// submissions are refused until someone chooses a working model.
     fn refuse_model(&mut self, error: AgentError) -> Transition {
         self.pending_config.clear();
         self.model_refused = Some(error.clone());
         self.error = Some(error.clone());
         let mut transition = self.status_transition(AgentStatus::Idle);
-        if let Some(prompt) = self.pending_prompt.take() {
-            transition.merge(self.rejection(prompt, error));
+        if let Some(submission) = self.pending_submission.take() {
+            transition.merge(self.rejection(submission, error));
         }
         transition
     }
 
     /// Records a prompt that never left, so a reader of the snapshot keeps it.
-    fn rejection(&mut self, prompt: Prompt, error: AgentError) -> Transition {
-        self.rejection = Some(PromptRejection {
-            prompt: prompt.clone(),
+    fn rejection(&mut self, submission: Submission, error: AgentError) -> Transition {
+        self.rejection = Some(SubmissionRejection {
+            submission: submission.clone(),
             error: error.clone(),
         });
         self.rejections += 1;
-        Transition::default().reject(prompt, error)
+        Transition::default().reject(submission, error)
     }
 
     /// Keeps the options and the composer's shape of them together.
@@ -1227,8 +1229,9 @@ impl AgentEntry {
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::{AgentEvent, AgentStatus, Prompt};
+    use crate::agent::{AgentEvent, AgentStatus};
     use crate::model::ModelConfig;
+    use crate::submission::Submission;
     use crate::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
     };
@@ -1240,7 +1243,7 @@ mod tests {
         let snapshot = agent.snapshot();
         snapshot.rejection().map(|rejection| {
             (
-                rejection.prompt.text_content(),
+                rejection.submission.input_text(),
                 rejection.error.message().to_owned(),
             )
         })
@@ -1306,7 +1309,7 @@ mod tests {
         };
         assert_eq!(session, SessionId::new("one"));
         assert_eq!(crate::testing::prompt_text(&content), "hello");
-        agents.wait_status(&agent, AgentStatus::Prompting).await;
+        agents.wait_status(&agent, AgentStatus::Executing).await;
         assert_eq!(agent.session_id(), Some(SessionId::new("one")));
         assert_eq!(agent.snapshot().messages().len(), 1);
         assert!(
@@ -1351,7 +1354,7 @@ mod tests {
         agents.prompt(&agent, "first").await;
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
 
-        let sent = agent.prompt(Prompt::text("second")).await;
+        let sent = agent.submit(Submission::text("second")).await;
         assert!(sent.is_err());
         assert!(agents.commands().try_recv().is_err());
     }
@@ -1528,7 +1531,7 @@ mod tests {
         };
         assert_eq!(session, SessionId::new("one"));
         assert_eq!(crate::testing::prompt_text(&content), "hello");
-        agents.wait_status(&agent, AgentStatus::Prompting).await;
+        agents.wait_status(&agent, AgentStatus::Executing).await;
     }
 
     #[tokio::test]
@@ -1558,7 +1561,7 @@ mod tests {
         assert!(agent.snapshot().error().is_some());
 
         // And it keeps refusing, instead of quietly using the default.
-        assert!(agent.prompt(Prompt::text("again")).await.is_err());
+        assert!(agent.submit(Submission::text("again")).await.is_err());
     }
 
     #[tokio::test]
@@ -1593,7 +1596,7 @@ mod tests {
         agents.wait_status(&agent, AgentStatus::Idle).await;
         let (_, error) = rejected(&agent).expect("the prompt came back");
         assert!(error.contains("no such model"), "{error}");
-        assert!(agent.prompt(Prompt::text("again")).await.is_err());
+        assert!(agent.submit(Submission::text("again")).await.is_err());
     }
 
     #[tokio::test]
@@ -1641,7 +1644,7 @@ mod tests {
             panic!("expected a prompt, not a configuration change");
         };
         assert_eq!(session, SessionId::new("one"));
-        agents.wait_status(&agent, AgentStatus::Prompting).await;
+        agents.wait_status(&agent, AgentStatus::Executing).await;
     }
 
     #[tokio::test]
@@ -1665,7 +1668,7 @@ mod tests {
                 options: Vec::new(),
             }))
             .await;
-        agents.wait_status(&first, AgentStatus::Prompting).await;
+        agents.wait_status(&first, AgentStatus::Executing).await;
         let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
@@ -1678,7 +1681,7 @@ mod tests {
                 options: Vec::new(),
             }))
             .await;
-        agents.wait_status(&second, AgentStatus::Prompting).await;
+        agents.wait_status(&second, AgentStatus::Executing).await;
         let Command::Prompt { session, content } = agents.next().await else {
             panic!("expected a prompt");
         };
@@ -1907,7 +1910,7 @@ mod tests {
         let (_, error) = rejected(&agent).expect("the prompt came back");
         assert!(error.contains("gpt-5-mini"), "{error}");
         assert!(agents.commands().try_recv().is_err(), "no prompt is sent");
-        assert!(agent.prompt(Prompt::text("again")).await.is_err());
+        assert!(agent.submit(Submission::text("again")).await.is_err());
     }
 
     #[tokio::test]

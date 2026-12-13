@@ -18,23 +18,23 @@ mod agent;
 mod client;
 mod model;
 mod permission;
-mod prompt;
 mod provider;
+mod submission;
 mod transcript;
 
 pub use acp::{ConfigKey, Defaults, DeviceCode, Launch, PermissionId, Provider};
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus, PromptRejection,
-    TurnOutcome,
+    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentSnapshot, AgentStatus,
+    SubmissionRejection, TurnOutcome,
 };
 pub use client::{AgentClient, ClientEvent, ClientEventReceiver};
 pub use model::ModelConfig;
 pub use permission::{PermissionSnapshot, PermissionView, Permissions};
-pub use prompt::Prompt;
 pub use provider::{
     Providers, ProvidersSnapshot, RequestState, editable_keys, needs_sign_in, uses_api_key,
     visible_in_models,
 };
+pub use submission::Submission;
 pub use transcript::{Message, MessageContent, MessageId, Role, TranscriptChange};
 
 /// A client over channels instead of a Goose process, for tests in this crate

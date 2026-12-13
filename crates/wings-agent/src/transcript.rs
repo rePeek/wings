@@ -12,6 +12,7 @@
 //! only when a viewer still holds the previous buffer — which is exactly when a
 //! copy is needed for that viewer's changed message to be seen.
 
+use crate::submission::Submission;
 use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate, ToolCall};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +51,9 @@ pub struct Message {
     pub id: MessageId,
     pub role: Role,
     pub content: Vec<MessageContent>,
+    /// What the person submitted, when this message was their turn. Restored
+    /// history has none: Goose replays content but not the origin split.
+    pub submission: Option<Arc<Submission>>,
 }
 
 impl Message {
@@ -120,12 +124,18 @@ impl Transcript {
         self.messages.clone()
     }
 
-    /// Records what the business sent, with the blocks it sent them as.
-    pub(crate) fn push_user_prompt(&mut self, content: &[ContentBlock]) -> TranscriptChange {
-        let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
+    /// Records what the business submitted: the assembled blocks as content,
+    /// and the submission itself so a viewer can split input from what the
+    /// application injected.
+    pub(crate) fn push_submission(&mut self, submission: &Submission) -> TranscriptChange {
+        let mut blocks: Vec<_> = submission
+            .assemble()
+            .into_iter()
+            .filter_map(display)
+            .collect();
         if blocks.is_empty() {
-            // A prompt the screen cannot draw still gets a row, so the turn
-            // has a message the answer can follow.
+            // A submission the screen cannot draw still gets a row, so the
+            // turn has a message the answer can follow.
             blocks.push(MessageContent::Text(String::new()));
         }
         let messages = Arc::make_mut(&mut self.messages);
@@ -133,6 +143,7 @@ impl Transcript {
             id: next_message_id(),
             role: Role::User,
             content: blocks,
+            submission: Some(Arc::new(submission.clone())),
         });
         TranscriptChange::Appended {
             index: messages.len() - 1,
@@ -204,6 +215,7 @@ impl Transcript {
             id: next_message_id(),
             role,
             content: vec![content],
+            submission: None,
         });
         TranscriptChange::Appended {
             index: messages.len() - 1,
@@ -221,6 +233,7 @@ impl Transcript {
                 id: next_message_id(),
                 role,
                 content: Vec::new(),
+                submission: None,
             });
         }
         (messages.len() - 1, opened)
@@ -336,7 +349,7 @@ mod tests {
             "hi".into(),
         )));
         conversation.apply(chunk("hello"));
-        conversation.push_user_prompt(&["second".into()]);
+        conversation.push_submission(&crate::Submission::text("second"));
         let messages = conversation.shared();
         assert_eq!(messages.len(), 3);
         assert_eq!(
@@ -348,9 +361,9 @@ mod tests {
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
         let mut first = Transcript::new();
-        first.push_user_prompt(&["one".into()]);
+        first.push_submission(&crate::Submission::text("one"));
         let mut second = Transcript::new();
-        second.push_user_prompt(&["two".into()]);
+        second.push_submission(&crate::Submission::text("two"));
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
     }
 }
@@ -412,7 +425,7 @@ mod change_tests {
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
-        conversation.push_user_prompt(&["next".into()]);
+        conversation.push_submission(&crate::Submission::text("next"));
         assert_eq!(
             conversation.apply(text("again")),
             [TranscriptChange::Appended { index: 2 }]
@@ -477,7 +490,7 @@ mod first_block_tests {
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
         let mut conversation = Transcript::new();
-        conversation.push_user_prompt(&["please read this".into()]);
+        conversation.push_submission(&crate::Submission::text("please read this"));
         assert_eq!(
             conversation.apply(SessionUpdate::ToolCall(ToolCall::new("read", "Read"))),
             [TranscriptChange::Appended { index: 1 }]

@@ -564,7 +564,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Prompting);
+        harness.wait_for_status(cx, AgentStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -612,7 +612,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Prompting);
+        harness.wait_for_status(cx, AgentStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -660,7 +660,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "first");
-        harness.wait_for_status(cx, AgentStatus::Prompting);
+        harness.wait_for_status(cx, AgentStatus::Executing);
         let Command::Prompt { .. } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -687,7 +687,7 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        harness.wait_for_status(cx, AgentStatus::Prompting);
+        harness.wait_for_status(cx, AgentStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -700,7 +700,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Prompting);
+        harness.wait_for_status(cx, AgentStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -793,7 +793,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Prompting);
+        harness.wait_for_status(cx, AgentStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
 
         cx.update_window(harness.handle, |_, window, cx| {
@@ -814,7 +814,7 @@ mod tests {
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).picker.is_none())
         });
-        assert_eq!(harness.state(cx), AgentStatus::Prompting);
+        assert_eq!(harness.state(cx), AgentStatus::Executing);
         assert!(harness.agents.commands().try_recv().is_err());
     }
 }

@@ -19,8 +19,8 @@ use crate::acp::{Connection, PermissionId, TurnId};
 use crate::agent::{Agent, AgentEntry, AgentError, AgentId, Request, Transition};
 use crate::model::ModelConfig;
 use crate::permission::{PermissionQueue, Permissions};
-use crate::prompt::Prompt;
 use crate::provider::Providers;
+use crate::submission::Submission;
 use crate::transcript::Transcript;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
@@ -75,11 +75,11 @@ pub(crate) enum ClientCommand {
         session: SessionId,
         reply: oneshot::Sender<Result<Agent, AgentError>>,
     },
-    Prompt {
+    Submit {
         agent: AgentId,
-        prompt: Prompt,
-        /// Answered when the agent accepts the prompt. A prompt that cannot be
-        /// delivered comes back through the agent snapshot.
+        submission: Submission,
+        /// Answered when the agent accepts the submission. A submission that
+        /// cannot be delivered comes back through the agent snapshot.
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
     Cancel {
@@ -559,9 +559,9 @@ impl AgentRuntime {
                     let _ = reply.send(Err(error));
                 }
             },
-            ClientCommand::Prompt {
+            ClientCommand::Submit {
                 agent,
-                prompt,
+                submission,
                 reply,
             } => {
                 if let Err(error) = self.connected().await {
@@ -572,7 +572,7 @@ impl AgentRuntime {
                     let _ = reply.send(Err(AgentError::new("the agent is gone")));
                     return true;
                 };
-                match entry.state.prompt(prompt) {
+                match entry.state.submit(submission) {
                     Ok(transition) => {
                         let _ = reply.send(Ok(()));
                         self.advance(agent, transition).await;

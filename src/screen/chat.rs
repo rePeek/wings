@@ -165,7 +165,7 @@ impl ChatScreen {
             AgentStatus::Ready => Some("Ask anything to start a session"),
             AgentStatus::Creating => Some("Starting the agent…"),
             AgentStatus::Loading => Some("Loading the session…"),
-            AgentStatus::Prompting => Some("Generating…"),
+            AgentStatus::Executing => Some("Generating…"),
             AgentStatus::Cancelling => Some("Stopping…"),
             AgentStatus::Disconnected => Some("Disconnected · press Enter to reconnect"),
             AgentStatus::Configuring => None,
@@ -469,6 +469,7 @@ mod tests {
                 id: MessageId::new(base + ix as u64),
                 role: Role::Assistant,
                 content: vec![MessageContent::Text(format!("{prefix}: Message {ix}"))],
+                submission: None,
             })
             .collect()
     }
@@ -546,6 +547,7 @@ mod tests {
             id: MessageId::new(999),
             role: Role::Assistant,
             content: vec![MessageContent::Text("more output".into())],
+            submission: None,
         });
         cx.update(|cx| screen.update(cx, |screen, cx| screen.sync(&more, cx)));
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))

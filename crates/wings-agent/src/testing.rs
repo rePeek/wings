@@ -13,8 +13,8 @@ use crate::client::Mail;
 use crate::client::{AgentClient, AgentRuntime, ClientCommand};
 use crate::model::ModelConfig;
 use crate::permission::PermissionQueue;
-use crate::prompt::Prompt;
 use crate::provider::Providers;
+use crate::submission::Submission;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, CloseSessionRequest, ContentBlock, InitializeRequest,
@@ -262,17 +262,20 @@ impl TestClient {
 
     pub async fn prompt(&self, agent: &Agent, text: &str) {
         agent
-            .prompt(Prompt::text(text))
+            .submit(Submission::text(text))
             .await
-            .expect("the prompt is accepted");
+            .expect("the submission is accepted");
     }
 
-    /// Sends a prompt with the blocks a viewer would build.
+    /// Sends a submission whose input is the blocks a viewer would build.
     pub async fn prompt_blocks(&self, agent: &Agent, content: Vec<ContentBlock>) {
         agent
-            .prompt(Prompt::new(content))
+            .submit(Submission {
+                input: content,
+                ..Submission::default()
+            })
             .await
-            .expect("the prompt is accepted");
+            .expect("the submission is accepted");
     }
 
     /// Answers the oldest outstanding request a session event belongs to.

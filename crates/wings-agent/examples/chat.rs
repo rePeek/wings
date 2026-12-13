@@ -5,7 +5,7 @@
 //!     cargo run -p wings-agent --example chat -- "hello"
 //! ```
 
-use wings_agent::{AgentClient, AgentEvent, Launch, ModelConfig, Prompt};
+use wings_agent::{AgentClient, AgentEvent, Launch, ModelConfig, Submission};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = client.create(model).await?;
     let mut events = agent.subscribe();
 
-    agent.prompt(Prompt::text(text)).await?;
+    agent.submit(Submission::text(text)).await?;
     while let Some(event) = events.recv().await {
         match event {
             AgentEvent::TurnFinished(_) => break,
@@ -52,8 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{role}: {}", message.text());
     }
     if let Some(rejection) = snapshot.rejection() {
-        eprintln!("the prompt never left: {}", rejection.error);
-        eprintln!("it is still yours: {}", rejection.prompt.text_content());
+        eprintln!("the submission never left: {}", rejection.error);
+        eprintln!("it is still yours: {}", rejection.submission.input_text());
     }
 
     client.shutdown().await?;

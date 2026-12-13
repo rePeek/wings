@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wings_agent::{
     Agent, AgentClient, AgentError, AgentEvent, AgentSnapshot, AgentStatus, Message, ModelConfig,
-    Prompt, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
+    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId, Submission,
     TranscriptChange,
 };
 
@@ -84,10 +84,10 @@ impl Chat {
             return vec![];
         }
         let agent = self.agent.clone();
-        let prompt = Prompt::text(text.clone());
+        let submission = Submission::text(text.clone());
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            if agent.prompt(prompt).await.is_err()
+            if agent.submit(submission).await.is_err()
                 && let Some(chat) = chat.upgrade()
             {
                 chat.update(cx, |_, cx| cx.emit(ChatEvent::RestoreDraft(text)));
@@ -326,7 +326,7 @@ impl Chat {
                     // snapshot carries it even if an event was missed.
                     if restored && let Some(rejection) = chat.snapshot.rejection() {
                         chat.rejections = chat.snapshot.rejections();
-                        cx.emit(ChatEvent::RestoreDraft(rejection.prompt.text_content()));
+                        cx.emit(ChatEvent::RestoreDraft(rejection.submission.input_text()));
                     }
                 });
             }

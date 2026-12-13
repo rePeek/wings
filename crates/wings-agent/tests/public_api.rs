@@ -4,7 +4,7 @@
 
 use wings_agent::{
     Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, Message, ModelConfig,
-    Prompt, TranscriptChange,
+    Submission, TranscriptChange,
 };
 
 #[test]
@@ -15,8 +15,8 @@ fn the_public_api_needs_no_runtime() {
     assert!(!model.is_empty());
     assert!(ModelConfig::default().is_empty());
 
-    let prompt = Prompt::text("hello");
-    assert_eq!(prompt.text_content(), "hello");
+    let submission = Submission::text("hello");
+    assert_eq!(submission.input_text(), "hello");
 
     let status = AgentStatus::default();
     assert_eq!(status, AgentStatus::Ready);
@@ -61,9 +61,9 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
     let mut events = agent.subscribe();
 
     agent
-        .prompt(Prompt::text("Reply with the single word: pong"))
+        .submit(Submission::text("Reply with the single word: pong"))
         .await
-        .expect("the prompt is accepted");
+        .expect("the submission is accepted");
 
     loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(120), events.recv())
@@ -78,7 +78,10 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
 
     let snapshot = agent.snapshot();
     assert_eq!(snapshot.status(), AgentStatus::Idle);
-    assert!(snapshot.rejection().is_none(), "the prompt was delivered");
+    assert!(
+        snapshot.rejection().is_none(),
+        "the submission was delivered"
+    );
     let reply = snapshot
         .messages()
         .iter()
