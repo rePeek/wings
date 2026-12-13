@@ -12,6 +12,8 @@ use agent_client_protocol::{
     JsonRpcResponse, UntypedMessage,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 // ---------------------------------------------------------------------------
@@ -461,7 +463,7 @@ struct DefaultsSaveRequest {
 /// until a caller opens a connection.
 pub(crate) struct Connection {
     to: ConnectionTo<Agent>,
-    caps: AgentCapabilities,
+    caps: Arc<AgentCapabilities>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     task_ended: watch::Receiver<()>,
@@ -481,7 +483,15 @@ impl Connection {
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
         mail: async_channel::Sender<Mail>,
     ) -> Result<Self, String> {
-        let (ready, mut ready_rx) = oneshot::channel();
+        Self::open_with_timeout(transport, mail, Duration::from_secs(15)).await
+    }
+
+    async fn open_with_timeout(
+        transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
+        mail: async_channel::Sender<Mail>,
+        deadline: Duration,
+    ) -> Result<Self, String> {
+        let (ready, ready_rx) = oneshot::channel();
         let (stop, stop_rx) = oneshot::channel::<()>();
         let (task_running, task_ended) = watch::channel(());
 
@@ -549,29 +559,44 @@ impl Connection {
                 .await
         });
 
-        let to = tokio::select! {
-            connection = &mut ready_rx => match connection {
-                Ok(connection) => connection,
-                Err(_) => return Err(stopped(&mut task).await),
-            },
-            // The transport died before the connection was usable.
-            result = &mut task => return Err(finished(result)),
+        let initialize = async {
+            let Ok(to) = ready_rx.await else {
+                // The task reports the underlying transport error in the other branch.
+                return std::future::pending().await;
+            };
+            let mut request = InitializeRequest::new(ProtocolVersion::V1);
+            request.client_capabilities.meta = Some(client_meta());
+            let response = to
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(|error| error.to_string())?;
+            if response.protocol_version != ProtocolVersion::V1 {
+                return Err(format!(
+                    "the backend negotiated unsupported ACP version {:?}",
+                    response.protocol_version
+                ));
+            }
+            Ok((to, response.agent_capabilities))
         };
-
-        let mut initialize = InitializeRequest::new(ProtocolVersion::V1);
-        initialize.client_capabilities.meta = Some(client_meta());
-        let caps = match to.send_request(initialize).block_task().await {
-            Ok(response) => response.agent_capabilities,
+        let result = tokio::select! {
+            biased;
+            result = &mut task => return Err(finished(result)),
+            result = tokio::time::timeout(deadline, initialize) => {
+                result.unwrap_or_else(|_| Err("ACP initialization timed out".into()))
+            },
+        };
+        let (to, caps) = match result {
+            Ok(ready) => ready,
             Err(error) => {
-                let _ = stop.send(());
-                let _ = task.await;
-                return Err(error.to_string());
+                stop_connection(Some(stop), Some(task)).await;
+                return Err(error);
             }
         };
 
         Ok(Self {
             to,
-            caps,
+            caps: Arc::new(caps),
             stop: Some(stop),
             task: Some(task),
             task_ended,
@@ -580,6 +605,10 @@ impl Connection {
 
     pub(crate) fn to(&self) -> &ConnectionTo<Agent> {
         &self.to
+    }
+
+    pub(crate) fn capabilities(&self) -> Arc<AgentCapabilities> {
+        self.caps.clone()
     }
 
     pub(crate) fn supports_load(&self) -> bool {
@@ -605,18 +634,26 @@ impl Connection {
 
     /// Stops serving and waits for the process to be gone.
     pub(crate) async fn end(self) {
-        if let Some(stop) = self.stop {
-            let _ = stop.send(());
-        }
-        if let Some(task) = self.task {
-            let _ = task.await;
-        }
+        stop_connection(self.stop, self.task).await;
     }
 }
 
-/// Why a connection ended before it was ready.
-async fn stopped(task: &mut tokio::task::JoinHandle<Result<(), Error>>) -> String {
-    finished(task.await)
+async fn stop_connection(
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+) {
+    if let Some(stop) = stop {
+        let _ = stop.send(());
+    }
+    if let Some(mut task) = task
+        && tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+    {
+        // Dropping the SDK transport also terminates its child process.
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 pub(crate) struct Closing {
@@ -677,6 +714,22 @@ mod tests {
             &agent_client_protocol::schema::v1::SessionId::new("one")
         );
         let _ = PermissionId::next();
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_initialize_times_out_and_releases_the_connection() {
+        let (transport, _silent_peer) = agent_client_protocol::Channel::duplex();
+        let (mail, inbox) = async_channel::unbounded();
+        let result =
+            Connection::open_with_timeout(transport, mail, Duration::from_millis(50)).await;
+        let Err(error) = result else {
+            panic!("a silent peer cannot finish initialization");
+        };
+        assert!(error.contains("initialization timed out"), "{error}");
+        assert!(
+            inbox.is_closed(),
+            "the connection task released its callbacks"
+        );
     }
 
     #[tokio::test]

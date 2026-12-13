@@ -19,9 +19,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, CloseSessionRequest, ContentBlock, InitializeRequest,
     InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    SessionCapabilities, SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionValue,
-    SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
+    PromptResponse, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+    SessionConfigOptionValue, SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
@@ -41,7 +41,7 @@ enum Reply {
     Loaded {
         options: Vec<SessionConfigOption>,
     },
-    Listed(Vec<SessionInfo>),
+    Listed(ListSessionsResponse),
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
     /// A prompt the agent answers after streaming these chunks, so a test can
@@ -76,6 +76,7 @@ pub enum Command {
         provider: Option<String>,
     },
     List,
+    ListPage(ListSessionsRequest),
     Load {
         id: SessionId,
         working_dir: PathBuf,
@@ -136,6 +137,7 @@ pub enum SessionEvent {
     Listed {
         sessions: Vec<SessionInfo>,
     },
+    ListedPage(ListSessionsResponse),
 }
 
 /// Everything a test can feed the runtime, grouped by who acts on it.
@@ -158,6 +160,24 @@ pub struct TestClient {
 
 impl TestClient {
     pub fn start() -> Self {
+        Self::with_capabilities(
+            AgentCapabilities::new()
+                .load_session(true)
+                .prompt_capabilities(
+                    PromptCapabilities::new()
+                        .image(true)
+                        .audio(true)
+                        .embedded_context(true),
+                )
+                .session_capabilities(
+                    SessionCapabilities::new()
+                        .list(SessionListCapabilities::new())
+                        .close(SessionCloseCapabilities::new()),
+                ),
+        )
+    }
+
+    pub fn with_capabilities(capabilities: AgentCapabilities) -> Self {
         let runtime = tokio::runtime::Handle::try_current().is_err().then(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -190,10 +210,11 @@ impl TestClient {
                 let answers = answers.clone();
                 let tasks = tasks.clone();
                 let spawned = spawned.clone();
+                let capabilities = capabilities.clone();
                 Box::pin(async move {
                     let (client_side, agent_side) = Channel::duplex();
                     let fake = spawned.spawn(async move {
-                        let _ = serve(agent_side, calls, answers).await;
+                        let _ = serve(agent_side, calls, answers, capabilities).await;
                     });
                     tasks.lock().expect("fake task").push(fake);
                     Connection::open_with(client_side, mail).await
@@ -355,8 +376,12 @@ impl TestClient {
                 self.fail(Kind::Config, message);
             }
             SessionEvent::Listed { sessions } => {
-                self.answer(Kind::List, Reply::Listed(sessions));
+                self.answer(
+                    Kind::List,
+                    Reply::Listed(ListSessionsResponse::new(sessions)),
+                );
             }
+            SessionEvent::ListedPage(page) => self.answer(Kind::List, Reply::Listed(page)),
             SessionEvent::ListFailed { message } => self.fail(Kind::List, message),
         }
     }
@@ -503,6 +528,7 @@ async fn serve(
     transport: Channel,
     calls: async_channel::Sender<Command>,
     answers: Answers,
+    capabilities: AgentCapabilities,
 ) -> Result<(), Error> {
     fn slot(answers: &Answers, kind: Kind) -> oneshot::Receiver<Reply> {
         let (answer, reply) = oneshot::channel();
@@ -536,18 +562,8 @@ async fn serve(
         .builder()
         .on_receive_request(
             async move |_request: InitializeRequest, responder, _cx| {
-                // The capabilities a real Goose advertises, so the runtime takes
-                // the paths it takes in production.
                 responder.respond(
-                    InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(
-                        AgentCapabilities::new()
-                            .load_session(true)
-                            .session_capabilities(
-                                SessionCapabilities::new()
-                                    .list(SessionListCapabilities::new())
-                                    .close(SessionCloseCapabilities::new()),
-                            ),
-                    ),
+                    InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(capabilities.clone()),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -603,13 +619,18 @@ async fn serve(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |_request: ListSessionsRequest, responder, cx| {
+            async move |request: ListSessionsRequest, responder, cx| {
                 let reply = slot(&list_answers, Kind::List);
-                let _ = list_calls.try_send(Command::List);
+                let call = if request == ListSessionsRequest::new() {
+                    Command::List
+                } else {
+                    Command::ListPage(request)
+                };
+                let _ = list_calls.try_send(call);
                 cx.spawn(async move {
                     match reply.await {
-                        Ok(Reply::Listed(sessions)) => responder
-                            .respond(ListSessionsResponse::new(sessions))
+                        Ok(Reply::Listed(page)) => responder
+                            .respond(page)
                             .map_err(Error::into_internal_error),
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))

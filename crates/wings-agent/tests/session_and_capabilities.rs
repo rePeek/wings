@@ -1,0 +1,286 @@
+//! Consumer-level acceptance over a real ACP connection with an in-process peer.
+#![cfg(feature = "testing")]
+
+use agent_client_protocol::schema::v1::{PromptResponse, StopReason};
+use std::{path::PathBuf, time::Duration};
+use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
+use wings_agent::{
+    AgentCapabilities, AgentStatus, AudioContent, ContentBlock, EmbeddedResource,
+    EmbeddedResourceResource, ImageContent, ListSessionsRequest, ListSessionsResponse,
+    ResourceLink, SessionCapabilities, SessionId, SessionInfo, Submission, TextResourceContents,
+    Turn, TurnOutcome,
+};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+async fn result(turn: Turn) -> TurnOutcome {
+    tokio::time::timeout(DEADLINE, turn.result())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn capabilities_are_published_without_a_session_and_cleared_on_disconnect() {
+    let backend = TestClient::start();
+    let first = backend.create().await;
+    assert!(first.snapshot().capabilities().is_none());
+    let caps = backend.client().capabilities().await.unwrap();
+    assert!(caps.prompt_capabilities.image);
+    assert_eq!(first.snapshot().capabilities(), Some(caps.as_ref()));
+    let second = backend.create().await;
+    assert_eq!(second.snapshot().capabilities(), Some(caps.as_ref()));
+    assert!(backend.commands().is_empty());
+
+    backend
+        .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+        .await;
+    backend
+        .wait(&first, |snapshot| snapshot.capabilities().is_none())
+        .await;
+    let reconnected = backend.client().capabilities().await.unwrap();
+    assert_eq!(second.snapshot().capabilities(), Some(reconnected.as_ref()));
+    backend.client().shutdown().await.unwrap();
+    assert!(second.snapshot().capabilities().is_none());
+}
+
+#[tokio::test]
+async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_session() {
+    let backend = TestClient::with_capabilities(AgentCapabilities::new());
+    let agent = backend.create().await;
+    let cases = [
+        (
+            "image",
+            ContentBlock::Image(ImageContent::new("aW1hZ2U=", "image/png")),
+        ),
+        (
+            "audio",
+            ContentBlock::Audio(AudioContent::new("YXVkaW8=", "audio/wav")),
+        ),
+        (
+            "embedded resource",
+            ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+                    "note",
+                    "file:///note",
+                )),
+            )),
+        ),
+    ];
+    for (kind, block) in cases {
+        let submission = Submission {
+            input: vec!["look at this".into()],
+            attachments: vec![block],
+        };
+        let outcome = result(agent.submit(submission.clone()).await.unwrap()).await;
+        let TurnOutcome::Rejected(rejection) = outcome else {
+            panic!("{kind} should be rejected")
+        };
+        assert_eq!(rejection.submission, submission);
+        assert!(rejection.error.message().contains(kind));
+        assert_eq!(agent.snapshot().rejection(), Some(&rejection));
+        assert_eq!(agent.status(), AgentStatus::Ready);
+        assert!(backend.commands().is_empty());
+    }
+
+    // Links do not require embedded-resource support, even on a text-only agent.
+    let link = ContentBlock::ResourceLink(ResourceLink::new("note", "file:///note"));
+    let turn = agent
+        .submit(Submission {
+            input: vec![link.clone()],
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    backend.create_request().await;
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Created {
+            id: SessionId::new("linked"),
+            options: vec![],
+        }))
+        .await;
+    let Command::Prompt { content, .. } = backend.next().await else {
+        panic!("expected the link prompt")
+    };
+    assert_eq!(content, vec![link]);
+    backend.stream_then_finish(&["done"], Ok(PromptResponse::new(StopReason::EndTurn)));
+    assert_eq!(result(turn).await, TurnOutcome::Completed);
+    assert!(
+        backend
+            .client()
+            .list_sessions_page(ListSessionsRequest::new())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn independent_agents_accept_multimodal_turns_and_return_independent_results() {
+    let backend = TestClient::start();
+    let image_agent = backend.open_session("image").await;
+    let text_agent = backend.open_session("text").await;
+    let image = ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png"));
+    let image_turn = image_agent
+        .submit(Submission {
+            input: vec!["describe".into()],
+            attachments: vec![image.clone()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.next().await,
+        Command::Prompt {
+            session: SessionId::new("image"),
+            content: vec!["describe".into(), image],
+        }
+    );
+    let text_turn = text_agent.submit(Submission::text("hello")).await.unwrap();
+    assert_ne!(image_turn.id(), text_turn.id());
+    assert!(
+        matches!(backend.next().await, Command::Prompt { session, .. } if session == SessionId::new("text"))
+    );
+    backend.stream_then_finish(
+        &["image answer"],
+        Ok(PromptResponse::new(StopReason::EndTurn)),
+    );
+    assert_eq!(result(image_turn).await, TurnOutcome::Completed);
+    assert_eq!(image_agent.snapshot().messages()[1].text(), "image answer");
+    assert_eq!(text_agent.status(), AgentStatus::Executing);
+    backend.stream_then_finish(
+        &["text answer"],
+        Ok(PromptResponse::new(StopReason::EndTurn)),
+    );
+    assert_eq!(result(text_turn).await, TurnOutcome::Completed);
+    assert_eq!(text_agent.snapshot().messages()[1].text(), "text answer");
+}
+
+#[tokio::test]
+async fn filtered_listing_preserves_cursors_and_the_directory_used_to_resume() {
+    let backend = TestClient::start();
+    let directory = std::env::temp_dir().join("wings-stored-project");
+    let request = ListSessionsRequest::new().cwd(directory.clone());
+    let first = {
+        let fetch = backend.client().list_sessions_page(request.clone());
+        let answer = async {
+            assert_eq!(backend.next().await, Command::ListPage(request.clone()));
+            backend
+                .feed(BackendEvent::Session(SessionEvent::ListedPage(
+                    ListSessionsResponse::new(vec![]).next_cursor("opaque:page-2".to_owned()),
+                )))
+                .await;
+        };
+        let (page, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(fetch, answer) })
+            .await
+            .unwrap();
+        page.unwrap()
+    };
+    assert_eq!(first.next_cursor.as_deref(), Some("opaque:page-2"));
+    let request = request.cursor(first.next_cursor);
+    let id = SessionId::new("stored-2");
+    let info = SessionInfo::new(id.clone(), directory.clone());
+    let fetch = backend.client().list_sessions_page(request.clone());
+    let answer = async {
+        assert_eq!(backend.next().await, Command::ListPage(request));
+        backend
+            .feed(BackendEvent::Session(SessionEvent::Listed {
+                sessions: vec![info.clone()],
+            }))
+            .await;
+    };
+    let (page, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(fetch, answer) })
+        .await
+        .unwrap();
+    assert_eq!(page.unwrap().sessions, vec![info]);
+
+    let agent = backend.request_session("stored-2").await;
+    assert_eq!(
+        backend.next().await,
+        Command::Load {
+            id,
+            working_dir: directory
+        }
+    );
+    assert!(
+        agent.close().await.is_err(),
+        "loading sessions may not be closed"
+    );
+    assert!(
+        backend
+            .client()
+            .list_sessions_page(ListSessionsRequest::new().cwd(PathBuf::from("relative")))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn close_releases_a_binding_without_deleting_the_session() {
+    let backend = TestClient::start();
+    let agent = backend.open_session("stored").await;
+    let clone = agent.clone();
+    let session = SessionId::new("stored");
+    let turn = agent.submit(Submission::text("hello")).await.unwrap();
+    assert!(matches!(backend.next().await, Command::Prompt { .. }));
+    assert!(agent.close().await.is_err());
+    backend.stream_then_finish(&["answer"], Ok(PromptResponse::new(StopReason::EndTurn)));
+    assert_eq!(result(turn).await, TurnOutcome::Completed);
+    agent.close().await.unwrap();
+    assert_eq!(backend.next().await, Command::Close(session));
+    assert_eq!(clone.status(), AgentStatus::Ready);
+    assert!(clone.session_id().is_none());
+    assert!(clone.snapshot().messages().is_empty());
+    clone.close().await.unwrap();
+    assert!(backend.commands().is_empty());
+
+    let reopened = backend.open_session("stored").await;
+    assert_ne!(reopened.id(), agent.id());
+    let _new_turn = agent.submit(Submission::text("new session")).await.unwrap();
+    assert!(matches!(backend.next().await, Command::New { .. }));
+}
+
+#[tokio::test]
+async fn close_is_local_when_the_backend_cannot_close_sessions() {
+    let backend = TestClient::with_capabilities(
+        AgentCapabilities::new()
+            .load_session(true)
+            .session_capabilities(SessionCapabilities::new()),
+    );
+    let agent = backend.open_session("stored").await;
+    agent.close().await.unwrap();
+    assert_eq!(agent.status(), AgentStatus::Ready);
+    assert!(backend.commands().is_empty());
+}
+
+#[tokio::test]
+async fn a_load_abandoned_by_its_last_handle_closes_the_backend_session() {
+    let backend = TestClient::start();
+    let agent = backend.request_session("abandoned").await;
+    let id = SessionId::new("abandoned");
+    assert!(matches!(backend.next().await, Command::Load { .. }));
+    drop(agent);
+    // Wait for a later command so release is processed before delivering the load response.
+    backend.create().await;
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Loaded {
+            id: id.clone(),
+            options: vec![],
+        }))
+        .await;
+    assert_eq!(backend.next().await, Command::Close(id));
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_pending_listing() {
+    let backend = TestClient::start();
+    let fetch = backend
+        .client()
+        .list_sessions_page(ListSessionsRequest::new());
+    let shutdown = async {
+        assert_eq!(backend.next().await, Command::List);
+        backend.client().shutdown().await.unwrap();
+    };
+    let (page, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(fetch, shutdown) })
+        .await
+        .unwrap();
+    assert!(page.is_err());
+}

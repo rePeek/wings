@@ -26,10 +26,11 @@ use crate::submission::Submission;
 use crate::transcript::Transcript;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    AvailableCommand, CancelNotification, CloseSessionRequest, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionInfo, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    AgentCapabilities, AvailableCommand, CancelNotification, CloseSessionRequest,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionInfo,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -77,6 +78,13 @@ pub(crate) enum ClientCommand {
         session: SessionId,
         reply: oneshot::Sender<Result<Agent, AgentError>>,
     },
+    CloseSession {
+        agent: AgentId,
+        reply: oneshot::Sender<Result<(), AgentError>>,
+    },
+    Capabilities {
+        reply: oneshot::Sender<Result<Arc<AgentCapabilities>, AgentError>>,
+    },
     Submit {
         agent: AgentId,
         submission: Submission,
@@ -98,6 +106,10 @@ pub(crate) enum ClientCommand {
     },
     ListSessions {
         reply: oneshot::Sender<Result<(), AgentError>>,
+    },
+    ListSessionsPage {
+        request: ListSessionsRequest,
+        reply: oneshot::Sender<Result<ListSessionsResponse, AgentError>>,
     },
     ListAvailableCommands {
         reply: oneshot::Sender<Result<Vec<AvailableCommand>, AgentError>>,
@@ -310,8 +322,9 @@ impl AgentClient {
         .await
     }
 
-    /// The agent for a stored session. It runs on the model and directory Goose
-    /// saved with that session, and asking for it twice returns one agent.
+    /// The agent for a stored session. It runs on the stored model and directory.
+    /// Asking for it twice returns one agent. If the handle is still loading,
+    /// observe [`Agent::watch`] for `Idle` or for an error before submitting.
     pub async fn open(&self, session: impl Into<String>) -> Result<Agent, AgentError> {
         let session = SessionId::new(session.into());
         ask(&self.inner.commands, move |reply| ClientCommand::Open {
@@ -324,6 +337,33 @@ impl AgentClient {
     /// Asks Goose for the sessions it has stored; the answer is a [`ClientEvent`].
     pub async fn list_sessions(&self) -> Result<(), AgentError> {
         ask(&self.inner.commands, |reply| ClientCommand::ListSessions {
+            reply,
+        })
+        .await
+    }
+
+    /// Fetches one page directly, without subscribing to client events. Pass the
+    /// returned `next_cursor` unchanged to fetch another page with the same filter.
+    /// Returns an error if the backend does not advertise `session/list`.
+    pub async fn list_sessions_page(
+        &self,
+        request: ListSessionsRequest,
+    ) -> Result<ListSessionsResponse, AgentError> {
+        if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+            return Err(AgentError::new(
+                "the session listing directory must be absolute",
+            ));
+        }
+        ask(&self.inner.commands, move |reply| {
+            ClientCommand::ListSessionsPage { request, reply }
+        })
+        .await
+    }
+
+    /// Initializes the backend without creating a session and returns its native
+    /// ACP capabilities. Existing agent snapshots receive the same capabilities.
+    pub async fn capabilities(&self) -> Result<Arc<AgentCapabilities>, AgentError> {
+        ask(&self.inner.commands, |reply| ClientCommand::Capabilities {
             reply,
         })
         .await
@@ -414,6 +454,7 @@ pub(crate) enum Outcome {
     },
     Listed {
         result: Result<ListSessionsResponse, Error>,
+        reply: Option<oneshot::Sender<Result<ListSessionsResponse, AgentError>>>,
     },
 }
 
@@ -526,11 +567,27 @@ impl AgentRuntime {
             }
             ClientCommand::Create { model, reply } => {
                 let id = self.next_agent();
-                let (entry, handle) = AgentEntry::new(id, model, self.commands.clone());
+                let (mut entry, handle) = AgentEntry::new(id, model, self.commands.clone());
+                if let Some(connection) = &self.connection {
+                    entry
+                        .state
+                        .set_capabilities(Some(connection.capabilities()));
+                    entry.publish(Transition::default());
+                }
                 self.agents.insert(id, entry);
                 let _ = reply.send(Ok(handle));
             }
             ClientCommand::Release { agent } => self.release(agent).await,
+            ClientCommand::CloseSession { agent, reply } => {
+                let _ = reply.send(self.unbind_session(agent));
+            }
+            ClientCommand::Capabilities { reply } => {
+                let result = self
+                    .connected()
+                    .await
+                    .map(|()| self.connection.as_ref().expect("connected").capabilities());
+                let _ = reply.send(result);
+            }
             ClientCommand::ShowError { agent, message } => {
                 if let Some(entry) = self.agents.get_mut(&agent) {
                     let transition = entry.state.show_error(message);
@@ -563,7 +620,10 @@ impl AgentRuntime {
                 let sent = supported.then(|| to.send_request(ListSessionsRequest::new()));
                 let registered =
                     Self::await_outcome::<ListSessionsResponse>(sent, mail.clone(), |result| {
-                        Outcome::Listed { result }
+                        Outcome::Listed {
+                            result,
+                            reply: None,
+                        }
                     });
                 if registered.is_err() {
                     // Nothing can be delivered any more; the connection is going.
@@ -571,6 +631,25 @@ impl AgentRuntime {
                     return true;
                 }
                 let _ = reply.send(Ok(()));
+            }
+            ClientCommand::ListSessionsPage { request, reply } => {
+                if let Err(error) = self.connected().await {
+                    let _ = reply.send(Err(error));
+                    return true;
+                }
+                let live = self.connection.as_ref().expect("connected");
+                if !live.supports_list() {
+                    let _ = reply.send(Err(AgentError::new(
+                        "the backend does not advertise session listing",
+                    )));
+                    return true;
+                }
+                let mail = self.mail.clone().expect("connected mailbox");
+                let sent = live.to().send_request(request);
+                let _ = Self::await_outcome(Some(sent), mail, |result| Outcome::Listed {
+                    result,
+                    reply: Some(reply),
+                });
             }
             ClientCommand::ListAvailableCommands { reply } => {
                 if let Err(error) = self.connected().await {
@@ -697,6 +776,11 @@ impl AgentRuntime {
         let (mail, inbox) = async_channel::unbounded::<Mail>();
         match (self.connect)(mail.clone()).await {
             Ok(connection) => {
+                let capabilities = connection.capabilities();
+                for entry in self.agents.values_mut() {
+                    entry.state.set_capabilities(Some(capabilities.clone()));
+                    entry.publish(Transition::default());
+                }
                 self.connection = Some(connection);
                 self.mail = Some(mail);
                 self.inbox = Some(inbox);
@@ -704,8 +788,9 @@ impl AgentRuntime {
             }
             Err(error) => {
                 self.providers.on_failed(Some(error.clone()));
-                self.connection_lost(Some(AgentError::new(error)), false);
-                Err(AgentError::new("the agent could not be started"))
+                let error = AgentError::new(error);
+                self.connection_lost(Some(error.clone()), false);
+                Err(error)
             }
         }
     }
@@ -731,18 +816,21 @@ impl AgentRuntime {
             // The last handle was dropped while its release is still queued.
             self.release(agent).await;
         }
-        if let Some(agent) = self.loading.get(&session).and_then(|loading| loading.agent)
-            && let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle)
-        {
-            return Ok(handle);
+        if let Some(loading) = self.loading.get(&session) {
+            for agent in [loading.waiting, loading.agent].into_iter().flatten() {
+                if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
+                    return Ok(handle);
+                }
+            }
         }
-
         let id = self.next_agent();
-        let (entry, handle) = AgentEntry::loading(id, self.commands.clone());
+        let (mut entry, handle) = AgentEntry::loading(id, self.commands.clone());
+        entry.state.set_session_id(session.clone());
+        entry
+            .state
+            .set_capabilities(self.connection.as_ref().map(Connection::capabilities));
+        entry.publish(Transition::default());
         self.agents.insert(id, entry);
-        if let Some(entry) = self.agents.get_mut(&id) {
-            entry.state.set_session_id(session.clone());
-        }
         // A load that is still running cannot be replaced: its history is still
         // arriving, and it belongs to the session, not to the agent that asked
         // for it. This one starts when that load ends.
@@ -778,9 +866,34 @@ impl AgentRuntime {
             return;
         }
         self.sessions.remove(&session);
-        self.dirs.remove(&session);
         self.queue.cancel_for_session(&session);
-        self.close_session(session);
+        if entry.state.status() != AgentStatus::Loading {
+            self.close_session(session);
+        }
+    }
+
+    fn unbind_session(&mut self, agent: AgentId) -> Result<(), AgentError> {
+        let entry = self
+            .agents
+            .get_mut(&agent)
+            .ok_or_else(|| AgentError::new("the agent is gone"))?;
+        let status = entry.state.status();
+        if !status.is_ready() {
+            return Err(AgentError::new(
+                "the agent must be idle before closing its session",
+            ));
+        }
+        let Some(session) = entry.state.session_id().cloned() else {
+            return Ok(());
+        };
+        let transition = entry.state.unbind();
+        entry.publish(transition);
+        if self.sessions.get(&session) == Some(&agent) {
+            self.sessions.remove(&session);
+            self.queue.cancel_for_session(&session);
+            self.close_session(session);
+        }
+        Ok(())
     }
 
     /// Collects history for a session that is still loading; the current
@@ -913,7 +1026,13 @@ impl AgentRuntime {
                     // dropped, and whoever waited for the same session starts a
                     // load of its own — after this one has ended, so the two
                     // streams cannot mix.
-                    Ok(_) => self.load_again(session, waiting).await,
+                    Ok(_) => {
+                        if waiting.is_some_and(|id| self.agents.contains_key(&id)) {
+                            self.load_again(session, waiting).await;
+                        } else {
+                            self.close_session(session);
+                        }
+                    }
                     Err(error) => {
                         if self.agents.contains_key(&agent) {
                             let transition = self
@@ -962,20 +1081,22 @@ impl AgentRuntime {
                 };
                 self.advance(agent, transition).await;
             }
-            Outcome::Listed { result } => {
-                let event = match result {
-                    Ok(response) => {
-                        for session in &response.sessions {
-                            // Remember where each stored session works, so
-                            // resuming it later uses its own directory.
-                            self.dirs
-                                .insert(session.session_id.clone(), session.cwd.clone());
-                        }
-                        ClientEvent::Listed(response.sessions)
+            Outcome::Listed { result, reply } => {
+                if let Ok(response) = &result {
+                    for session in &response.sessions {
+                        self.dirs
+                            .insert(session.session_id.clone(), session.cwd.clone());
                     }
-                    Err(error) => ClientEvent::ListFailed(error.to_string()),
-                };
-                let _ = self.events.send(event);
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.map_err(AgentError::from_any));
+                } else {
+                    let event = match result {
+                        Ok(response) => ClientEvent::Listed(response.sessions),
+                        Err(error) => ClientEvent::ListFailed(error.to_string()),
+                    };
+                    let _ = self.events.send(event);
+                }
             }
         }
     }
@@ -1001,9 +1122,8 @@ impl AgentRuntime {
         if !live.supports_close() {
             return;
         }
-        // Submitted here, not from a task: the request is on the wire before
-        // anything this runtime does next, so closing a session cannot be
-        // overtaken by opening it again. Nobody waits for the answer.
+        // Queue the close before any later load on this connection. Local
+        // release does not wait for a backend acknowledgement.
         live.to()
             .send_request(CloseSessionRequest::new(session))
             .detach();
@@ -1042,14 +1162,15 @@ impl AgentRuntime {
         self.queue.clear();
 
         for entry in self.agents.values_mut() {
-            let status = entry.state.snapshot().status();
+            entry.state.set_capabilities(None);
+            let status = entry.state.status();
             let transition = if shutdown {
                 let reason =
                     (!status.is_ready()).then(|| AgentError::new("the agent runtime shut down"));
                 entry.state.disconnect(reason)
             } else {
                 match status {
-                    AgentStatus::Ready => continue,
+                    AgentStatus::Ready => Transition::default(),
                     AgentStatus::Creating | AgentStatus::Loading => entry.state.abandon(
                         failure
                             .clone()

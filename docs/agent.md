@@ -110,6 +110,13 @@ GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
     cargo run -p wings-agent --example chat -- "hello"
 ```
 
+For an image-capable backend and model, pass `--image ./picture.png` before the
+prompt. `client.capabilities().await` initializes ACP without creating a session
+or sending a prompt. The native capabilities are also available through
+`agent.snapshot().capabilities()` and are cleared when the connection ends.
+Image, audio and embedded-resource blocks are rejected before dispatch if ACP
+support isn't advertised. Protocol support does not guarantee model support.
+
 `cargo test -p wings-agent` needs no UI either. The tests that spawn the real
 agent are ignored like the application's; they are run with `GOOSE_PATH_ROOT`
 (and `GOOSE_PROVIDER`/`GOOSE_MODEL` for the model path), as documented above.
@@ -120,13 +127,25 @@ The agent crate keeps three things apart that used to blur together:
 
 - **release** — no `Agent` or `Turn` handle remains, so the runtime frees the
   object, its pending requests and its permission dialogs.
-- **close** — `session/close`, sent on release when the agent advertises it.
+- **close** — `agent.close().await` unbinds a non-busy session, resets its local
+  transcript, and keeps the agent reusable. It queues `session/close` when the
+  live backend supports it. Success only confirms local release.
 - **delete** — removing stored history. Never done here; it is Goose's file.
 
 A stored session has at most one agent: `client.open()` twice returns the same
 one, and only one `session/load` runs for it. An agent that lost its connection
 goes back to `Loading` before it reloads, so nothing looks idle while its session
 is being fetched.
+
+Use `client.list_sessions_page(ListSessionsRequest::new())` for direct results
+without subscribing. Set `cwd` to an absolute directory to filter sessions and
+pass `next_cursor` unchanged with the same filter to fetch more. Listing also
+remembers the directory for a later `open()`. Existing event-based listing stays
+available for the GUI.
+
+ACP startup has a 15-second deadline, including initialization. Connection
+cleanup waits up to two seconds for the SDK task before aborting it. This is not
+a timeout on individual turns.
 
 The model is a transaction, verified against what the agent reports after each
 step, and re-run when a disconnected agent resumes. The prompt is only sent once

@@ -3,8 +3,8 @@
 //! crate's own integration tests.
 
 use wings_agent::{
-    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, Message, ModelConfig,
-    Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
+    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, ListSessionsRequest,
+    Message, ModelConfig, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
 };
 
 #[test]
@@ -99,21 +99,34 @@ async fn the_client_lists_and_resumes_stored_sessions() {
         working_dir: std::env::current_dir().ok(),
     })
     .expect("the client starts");
-    let mut events = client.subscribe();
+    let capabilities = client
+        .capabilities()
+        .await
+        .expect("the backend initializes");
+    if capabilities.session_capabilities.list.is_none() {
+        assert!(
+            client
+                .list_sessions_page(ListSessionsRequest::new())
+                .await
+                .is_err()
+        );
+        client.shutdown().await.expect("the runtime stops");
+        return;
+    }
+    let page = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        client.list_sessions_page(ListSessionsRequest::new()),
+    )
+    .await
+    .expect("a listing answer")
+    .expect("the backend lists sessions");
+    println!("sessions: {}", page.sessions.len());
 
-    client.list_sessions().await.expect("a listing request");
-    let sessions = loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(60), events.recv())
-            .await
-            .expect("a listing answer")
-            .expect("the client is alive");
-        if let wings_agent::ClientEvent::Listed(sessions) = event {
-            break sessions;
-        }
-    };
-    println!("sessions: {}", sessions.len());
-
-    for session in sessions.iter().take(1) {
+    for session in page
+        .sessions
+        .iter()
+        .take(usize::from(capabilities.load_session))
+    {
         let agent = client
             .open(session.session_id.to_string())
             .await
@@ -132,6 +145,8 @@ async fn the_client_lists_and_resumes_stored_sessions() {
             Some(&session.session_id),
             "the loaded session is the one that was asked for"
         );
+        agent.close().await.expect("the local session is released");
+        assert!(agent.session_id().is_none());
     }
 
     client.shutdown().await.expect("the runtime stops");

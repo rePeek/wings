@@ -172,16 +172,16 @@ The snapshot is the agent's current view, not output owned by a particular turn.
 
 The three are kept apart. **Release** happens once no `Agent` or `Turn` handle
 keeps the agent alive. The runtime frees it, drops its permission dialogs, and
-forgets its session id. **Close** is the backend side of that, sent as
-`session/close` when the agent advertises it; an agent that cannot close sessions
-simply forgets the one it had. **Delete** removes the stored history, which is
-Goose's file, not ours — the crate never does it.
+forgets its session binding. **Close** via `Agent::close()` unbinds a non-busy
+session and resets the local transcript without releasing the agent. Both paths
+can send best-effort `session/close` to a capable live backend. **Delete** removes
+stored history, which is Goose's file, not ours — the crate never does it.
 
 The runtime lives until `shutdown()` or until the last `AgentClient` is dropped.
-Shutdown consumes queued responses without sending follow-up requests, then
-settles remaining turns and clears permissions. Without an execution timeout,
-a live backend which sends no terminal response can still require cancellation
-confirmed by the backend, disconnect, or shutdown.
+ACP initialization is bounded; shutdown drains already delivered responses
+without sending follow-up requests, settles remaining turns, and clears permissions.
+Without an execution timeout, a responsive transport with no terminal prompt
+response still requires backend-confirmed cancellation, disconnect, or shutdown.
 ## GPUI on top
 
 The application bridges the two without letting either into the other:

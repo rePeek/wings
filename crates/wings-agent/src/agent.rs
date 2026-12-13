@@ -14,8 +14,8 @@
 //!
 //! - **release**: the last [`Agent`] or [`Turn`] handle is dropped, and the runtime
 //!   frees the object (and asks Goose to close the session if it can).
-//! - **close**: the backend session ends, which the ACP agent does on release
-//!   when it advertises `session/close`.
+//! - **close**: [`Agent::close`] unbinds the current session without deleting its
+//!   history. A live backend is asked to close when it advertises `session/close`.
 //! - **delete**: the stored session is removed. The crate never does this; it is
 //!   the backend's stored history, not ours.
 
@@ -26,8 +26,8 @@ use crate::submission::Submission;
 use crate::transcript::{Message, Role, Transcript, TranscriptChange};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::{
-    AvailableCommand, ContentBlock, PromptResponse, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionValue, SessionId, SessionUpdate, StopReason,
+    AgentCapabilities, AvailableCommand, ContentBlock, PromptResponse, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionValue, SessionId, SessionUpdate, StopReason,
 };
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -172,6 +172,7 @@ pub struct AgentSnapshot {
     transcript: Transcript,
     config_options: Arc<Vec<SessionConfigOption>>,
     available_commands: Arc<Vec<AvailableCommand>>,
+    capabilities: Option<Arc<AgentCapabilities>>,
     error: Option<AgentError>,
     rejection: Option<SubmissionRejection>,
     /// Counts rejections, so a reader can tell a new one from the same one.
@@ -189,6 +190,7 @@ impl Default for AgentSnapshot {
             transcript: Transcript::new(),
             config_options: Arc::default(),
             available_commands: Arc::default(),
+            capabilities: None,
             error: None,
             rejection: None,
             rejections: 0,
@@ -224,6 +226,13 @@ impl AgentSnapshot {
 
     pub fn config_options(&self) -> Arc<Vec<SessionConfigOption>> {
         self.config_options.clone()
+    }
+
+    /// Native ACP capabilities of the current connection, or `None` while it
+    /// is unavailable. Protocol support doesn't guarantee that the selected
+    /// model can handle a particular attachment.
+    pub fn capabilities(&self) -> Option<&AgentCapabilities> {
+        self.capabilities.as_deref()
     }
 
     /// The latest command list reported for this live session.
@@ -363,6 +372,20 @@ impl Agent {
             outcome,
             _lifetime: self._lifetime.clone(),
         })
+    }
+
+    /// Unbinds the current session and clears its local transcript. The agent
+    /// remains reusable; its next submission starts a new session. Stored
+    /// history is untouched. Busy agents must finish or cancel first.
+    ///
+    /// When supported and connected, sends ACP `session/close` best-effort.
+    /// Success acknowledges local release, not a backend close response.
+    pub async fn close(&self) -> Result<(), AgentError> {
+        let id = self.id;
+        crate::client::ask(&self.lifetime().commands, move |reply| {
+            ClientCommand::CloseSession { agent: id, reply }
+        })
+        .await
     }
 
     /// Stops the running turn and drops this agent's permission requests.
@@ -585,6 +608,7 @@ pub(crate) struct AgentState {
     /// What the agent reports it offers, shared with readers of the snapshot.
     config_options: Arc<Vec<SessionConfigOption>>,
     available_commands: Arc<Vec<AvailableCommand>>,
+    capabilities: Option<Arc<AgentCapabilities>>,
     error: Option<AgentError>,
     /// Set when the model this agent was created on could not be applied. Later
     /// prompts are refused rather than run on a model nobody asked for.
@@ -609,6 +633,7 @@ impl AgentState {
             pending_config: Vec::new(),
             config_options: Arc::default(),
             available_commands: Arc::default(),
+            capabilities: None,
             error: None,
             model_refused: None,
             rejection: None,
@@ -638,6 +663,28 @@ impl AgentState {
         self.session_id = Some(id);
     }
 
+    pub(crate) fn set_capabilities(&mut self, capabilities: Option<Arc<AgentCapabilities>>) {
+        self.capabilities = capabilities;
+    }
+
+    pub(crate) fn status(&self) -> AgentStatus {
+        self.status
+    }
+
+    pub(crate) fn unbind(&mut self) -> Transition {
+        debug_assert!(self.status.is_ready() && self.active_turn.is_none());
+        self.session_id = None;
+        self.transcript = Transcript::new();
+        self.pending_config.clear();
+        self.config_options = Arc::default();
+        self.available_commands = Arc::default();
+        self.model = self.requested.clone();
+        self.model_refused = None;
+        self.error = None;
+        self.status_transition(AgentStatus::Ready)
+            .event(AgentEvent::TranscriptChanged(TranscriptChange::Reset))
+    }
+
     pub(crate) fn snapshot(&self) -> AgentSnapshot {
         AgentSnapshot {
             model: self.model.clone(),
@@ -646,6 +693,7 @@ impl AgentState {
             transcript: self.transcript.clone(),
             config_options: self.config_options.clone(),
             available_commands: self.available_commands.clone(),
+            capabilities: self.capabilities.clone(),
             error: self.error.clone(),
             rejection: self.rejection.clone(),
             rejections: self.rejections,
@@ -678,6 +726,21 @@ impl AgentState {
                 _ => "the agent is busy",
             }));
         }
+        let unsupported = self.capabilities.as_ref().and_then(|caps| {
+            let caps = &caps.prompt_capabilities;
+            submission
+                .input
+                .iter()
+                .chain(&submission.attachments)
+                .find_map(|block| match block {
+                    ContentBlock::Image(_) if !caps.image => Some("image"),
+                    ContentBlock::Audio(_) if !caps.audio => Some("audio"),
+                    ContentBlock::Resource(_) if !caps.embedded_context => {
+                        Some("embedded resource")
+                    }
+                    _ => None,
+                })
+        });
         debug_assert!(self.active_turn.is_none());
         let turn = TurnId::next();
         let (result, outcome) = oneshot::channel();
@@ -686,6 +749,12 @@ impl AgentState {
             result,
             unsent: Some(submission),
         });
+        if let Some(kind) = unsupported {
+            let error = AgentError::new(format!(
+                "the backend does not advertise support for {kind} content in prompts"
+            ));
+            return Ok((turn, outcome, self.reject_unsent(error)));
+        }
         let transition = match self.session_id.clone() {
             // A lost session is loaded again: Goose may already have run part of a turn.
             Some(session) if self.status == AgentStatus::Disconnected => self
@@ -2257,6 +2326,8 @@ mod closing_tests {
 
         drop(first);
         let second = agents.request_session("one").await;
+        let joined = agents.request_session("one").await;
+        assert_eq!(joined.id(), second.id(), "callers share the waiting load");
         assert!(
             agents.commands().try_recv().is_err(),
             "a second load must not start while the first is still streaming"
