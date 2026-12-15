@@ -410,9 +410,7 @@ impl Drop for Lifetime {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Request {
-    CreateSession {
-        provider: Option<String>,
-    },
+    CreateSession,
     LoadSession {
         session: acp::SessionId,
     },
@@ -692,11 +690,9 @@ impl AgentState {
                 .status_transition(AgentStatus::Loading)
                 .request(Request::LoadSession { session }),
             Some(session) => self.prepare_prompt_for(session),
-            None => {
-                let provider = self.requested.provider().map(str::to_owned);
-                self.status_transition(AgentStatus::Creating)
-                    .request(Request::CreateSession { provider })
-            }
+            None => self
+                .status_transition(AgentStatus::Creating)
+                .request(Request::CreateSession),
         };
         Ok((receipt, transition))
     }
@@ -1401,10 +1397,9 @@ mod tests {
         let agent = agents.create_with(ModelConfig::default()).await;
 
         agents.prompt(&agent, "hello").await;
-        let Command::New { provider, .. } = agents.next().await else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
-        assert_eq!(provider, None, "no provider is forced on the backend");
         assert_eq!(agent.status(), AgentStatus::Creating);
 
         agents
@@ -1617,6 +1612,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_requested_provider_is_set_through_the_standard_config_option() {
+        let agents = TestClient::start();
+        let agent = agents.create_with(model("openai", "gpt-5", None)).await;
+        agents.prompt(&agent, "hello").await;
+        let Command::New { .. } = agents.next().await else {
+            panic!("expected a create request");
+        };
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "google", &["google", "openai"]),
+                    select("model", "gpt-5", &["gpt-5"]),
+                ],
+            }))
+            .await;
+        assert_eq!(
+            agents.next().await,
+            Command::SetConfigOption {
+                session: "one".into(),
+                config_id: "provider".into(),
+                value: SessionConfigOptionValue::value_id("openai"),
+            }
+        );
+        assert!(agents.commands().try_recv().is_err(), "the prompt waits");
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "openai", &["google", "openai"]),
+                    select("model", "gpt-5", &["gpt-5"]),
+                ],
+            }))
+            .await;
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt once the provider is reported");
+        };
+        assert_eq!(crate::testing::prompt_text(&content), "hello");
+        assert_eq!(agent.snapshot().model().provider(), Some("openai"));
+    }
+
+    #[tokio::test]
+    async fn a_provider_the_backend_cannot_offer_rejects_the_submission() {
+        let agents = TestClient::start();
+        let agent = agents.create_with(model("openai", "gpt-5", None)).await;
+        let submission = Submission::text("hello");
+        let turn = agent.submit(submission.clone()).await.unwrap();
+        let Command::New { .. } = agents.next().await else {
+            panic!("expected a create request");
+        };
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("one"),
+                options: vec![select("model", "gpt-5", &["gpt-5"])],
+            }))
+            .await;
+        let TurnOutcome::Rejected(rejection) = turn_result(turn).await else {
+            panic!("a missing provider option must reject the submission");
+        };
+        assert_eq!(rejection.submission, submission);
+        assert!(rejection.error.message().contains("provider"));
+        assert_eq!(agent.snapshot().rejection(), Some(&rejection));
+        assert!(
+            agent.submit(Submission::text("again")).await.is_err(),
+            "later prompts are refused rather than run on another provider"
+        );
+        assert!(agents.commands().try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn the_model_is_applied_before_the_first_prompt() {
         let agents = TestClient::start();
         let agent = agents
@@ -1624,10 +1692,9 @@ mod tests {
             .await;
         agents.prompt(&agent, "hello").await;
 
-        let Command::New { provider, .. } = agents.next().await else {
+        let Command::New { .. } = agents.next().await else {
             panic!("expected a create request");
         };
-        assert_eq!(provider.as_deref(), Some("openai"));
 
         agents
             .feed(BackendEvent::Session(SessionEvent::Created {

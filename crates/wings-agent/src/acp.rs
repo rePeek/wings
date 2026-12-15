@@ -84,16 +84,6 @@ fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     config
 }
 
-pub(crate) fn session_meta(provider: Option<&str>) -> Option<Meta> {
-    let provider = provider?;
-    let mut meta = Meta::new();
-    meta.insert(
-        "provider".to_owned(),
-        serde_json::Value::String(provider.to_owned()),
-    );
-    Some(meta)
-}
-
 pub(crate) struct Connection {
     to: ConnectionTo<Agent>,
     caps: Arc<AgentCapabilities>,
@@ -354,16 +344,6 @@ mod tests {
 #[cfg(test)]
 mod goose_tests {
     use super::*;
-
-    #[test]
-    fn a_new_session_names_its_provider_in_meta() {
-        assert!(
-            session_meta(None).is_none(),
-            "no provider means Goose decides"
-        );
-        let meta = session_meta(Some("openai")).expect("meta");
-        assert_eq!(meta.get("provider"), Some(&serde_json::json!("openai")));
-    }
 
     #[test]
     fn the_agent_is_the_goose_acp_subcommand() {

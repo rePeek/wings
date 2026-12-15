@@ -63,7 +63,6 @@ type Answers = Arc<Mutex<HashMap<Kind, VecDeque<oneshot::Sender<Reply>>>>>;
 pub enum Command {
     New {
         working_dir: PathBuf,
-        provider: Option<String>,
     },
     List,
     ListPage(DomainSessionQuery),
@@ -574,16 +573,13 @@ async fn serve(
         )
         .on_receive_request(
             async move |request: NewSessionRequest, responder, cx| {
-                let provider = request
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("provider"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_owned);
+                assert!(
+                    request.meta.is_none(),
+                    "session/new must not carry custom meta"
+                );
                 let reply = slot(&new_answers, Kind::New);
                 let _ = new_calls.try_send(Command::New {
                     working_dir: request.cwd,
-                    provider,
                 });
                 cx.spawn(async move {
                     match reply.await {

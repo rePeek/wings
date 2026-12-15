@@ -1052,7 +1052,7 @@ impl AgentRuntime {
             return Err(AgentError::new("the connection is gone").into());
         }
         match request {
-            Request::CreateSession { provider } => {
+            Request::CreateSession => {
                 if self
                     .loading
                     .values()
@@ -1060,8 +1060,7 @@ impl AgentRuntime {
                 {
                     return Err(AgentError::new("the agent is starting a session").into());
                 }
-                let request = NewSessionRequest::new(self.working_dir.clone())
-                    .meta(crate::acp::session_meta(provider.as_deref()));
+                let request = NewSessionRequest::new(self.working_dir.clone());
                 Self::register_response_callback::<NewSessionResponse>(
                     Some(to.send_request(request)),
                     mail.clone(),
