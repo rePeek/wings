@@ -40,6 +40,8 @@ wings/
 
 `screen` 不说 ACP，`wings-agent` 既不导入 Wings 也不导入 GPUI；`chat` 持有 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent、provider 或权限，并在应用退出时停掉运行时。
 
+`wings-agent` 内部每个类型的结构与调用关系见 [`crates/wings-agent/README.md`](../crates/wings-agent/README.md)。
+
 ## 使用 agent
 
 这一节完全不涉及 GPUI。程序启动一个 client，拿到一个 `ModelConfig`——来自 provider 目录、来自 `model.json`，或者来自用户的选择——然后要一个 agent：
