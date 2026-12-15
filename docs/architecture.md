@@ -25,7 +25,7 @@ wings/
 
 - `crates/wings-agent/src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置、Goose 的 `_goose/unstable/*` provider 扩展，以及权限请求类型。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
 - `crates/wings-agent/src/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。第一次有东西需要 agent 时打开连接，断开后重新打开；请求由 actor 发出，结果回来时带着它所属的 agent 或会话标记，所以协议自己的 request id 从不离开连接。
-- `crates/wings-agent/src/agent.rs`：`Agent`，一个可克隆、自身不持有状态的句柄，以及由运行时拥有的 `AgentState`。agent 在 Goose 还没有为它创建会话时就已经存在（`Ready`），持有创建它时的 `ModelConfig`，保存已接受但尚未投递的 prompt，并在需要发 prompt 时创建或恢复自己的会话。它会在第一条 prompt 之前把模型应用到新会话，并报告无法应用的模型，而不是换一个模型继续跑。调用方读 `snapshot()` / `status()`，跟随 `subscribe()`。
+- `crates/wings-agent/src/agent.rs`：`Agent`，一个可克隆、自身不持有状态的句柄，以及由运行时拥有的 `AgentState`。agent 在 Goose 还没有为它创建会话时就已经存在（`Ready`），持有创建它时的 `ModelConfig`，保存已接受但尚未投递的 prompt，并在需要发 prompt 时创建或恢复自己的会话。它会在第一条 prompt 之前把模型应用到新会话，并报告无法应用的模型，而不是换一个模型继续跑。调用方读 `snapshot()` / `transcript()` / `current()`，或跟随 `watch()`。
 - `crates/wings-agent/src/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是 provider 与 agent 之间唯一共享的值；应用把自己的默认值存在哪里，是那个应用自己的事。
 - `crates/wings-agent/src/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`。两者都用领域类型 `Content`，所以调用方可以发送摘录、图片或资源，而不需要第二套多模态格式。
 - `crates/wings-agent/src/transcript.rs`：transcript，以及它对外公开的唯一类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc` 交出，所以一段回答无论正文、推理和工具调用如何交错，都是一条消息，读取只需一次引用计数。它本身保持私有：调用方读消息，永远不碰写入端。
@@ -36,7 +36,7 @@ wings/
 - `src/config.rs`：Wings 自己的设置，只有外观。文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），文件读不出来时回落到默认值，而不是启动失败。
 - `src/keys.rs`、`src/theme.rs`：action 的定义与绑定；初始排版和浅色/深色切换。
 - `src/chat/mod.rs`：`Chat`，聊天的业务对象。它持有一个 `Agent`、该 agent 快照的一份副本、新会话的起始模型，以及屏幕要应用的草稿效果。它不拥有 transcript，也不拥有会话生命周期。
-- `src/screen/`：`main.rs`（`MainScreen`：窗口与浮层）、`chat.rs`（`ChatScreen`：虚拟化 transcript 加输入区）、`message.rs`（`MessageView`，逐块折叠）、`permission.rs`、`picker.rs`（`SessionPicker`：已存会话与 New session），以及 `settings/`（`SettingsScreen`，含 Models 与 Appearance 页）。
+- `src/screen/`：`main.rs`（`MainScreen`：窗口与浮层）、`chat.rs`（`ChatScreen`：虚拟化 transcript 加输入区）、`message.rs`（`MessageView`，逐块折叠）、`permission.rs`、`picker.rs`（`SessionPicker`：分页的已存会话与 New session），以及 `settings/`（`SettingsScreen`，含 Models 与 Appearance 页）。
 
 `screen` 不说 ACP，`wings-agent` 既不导入 Wings 也不导入 GPUI；`chat` 持有 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent、provider 或权限，并在应用退出时停掉运行时。
 
@@ -79,11 +79,29 @@ provider 目录和 `Agent` 从不互相持有：provider 条目产出一个 `Mod
 
 ### 调用方读到什么
 
-调用方读 `snapshot()` 得到状态，或者 await `watch()`。快照在描述它的事件*之前*发布，所以对事件作出反应的订阅者已经能看到该事件对应的状态。
+一次状态变化只发布一个 `AgentUpdate`，它同时带着最新的完整状态和这次发生了什么：
 
-`subscribe()` 是变更通知：`TranscriptChanged` 指明变化的那一条消息，`StatusChanged` 报告新状态，`TurnFinished(TurnOutcome)` 报告终态。这条流可能丢事件——落后的订阅者会收到 `AgentEvent::Resync` 并重新读快照。`rejection()` 与 `rejections()` 支持草稿恢复，`completed_turns()` 与 `outcome()` 描述最近一次结算。
+```rust
+pub struct AgentUpdate {
+    pub revision: u64,
+    pub agent: Arc<AgentSnapshot>,
+    pub transcript: Arc<TranscriptSnapshot>,
+    pub changes: AgentChanges,   // state_changed + transcript 变更列表
+}
+```
 
-`submit()` 接受提交时返回 `Turn`。它的 `result()` 不依赖快照，也不依赖事件流。`Rejected` 携带原始提交，表示其 prompt 确定没有发出。`Interrupted` 表示执行结果未知，调用方不应自动重试。`Completed(StopReason)` 保留后端的 ACP 原因，并不代表业务成功：拒绝和协议限制与 `EndTurn` 是不同的。`Cancelled` 对应 ACP 的取消原因。快照是 agent 当前的视图，不是某个 turn 独占的输出。
+`snapshot()` 只读 Agent 状态，`transcript()` 只读对话，`current()` 一次拿到完整的
+两者，`watch()` 持续监听。状态没变时 `agent` 复用上一次的 `Arc`，对话没变时
+`transcript` 同理，所以一次流式 chunk 不会重建运行状态。
+
+`watch` 只保留最新值，不保留历史版本：读取方记录 `last_revision`，`follows()`
+为真时应用 `changes`，否则直接用 `transcript` 重建。`changes` 是增量渲染提示，不是
+必达的事件日志。
+
+`rejection()` 与 `rejections()` 支持草稿恢复，`completed_turns()` 与 `outcome()`
+描述最近一次结算。
+
+`submit()` 接受提交时返回 `Turn`。它的 `result()` 不依赖快照，也不依赖更新流。
 
 ### 释放、关闭、删除
 
@@ -96,7 +114,7 @@ provider 目录和 `Agent` 从不互相持有：provider 条目产出一个 `Mod
 
 - `main` 在任何一帧绘制之前创建窗口要用的那个 agent，并交给 `MainScreen`；没有任何屏幕阻塞绘制线程。权限答复是异步进行的；快照变化时弹窗关闭。
 - `src/follow.rs` 在 `cx.background_spawn` 里等待运行时的通道，因为 GPUI 要求窗口任务的唤醒发生在窗口线程上。
-- `Chat` 保留 agent 快照的一份副本并转发 transcript 变更，所以 `ChatScreen` 只碰发生变化的那一条消息：追加的消息构建一个视图，更新的消息重绘并重新测量自己。`Resync` 会让屏幕重新整体读取。没有东西按帧复制 transcript——`Chat` 交出的就是 agent 发布的那个 `Arc`。
+- `Chat` 只订阅一个 `AgentUpdate` 流，并保留最新的那份更新：状态、对话、变更提示在同一次 GPUI 更新里替换完毕。`ChatScreen` 只碰发生变化的那一条消息：追加的消息构建一个视图，更新的消息重绘并重新测量自己。`revision` 不连续时 `Chat` 发一次 `Reset`，让屏幕整体重建。没有东西按帧复制 transcript——交出的就是 agent 发布的那个 `Arc`。
 
 ## 界面
 
@@ -106,7 +124,7 @@ provider 目录和 `Agent` 从不互相持有：provider 条目产出一个 `Mod
 
 输入框上方是 agent 报告的会话选项——模型、思考强度，以及其他任何东西——每项一个控件，agent 不提供时就不显示。选择永远不会被乐观地应用：agent 的回答或它的更新通知会替换列表。这些选项来自 `session/new`、`session/load` 的响应以及之后的更新，所以会话不会在 agent 开口之前一片空白。过渡状态显示在旁边——turn 运行时是 `Generating…`，失败则是输入框上方的一行短文字，而不是全局横幅。一旦读者向上滚动，尾部跟随立即暂停，所以流式输出不会把正在读的段落拽走；回到底部则恢复跟随。
 
-有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器列出 Goose 在单个响应里报告的会话，并按标题或 id 过滤；agent 的 cursor 被忽略，所以会分页历史的后端只会显示第一页。
+有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器通过 `list_sessions_page()` 逐页取会话，按标题或 id 过滤，并在后端给出 cursor 时提供 Load more。
 
 按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。
 

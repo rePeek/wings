@@ -26,7 +26,7 @@ provider、凭据以及它们报告的模型列表都归 Goose。Wings 只保留
 
 ## 已实现的基线
 
-初始化、新建会话、prompt、取消、文本与推理流、工具卡片、通过弹窗批准/拒绝权限、通过 `session/list` 列出会话（如果后端声明支持）、从选择器按会话 ID 加载，以及输入区里的会话配置项（模型、思考强度）。执行 prompt 期间不会阻塞接收 Cancel 或权限选择；被拒绝的命令会报错，但不会断开连接。
+初始化、新建会话、prompt、取消、文本与推理流、工具卡片、通过弹窗批准/拒绝权限、通过分页的 `session/list` 列出会话（如果后端声明支持）、从选择器按会话 ID 加载，以及输入区里的会话配置项（模型、思考强度）。执行 prompt 期间不会阻塞接收 Cancel 或权限选择；被拒绝的命令会报错，但不会断开连接。
 
 关闭时要求 agent 取消正在运行的 turn、断开连接，并把等待上限压在两秒，避免残留任务挂住窗口；子进程随连接一起清理。
 
@@ -52,7 +52,7 @@ cargo test -- --ignored --nocapture
 
 agent 做的事情都在 `crates/wings-agent` 里，它不依赖 GPUI：ACP 连接、client actor、各个 agent、provider 目录、权限队列和 transcript。Wings 依赖它，反过来不成立，这由 Cargo 强制。
 
-v1 的公共 API 有两个服务句柄：`AgentClient` 负责运行时、provider 操作和会话查询；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 的更新来自 `client.watch_providers()`。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。
+v1 的公共 API 有两个服务句柄：`AgentClient` 负责运行时、provider 操作和会话查询；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 的更新来自 `client.watch_providers()`。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为一个带 revision 的 `AgentUpdate`（`agent.watch()`），它同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
 
 同一个 crate 可以脱离窗口使用：
 

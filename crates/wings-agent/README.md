@@ -26,9 +26,10 @@ Wings 的 agent 能力层：一个不依赖 GPUI、不依赖应用数据目录�
 
 ```
 应用线程（GUI / main）
-  AgentClient ──ask(mailbox)──┐            snapshot(): watch 同步读
-  Agent      ──ask(mailbox)──┤            watch()    : 订阅快照
-                             │            subscribe(): 订阅事件
+  AgentClient ──ask(mailbox)──>            current()   : 读最新一次更新
+  Agent      ──ask(mailbox)──>            snapshot()  : 读 Agent 状态
+                             │            transcript(): 读对话快照
+                             │            watch()     : 订阅 Arc<AgentUpdate>
                              ▼
 wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
   runtime.block_on(AgentRuntime::run(mailbox))
@@ -38,7 +39,7 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
       closed(connection)             // 传输关闭
     }
     AgentRuntime { agents, sessions, loading, dirs, connection, ... }
-      publish() → snapshot(watch) + events(broadcast) + settlement(oneshot)
+      publish() → updates(watch<Arc<AgentUpdate>>) + settlement(oneshot)
                              │
                              ▼
   ConnectionTo<Agent> ── stdio ──→ goose acp
@@ -54,7 +55,7 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 | 类型 | 结构 | 说明 |
 | --- | --- | --- |
 | `AgentClient` | `inner: Arc<ClientInner>` | 可克隆。`ClientInner` 持 `commands`、`closed`、`providers`、`events`、runtime handle、线程句柄。`Drop` 时发一次 `Shutdown`。 |
-| `Agent` | `id`、`snapshot: watch::Receiver`、`events: broadcast::Sender`、`_lifetime: Arc<Lifetime>` | 可克隆、无自有状态。读快照是同步的；写操作转成 `ClientCommand`。最后一个句柄被丢弃时 `Lifetime::drop` 发 `Release`。 |
+| `Agent` | `id`、`updates: watch::Receiver<Arc<AgentUpdate>>`、`_lifetime: Arc<Lifetime>` | 可克隆。`current()` 返回最新一次发布的完整更新，`snapshot()` / `transcript()` 各取一半；写操作转成 `ClientCommand`。最后一个句柄被丢弃时 `Lifetime::drop` 发 `Release`。 |
 | `Turn` | `id`、`outcome: oneshot::Receiver<TurnOutcome>`、`_lifetime: Arc<Lifetime>` | 单次消费。`result()` 只等结算，不读快照、不订阅事件。丢弃 `Turn` 不会取消 turn。 |
 
 `AgentClient` 的公开面：`start` / `start_with`、`block_on`、provider 相关
@@ -63,8 +64,9 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 `subscribe`、`create`、`open`、`list_sessions`、`list_sessions_page`、
 `capabilities`、`list_available_commands`、`shutdown`。
 
-`Agent` 的公开面：`id`、`snapshot`、`status`、`session_id`、`watch`、`subscribe`、
-`submit`、`cancel`、`close`、`set_config_choice`、`show_error`、`resolve_permission`。
+`Agent` 的公开面：`id`、`current`、`snapshot`、`transcript`、`status`、`session_id`、
+`watch`、`submit`、`cancel`、`close`、`set_config_choice`、`show_error`、
+`resolve_permission`。
 
 ### 2.2 状态与快照
 
@@ -78,13 +80,6 @@ pub enum AgentStatus {
     Executing,    // turn 正在跑
     Cancelling,   // 已请求取消，等确认
     Disconnected, // 传输断了，会话 id 仍然保留
-}
-
-pub enum AgentEvent {
-    TranscriptChanged(TranscriptChange),
-    StatusChanged(AgentStatus),
-    TurnFinished(TurnOutcome),
-    Resync,                      // 订阅者落后，重读快照
 }
 
 pub enum TurnOutcome {
@@ -109,7 +104,6 @@ pub struct SubmissionRejection { pub submission: Submission, pub error: AgentErr
 | `model` | `model()` | 后端报告的 provider/model/effort |
 | `status` | `status()` | 状态机 |
 | `session_id` | `session_id()` | `bind` / `restore` |
-| `transcript` | `messages()` / `message(ix)` | `Arc<Vec<Message>>`，共享不复制 |
 | `config_options` | `config_options()` | `Arc<Vec<ConfigOption>>` |
 | `available_commands` | `available_commands()` | `Arc<Vec<Command>>` |
 | `capabilities` | `capabilities()` | initialize 时写入 |
@@ -118,8 +112,27 @@ pub struct SubmissionRejection { pub submission: Submission, pub error: AgentErr
 | `rejection` / `rejections` | 同名 | 供草稿恢复，配合计数去重 |
 | `completed_turns` / `outcome` | 同名 | 最近一次结算 |
 
-`AgentEventReceiver` 包一层 `broadcast::Receiver`，把 `Lagged` 翻译成
-`AgentEvent::Resync` 而不是错误。
+对话内容不在这里，而在 `TranscriptSnapshot`（见 2.6）。一次发布把两者包成
+`AgentUpdate`（`src/update.rs`）：
+
+```rust
+pub struct AgentUpdate {
+    pub revision: u64,                    // 每次发布 +1
+    pub agent: Arc<AgentSnapshot>,
+    pub transcript: Arc<TranscriptSnapshot>,
+    pub changes: AgentChanges,
+}
+
+pub struct AgentChanges {
+    pub state_changed: bool,
+    pub transcript: Vec<TranscriptChange>,
+}
+```
+
+只有 `state_changed` 为真时才会重建 `AgentSnapshot`，只有 `changes.transcript`
+非空时才会重建 `TranscriptSnapshot`；另一半直接复用上一次的 `Arc`。`revision`
+不保证连续：`watch` 只留最新值，接收方用 `update.follows(previous)` 判断是否
+中间有版本被合并。
 
 ### 2.3 标识
 
@@ -177,9 +190,17 @@ pub struct ToolCall { pub tool_call_id, pub title, pub name, pub kind: ToolKind,
 pub enum TranscriptChange { Appended { index }, Updated { index }, Reset }
 ```
 
-`Transcript` 本身是 `pub(crate)`：它持有 `Vec<Message>`，以 `Arc` 交出读视图，
-内部把流式 chunk 合并进最后一条消息的最后一个块。`MessageId` 在重建时分配，
-所以只用于渲染身份。
+`Transcript` 本身是 `pub(crate)`：它持有 `Arc<Vec<Message>>`（写时复制），内部把
+流式 chunk 合并进最后一条消息的最后一个块，`shared()` 把同一个 `Arc` 交给快照。
+
+对外的读模型是 `TranscriptSnapshot`：
+
+```rust
+pub struct TranscriptSnapshot { revision: u64, messages: Arc<Vec<Message>> }
+```
+
+它只有读方法（`revision`、`messages`、`message`、`len`、`is_empty`）。`MessageId`
+在重建时分配，所以只用于渲染身份。
 
 ### 2.7 Provider
 
@@ -211,11 +232,11 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 | 类型 | 结构 / 形态 | 由谁持有 |
 | --- | --- | --- |
 | `AgentState` | `id`、`requested`/`model`、`session_id`、`transcript`、`status`、`active_turn`、`pending_config`、`pending_config_choice`、`config_options`、`available_commands`、`capabilities`、`permission`、`error`、`model_refused`、`rejection`、`rejections`、`completed_turns`、`outcome` | `AgentEntry` |
-| `AgentEntry` | `state` + `snapshot: watch::Sender` + `events: broadcast::Sender` + `lifetime: Weak<Lifetime>` | `AgentRuntime::agents` |
+| `AgentEntry` | `state` + `updates: watch::Sender<Arc<AgentUpdate>>` + `lifetime: Weak<Lifetime>` | `AgentRuntime::agents` |
 | `ActiveTurn` | `id`、`result: oneshot::Sender<TurnOutcome>`、`unsent: Option<Submission>` | `AgentState` |
 | `TurnReceipt` | `id`、`outcome: oneshot::Receiver` | 返回给调用方后变成 `Turn` |
 | `Request` | `CreateSession{provider}` / `LoadSession{session}` / `Prompt{session,turn,content}` / `SetConfigOption{session,config_id,value}` / `Cancel{session}` | `Transition` |
-| `Transition` | `events: Vec<AgentEvent>`、`request: Option<Request>`（至多一个）、`settlement: Option<(oneshot::Sender, TurnOutcome)>` | `AgentState` 产出，`AgentRuntime` 消费 |
+| `Transition` | `changes: AgentChanges`、`request: Option<Request>`（至多一个）、`settlement: Option<(oneshot::Sender, TurnOutcome)>` | `AgentState` 产出，`AgentRuntime` 消费 |
 | `Step` | `id`、`value`、`required` | 配置事务的一步 |
 | `Lifetime` | `id`、`commands` | `Agent` / `Turn` 共享；`Drop` 发 `Release` |
 | `AgentRuntime` | 连接与身份：`connect`、`working_dir`、`commands`、`next_agent`、`mail`、`inbox`、`connection`、`isolated_connection`；索引：`agents`、`sessions`、`loading`、`dirs`、`early_commands`、`creating`；发布：`providers`、`queue`、`events` | 线程内独占 |
@@ -270,7 +291,7 @@ AgentClient::create(model)
        ├─ commands.send(..).await
        ├─ AgentRuntime::handle_command
        │    ├─ next_agent()
-       │    ├─ AgentEntry::new(id, model, commands)   // status = Ready
+       │    ├─ AgentEntry::new(id, model, commands)   // status = Ready，revision = 0
        │    └─ reply.send(Ok(handle))
        └─ answer.await → Agent
 ```
@@ -335,7 +356,7 @@ PromptResponse → Outcome::TurnFinished → AgentState::finish
        └─ settlement = Some((active.result, outcome))   // publish 时 send
 ```
 
-`Turn` 在 ② 就交给了调用方，结果在 ⑥ 之后才产生；中间的进度完全依赖快照与事件。
+`Turn` 在 ② 就交给了调用方，结果在 ⑥ 之后才产生；中间的进度完全依赖 `AgentUpdate`。
 
 失败分支：
 
@@ -362,7 +383,8 @@ initialize 注册的处理函数（acp.rs）
   └─ 响应                   → Mail::Outcome
 ```
 
-所有通知只改内存并发布，不会在处理器里 await 任何东西。
+所有通知只改内存并发布，不会在处理器里 await 任何东西。发布就是一个
+`watch.send_replace(Arc<AgentUpdate>)`：先到的事件不会被后来的状态"追上"。
 
 ### 3.5 取消
 
@@ -434,21 +456,43 @@ AgentClient::refresh_providers / sign_in / save_provider / remove_provider / set
 Agent::close → ClientCommand::CloseSession → AgentState::unbind
   ├─ 要求 status 可复用（Ready / Idle / Disconnected）
   ├─ 清 session_id / transcript / config_options / available_commands
-  ├─ model = requested；status(Ready)；TranscriptChanged(Reset)
+  ├─ model = requested；status(Ready)；changes.transcript = [Reset]
   └─ close_session(session)
 ```
 
 `AgentClient::shutdown`：发 `ClientCommand::Shutdown` → actor 结算并关连接 →
 runtime `shutdown_timeout(2s)` → join 线程。
 
+### 3.10 读取方如何消费更新
+
+`watch` 只保留最新值，不保留每个历史版本，所以读取方要自己记录
+`last_revision`：
+
+```
+loop {
+    watch.changed().await;
+    let update = watch.borrow_and_update().clone();
+    if update.follows(last) {
+        apply(update.changes.transcript);   // 逐条增量
+    } else {
+        rebuild(update.transcript);        // 中间的版本被合并了
+    }
+    last = update.revision;
+}
+```
+
+不要依赖 `changes` 必达：它只是增量渲染提示。真正要可靠送达的结果走
+`Turn::result()` 的 `oneshot`，草稿恢复走快照里的 `rejection` 与 `rejections`
+计数。
+
 ## 4. 不变式清单
 
 读代码时用来判断"这里能不能这样做"：
 
-1. **状态只在一个线程上修改**。外部只读 `watch` 快照，写操作一律经 mailbox。
+1. **状态只在一个线程上修改**。外部只读 `watch<Arc<AgentUpdate>>`，写操作一律经 mailbox.
 2. **一个 `Transition` 至多一个 `Request`**。这是 actor 循环能是循环、而不是队列的
    原因，也是派发天然串行的保证。
-3. **`publish` 顺序固定**：快照 → 事件 → 结算。看到事件的订阅者一定看到对应状态。
+3. **一次发布只发一个 `AgentUpdate`**：状态、对话、变更提示、结算在同一个不可分割的值里。没有"事件先到、状态还没到"的窗口。
 4. **请求在运行时任务上提交**，只有"等答案"发生在别处；否则 cancel 可能越过 prompt。
 5. **每条连接一条通道，通道即代际**。连接被替换，旧通道关闭，迟到的结果无法影响
    新连接正在构建的状态。
@@ -463,10 +507,11 @@ runtime `shutdown_timeout(2s)` → join 线程。
 | --- | --- | --- |
 | `src/lib.rs` | 35 | 导出面，即 v1 契约 |
 | `src/agent.rs` | 2900 | 前半：领域类型 + `AgentState` + `AgentEntry`；后半：测试模块 |
+| `src/update.rs` | 50 | `AgentUpdate` 与 `AgentChanges` |
 | `src/client.rs` | 1650 | `AgentClient`、`ClientCommand`、`AgentRuntime`；尾部：测试 |
 | `src/acp.rs` | 670 | `Connection`、权限请求、provider 扩展、initialize 处理函数 |
 | `src/provider.rs` | 630 | provider 目录、快照、动作 |
-| `src/transcript.rs` | 550 | transcript 合并逻辑 |
+| `src/transcript.rs` | 580 | transcript 合并逻辑 + `TranscriptSnapshot` |
 | `src/session.rs` | 300 | 会话/能力/配置/命令的领域类型与转换 |
 | `src/content.rs` | 150 | 内容类型与转换 |
 | `src/permission.rs` | 115 | 权限队列 |
@@ -476,4 +521,4 @@ runtime `shutdown_timeout(2s)` → join 线程。
 
 阅读顺序建议：`lib.rs` → `agent.rs` 的前 430 行 → `client.rs` 的 `ClientCommand`
 与 `run` → `AgentState` → `apply_transition` / `dispatch_request` / `on_outcome`
-→ 测试夹具。
+→ `update.rs` 与 `AgentEntry::publish` → 测试夹具。
