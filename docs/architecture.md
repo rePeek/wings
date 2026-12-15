@@ -1,100 +1,48 @@
-# Wings architecture
+# Wings 架构
 
-Wings is one Rust 2024 package and one window: a quiet ACP client for reading
-and continuing agent conversations. The external Goose process owns the agent
-loop, providers, tools, context and session persistence; Wings owns the window,
-its interaction state and the presentation of the conversation. GPUI Kit 0.12
-supplies the UI, the official ACP SDK 2.2.0 supplies the protocol. No Rig, Bevy
-ECS, web runtime or custom runtime layer is involved.
+Wings 是一个 Rust 2024 的包、一个窗口：一个安静的 ACP 客户端，用来阅读和继续 agent 对话。外部的 Goose 进程负责 agent 循环、provider、工具、上下文和会话持久化；Wings 负责窗口、它的交互状态，以及对话的呈现方式。GPUI Kit 0.12 提供 UI，官方 ACP SDK 2.2.0 提供协议。没有 Rig，没有 Bevy ECS，没有 Web 运行时，也没有自研的运行时层。
 
-## Workspace
+## 工作区
 
 ```
 wings/
-├── Cargo.toml            the application
-├── crates/wings-agent/   the agent capability, with no UI dependency
-└── src/                  windows, chat, settings
+├── Cargo.toml            应用
+├── crates/wings-agent/   agent 能力，不依赖 UI
+└── src/                  窗口、聊天、设置
 ```
 
-`wings-agent` does not depend on GPUI, on the window, or on Wings' data
-directory. The application depends on it, not the other way around. That boundary
-is enforced by Cargo, so an accidental `use gpui_kit` in the agent crate is a
-compile error rather than a review question.
+`wings-agent` 不依赖 GPUI、不依赖窗口、也不依赖 Wings 的数据目录。是应用依赖它，而不是反过来。这条边界由 Cargo 强制执行，所以在 agent crate 里误写 `use gpui_kit` 是编译错误，而不是评审时才会发现的问题。
 
-## Layers
+## 分层
 
-| Layer | Owns | Must not own |
+| 层 | 拥有 | 不得拥有 |
 | --- | --- | --- |
-| `wings-agent` (`crates/`) | The ACP connection, the client, agents, transcripts, permissions, providers, the model value | UI, windows, an application's data directory |
-| `src/follow.rs` | Waiting for the agent runtime off the window thread | Agent state |
-| `src/config.rs`, `keys.rs`, `theme.rs` | Settings, actions, typography, `model.json` | Agent or chat logic |
-| `src/chat/` | Which agent to show, the model a new conversation starts on, drafts | ACP calls, layout |
-| `src/screen/` | Drawing, user input | Connections, agent lifecycle |
+| `wings-agent`（`crates/`） | ACP 连接、client、各个 agent、transcript、权限、provider、模型值 | UI、窗口、应用的数据目录 |
+| `src/follow.rs` | 在窗口线程之外等待 agent 运行时 | agent 状态 |
+| `src/config.rs`、`keys.rs`、`theme.rs` | 设置、action、排版 | agent 或聊天逻辑 |
+| `src/chat/` | 显示哪个 agent、新会话的起始模型、草稿 | ACP 调用、布局 |
+| `src/screen/` | 绘制、用户输入 | 连接、agent 生命周期 |
 
-- `crates/wings-agent/src/acp.rs`: everything ACP. One live `Connection` — the
-  SDK's `ConnectionTo<Agent>` plus the task that owns `goose acp` — the launch
-  configuration, Goose's `_goose/unstable/*` provider extensions and the
-  permission request type. The runtime sends requests through the connection
-  directly; there is no second command loop between them. Nothing above this
-  module names a protocol method.
-- `crates/wings-agent/src/client.rs`: `AgentClient`, the service an application
-  starts once, and the actor behind it. It owns one thread, one Tokio runtime and
-  one command channel: the business one. The connection is opened the first time
-  something needs the agent and re-opened after a drop; requests are issued from
-  the actor and their results come back tagged with the agent or session they
-  belong to, so the protocol's own request ids never leave the connection.
-- `crates/wings-agent/src/agent.rs`: `Agent`, a cloneable handle with no state of
-  its own, and `AgentState`, owned by the runtime. An agent exists before Goose
-  has a session for it (`Ready`), holds the `ModelConfig` it was created with,
-  keeps the prompt it has accepted but not delivered, and creates or resumes its
-  own session when asked to prompt. It applies its model to a new session before
-  the first prompt, and reports a model it could not apply instead of running on
-  another one. Callers read `snapshot()` / `status()` and follow `subscribe()`.
-- `crates/wings-agent/src/model.rs`: `ModelConfig` — a provider id, a model id and
-  an optional thinking effort. It is the one value a provider and an agent share;
-  where an application stores its default is that application's business.
-- `crates/wings-agent/src/prompt.rs`: `Prompt`, what a business asks for. Content
-  blocks are the ACP ones, so a viewer can send an excerpt, an image or a resource
-  without a second multimodal format.
-- `crates/wings-agent/src/transcript.rs`: the transcript, and the one type of
-  it that is public — a `Message`. `Transcript` merges streamed chunks into
-  messages of content blocks and hands them out as an `Arc`, so one answer is one
-  message however its prose, reasoning and tool calls interleave, and reading it
-  costs a refcount. It stays private: a caller reads messages, never the writer.
-- `crates/wings-agent/src/provider.rs`: the model catalog, defaults, sign-in and
-  API-key flows. `model_config()` and `default_model_config()` are the whole
-  connection between the catalog and an agent: they produce a value, and the
-  catalog stays unaware of how many agents exist.
-- `crates/wings-agent/src/permission.rs`: the internal approval queue. One
-  request is active at a time; the owning agent publishes it in its snapshot.
-- `src/model.rs`: reads `model.json` from Wings' data directory and turns it into
-  the crate's `ModelConfig`; a missing file means Goose decides.
-- `src/follow.rs`: waits on the agent runtime's channels from a background task,
-  because GPUI expects its own tasks to be woken on the window thread.
-- `src/config.rs`: Wings' own settings, appearance only. The file lives in the
-  platform data directory (`WINGS_DATA_DIR` overrides it), and an unreadable file
-  falls back to defaults instead of failing startup.
-- `src/keys.rs`, `src/theme.rs`: action definitions and bindings; starting
-  typography and light/dark switching.
-- `src/chat/mod.rs`: `Chat`, the chat business object. It holds an `Agent`, a copy
-  of its snapshot, the model a new conversation starts on, and the draft effects
-  its screen applies. It owns no transcript and no session lifecycle.
-- `src/screen/`: `main.rs` (`MainScreen`: window and overlays), `chat.rs`
-  (`ChatScreen`: virtualized transcript plus composer), `message.rs`
-  (`MessageView`, which folds each block on its own), `permission.rs`,
-  `picker.rs` (`SessionPicker`: stored sessions and New session) and `settings/`
-  (`SettingsScreen` with its Models and Appearance pages).
+- `crates/wings-agent/src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置、Goose 的 `_goose/unstable/*` provider 扩展，以及权限请求类型。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
+- `crates/wings-agent/src/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。第一次有东西需要 agent 时打开连接，断开后重新打开；请求由 actor 发出，结果回来时带着它所属的 agent 或会话标记，所以协议自己的 request id 从不离开连接。
+- `crates/wings-agent/src/agent.rs`：`Agent`，一个可克隆、自身不持有状态的句柄，以及由运行时拥有的 `AgentState`。agent 在 Goose 还没有为它创建会话时就已经存在（`Ready`），持有创建它时的 `ModelConfig`，保存已接受但尚未投递的 prompt，并在需要发 prompt 时创建或恢复自己的会话。它会在第一条 prompt 之前把模型应用到新会话，并报告无法应用的模型，而不是换一个模型继续跑。调用方读 `snapshot()` / `status()`，跟随 `subscribe()`。
+- `crates/wings-agent/src/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是 provider 与 agent 之间唯一共享的值；应用把自己的默认值存在哪里，是那个应用自己的事。
+- `crates/wings-agent/src/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`。两者都用领域类型 `Content`，所以调用方可以发送摘录、图片或资源，而不需要第二套多模态格式。
+- `crates/wings-agent/src/transcript.rs`：transcript，以及它对外公开的唯一类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc` 交出，所以一段回答无论正文、推理和工具调用如何交错，都是一条消息，读取只需一次引用计数。它本身保持私有：调用方读消息，永远不碰写入端。
+- `crates/wings-agent/src/provider.rs`：模型目录、默认值、登录和 API key 流程。`model_config()` 与 `default_model_config()` 是目录与 agent 之间的全部连接：它们产出一个值，而目录不知道存在多少个 agent。
+- `crates/wings-agent/src/permission.rs`：内部审批队列。同一时刻只有一个请求是活动的；拥有它的 agent 在快照里发布它。
+- `src/model.rs`：从 Wings 的数据目录读 `model.json`，转成 crate 的 `ModelConfig`；文件不存在表示让 Goose 决定。
+- `src/follow.rs`：在后台任务里等待 agent 运行时的通道，因为 GPUI 要求唤醒发生在窗口线程上。
+- `src/config.rs`：Wings 自己的设置，只有外观。文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），文件读不出来时回落到默认值，而不是启动失败。
+- `src/keys.rs`、`src/theme.rs`：action 的定义与绑定；初始排版和浅色/深色切换。
+- `src/chat/mod.rs`：`Chat`，聊天的业务对象。它持有一个 `Agent`、该 agent 快照的一份副本、新会话的起始模型，以及屏幕要应用的草稿效果。它不拥有 transcript，也不拥有会话生命周期。
+- `src/screen/`：`main.rs`（`MainScreen`：窗口与浮层）、`chat.rs`（`ChatScreen`：虚拟化 transcript 加输入区）、`message.rs`（`MessageView`，逐块折叠）、`permission.rs`、`picker.rs`（`SessionPicker`：已存会话与 New session），以及 `settings/`（`SettingsScreen`，含 Models 与 Appearance 页）。
 
-`screen` does not speak ACP, and `wings-agent` imports neither Wings nor GPUI;
-`chat` holds an `Agent` and never draws. `MainScreen` decides which overlays are
-open and nothing about the protocol: the client is started by `main`, routes every
-backend event to the agent, provider or permission it belongs to, and stops the
-runtime when the application quits.
-## Using an agent
+`screen` 不说 ACP，`wings-agent` 既不导入 Wings 也不导入 GPUI；`chat` 持有 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent、provider 或权限，并在应用退出时停掉运行时。
 
-Nothing in this section touches GPUI. A program starts one client, takes a
-`ModelConfig` — from the provider catalog, from `model.json`, or from a choice
-the person made — and asks for an agent:
+## 使用 agent
+
+这一节完全不涉及 GPUI。程序启动一个 client，拿到一个 `ModelConfig`——来自 provider 目录、来自 `model.json`，或者来自用户的选择——然后要一个 agent：
 
 ```rust
 let client = AgentClient::start_with(Launch::default())?;
@@ -106,376 +54,157 @@ let outcome = turn.result().await?;
 client.shutdown().await?;
 ```
 
-`crates/wings-agent/examples/chat.rs` is exactly that program, and runs against a
-real Goose:
+`crates/wings-agent/examples/chat.rs` 就是这个程序，并且能对着真实的 Goose 跑：
 
 ```sh
 GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
     cargo run -p wings-agent --example chat -- "hello"
 ```
 
-`Providers` and `Agent` never hold each other: a provider entry produces a
-`ModelConfig`, an agent consumes one, and both use the same ACP connection. Two
-agents can run on two providers and models over one connection, each with its own
-session and context, and refreshing the catalog or changing a default affects
-neither of them. `default_model_config` reads what the catalog last reported;
-`load_default_model` asks Goose first when nothing has been read yet.
-
-### One session, one agent
-
-`client.open("session")` is the only way to show a stored session, and asking for
-the same one twice returns the same agent: at most one agent exists per session,
-and at most one `session/load` is in flight for it. A second caller joins the
-load that is already running instead of starting another.
-
-An agent that lost its connection goes back to `Loading` — not straight to
-`session/load` — so no caller sees an idle agent whose session is being reloaded,
-and a prompt waits for the session instead of being refused.
-
-### The model is a transaction
-
-A new session is asked for with the provider in `session/new`'s `_meta`, then the
-model and effort are chosen through the options Goose reports — `provider`,
-`model`, `thinking_effort`, in that order — and only then does the first prompt go
-out. A step counts as applied when the agent *reports* it, not when the request
-was accepted: after each `set_config_option` the reported options are compared
-with what was asked for. A model that cannot be applied is reported and the prompt
-comes back; later prompts are refused rather than run on a model nobody asked for.
-An effort the agent does not offer is skipped and reported, not fatal.
-
-The same transaction re-runs when a disconnected agent resumes its session, and a
-resumed *stored* session takes no model at all: it runs on what Goose saved. A
-choice the caller makes in the composer becomes what that agent wants from then
-on, so it is verified the same way.
-
-### What a caller reads
-
-A caller reads `snapshot()` for the state, or awaits `watch()`. The snapshot is
-published *before* the events that describe it, so a subscriber reacting to an
-event already sees the state it belongs to.
-
-`subscribe()` is the change notification: `TranscriptChanged` names the one
-message that changed, `StatusChanged` reports the new state, and
-`TurnFinished(TurnOutcome)` reports a terminal outcome. That stream may drop — a
-subscriber that falls behind receives `AgentEvent::Resync` and re-reads the
-snapshot. `rejection()` and `rejections()` support draft recovery, while
-`completed_turns()` and `outcome()` describe the most recent settlement.
-
-`submit()` returns a `Turn` when it accepts a submission. Its `result()` does not
-depend on the snapshot or event stream. `Rejected` carries the original
-submission and means its prompt was definitely not sent. `Interrupted` means
-the execution result is unknown; callers should not retry it automatically.
-`Completed(StopReason)` retains the backend's ACP reason and does not imply
-business success: refusal and protocol limits are distinct from `EndTurn`.
-`Cancelled` represents ACP's cancellation reason.
-The snapshot is the agent's current view, not output owned by a particular turn.
-
-### Release, close, delete
-
-The three are kept apart. **Release** happens once no `Agent` or `Turn` handle
-keeps the agent alive. The runtime frees it, drops its permission dialogs, and
-forgets its session binding. **Close** via `Agent::close()` unbinds a non-busy
-session and resets the local transcript without releasing the agent. Both paths
-can send best-effort `session/close` to a capable live backend. **Delete** removes
-stored history, which is Goose's file, not ours — the crate never does it.
-
-The runtime lives until `shutdown()` or until the last `AgentClient` is dropped.
-ACP initialization is bounded; shutdown drains already delivered responses
-without sending follow-up requests, settles remaining turns, and clears permissions.
-Without an execution timeout, a responsive transport with no terminal prompt
-response still requires backend-confirmed cancellation, disconnect, or shutdown.
-## GPUI on top
-
-The application bridges the two without letting either into the other:
-
-- `main` creates the one agent the window opens with, before any frame draws, and
-  hands it to `MainScreen`; no screen blocks the drawing thread. Answering a
-  permission runs asynchronously; the dialog closes when the snapshot changes.
-- `src/follow.rs` waits on the runtime's channels inside `cx.background_spawn`,
-  because GPUI expects a window's tasks to be woken on the window thread.
-- `Chat` keeps a copy of the agent snapshot and forwards transcript changes, so
-  `ChatScreen` touches the one message that changed: an appended message builds
-  one view, an updated one repaints and remeasures itself. A `Resync` resets the
-  screen to a full read. Nothing copies the transcript per frame — `Chat` hands
-  out the `Arc` the agent published.
-## Interface
-
-The window holds one viewer and nothing else: no menu bar, title chrome, status
-bar, footer or persistent navigation. A user turn gets a light surface; agent
-answers are laid out as a document. Reasoning and tool calls stay folded until
-opened. Prose is centered at a readable measure (820 px, `READING_WIDTH`), while
-the container still fills the window so future viewers can use the whole width.
-
-The composer is one surface with one action slot: it sends when idle and stops
-while generating, and shows `Stopping…` with the slot disabled until the agent
-confirms the turn ended.
-
-Above the input sit the session options the agent reported — model, thinking
-effort, anything else — as one control each, and nothing when the agent offers
-none. A choice is never applied optimistically: the agent's answer or its update
-notification replaces the list. The options come from the `session/new` and
-`session/load` responses as well as later updates, so a session is not blank
-until the agent says something. Transient state appears next to it — `Generating…` while a
-turn runs, and failures as a short line above the input instead of a global
-banner. Tail following pauses as soon as the reader scrolls up, so streaming an
-answer never yanks away the passage being read; returning to the bottom resumes
-following.
-
-Three floating surfaces exist: the permission dialog, Settings and the session
-picker. All are built on the framework dialog layer, so they trap focus, dismiss
-with `Escape` and restore focus. Permission options are whatever the agent
-offered. The picker lists the sessions Goose reports in one response and filters
-them by title or id; the agent's cursor is ignored, so an agent that pages its
-history would show only the first page.
-
-Keys: `Ctrl+N` new session, `Ctrl+P` session picker, `Ctrl+,` settings (`Cmd+,` on
-macOS), `Enter` send, `Shift+Enter` newline, `Escape` dismiss the topmost overlay
-or cancel a running turn. Dismissing an overlay never cancels the turn. In the
-picker, `Up`/`Down` move the highlight and `Enter` opens the session, where the
-search field is one `Tab` away.
-
-Starting typography is applied once at startup: 16px prose, 14px interface text
-and code, 8px radii, following the system light/dark mode. Appearance settings
-change mode and prose size, and are remembered for the next run.
-
-## State
-
-`AgentStatus` is the single connection/turn state of one agent: `Ready`,
-`Creating`, `Loading`, `Idle`, `Configuring`, `Prompting`, `Cancelling`,
-`Disconnected`. `Ready` is the state no earlier version had: the agent object
-exists, Goose has no session for it yet, and the first prompt is what asks for
-one. Wings opens with one `Ready` agent and no agent process.
-
-Cancel is a state, not a notification: `Cancelling` blocks a second Cancel and a
-second prompt, and the agent returns to `Idle` only when the agent confirms the
-turn with `Finished`. A failed Cancel reports the error and treats the agent as
-disconnected instead of assuming the agent stopped. A configuration change is
-`Configuring` until the agent's answer arrives, and prompts wait for it.
-
-Screens hold only their own UI state (draft, scroll, fold, expanded provider) and
-act through the handles they observe: `ChatScreen` observes `Chat`, `ModelsScreen`
-reads the provider snapshot, and `MainScreen` shows the active agent's
-permission view. `Chat` holds an `Agent` and a copy of its snapshot; `MainScreen` decides
-which overlay is open and applies the draft effects the chat reports. The agent
-runtime and the window are two threads with channels between them, never shared
-state.
-
-The prompt holds its own lifecycle. An agent keeps the prompt it accepted but has
-not delivered, and delivers it when its session and model are ready. A create,
-load or configuration that fails puts the prompt back in the snapshot's
-`rejection()`, so the caller restores the text instead of sending it somewhere
-else. A prompt that was already delivered when the connection dropped is not
-retried: the agent marks the result unknown, because Goose may have run part of
-the turn.
-
-The model is a transaction applied before the first prompt. A new session is asked
-for with the provider in `session/new`'s `_meta`; the model and thinking effort are
-then chosen through the options Goose reports, one at a time, because each change
-must settle — and be *reported as applied* — before the next and before the
-prompt. A model that cannot be applied is reported and later prompts are refused,
-so nothing runs on a model nobody asked for; a thinking effort the agent does not
-offer is skipped and reported. A resumed session keeps the model and directory
-Goose stored with it; an agent that lost its connection re-applies the model it
-was created on, and a stored session is resumed in the directory the listing
-reported for it, not whatever directory the application happens to be in.
-
-A dropped connection keeps the session id: the next prompt loads that session
-again rather than starting another one, because the agent may already have run
-part of the lost turn. If the load fails the prompt comes back, and `Ctrl+N` opens
-a fresh agent on purpose.
-
-Permissions live in an internal queue. Requests received while a session is
-loading or has no owner are cancelled. The active request is exposed through
-`AgentSnapshot::permission()` and answered through `Agent::resolve_permission()`.
-Both the session and `PermissionId` must match, so a stale dialog cannot answer
-a replacement request. Cancelling a turn drops that session's requests; losing
-the connection drops them all.
-## Transport and lifecycle
-
-Wings starts the agent on demand: the first message (or session operation) makes
-the runtime open a `Connection`, which launches `goose acp` and speaks ACP over
-the child's stdin/stdout pipes. Until then no process exists. The SDK owns launch,
-pipes, stderr capture and exit cleanup, so Wings has no transport, process
-manager or credentials of its own; there is no server, port or secret key.
-
-A listing failure is reported as `ClientEvent::ListFailed` and shown in the
-picker: a history query failing says nothing about the connection.
-
-One background thread runs one Tokio runtime, the connection and the actor. The
-window talks to it over one command channel and reads snapshots and events; the
-actor talks to the agent over the SDK's `ConnectionTo<Agent>`. Requests are
-spawned, never awaited in the actor, so a permission dialog, a cancel or a second
-agent keeps being served while a turn runs. Each result comes back tagged with
-the agent or session it belongs to; the protocol's request ids stay inside the
-connection.
-
-Nothing waits inside an SDK handler. The permission handler forwards the request
-and returns, and the wait for a person happens on a task of its own — a handler
-that waited would hold up every message behind it. The same rule is why a prompt
-is spawned as a request rather than awaited on the actor.
-
-A failed request (a rejected load, an unsupported capability, a `session/new` the
-agent cannot satisfy) is reported to the agent that asked for it and keeps the
-connection alive; only a transport failure ends the connection, and the runtime
-then marks every agent disconnected, hands back any prompt that never left, and
-opens a new connection the next time something needs one.
-
-Quitting asks the agent to cancel a running turn, stops the connection and caps
-the runtime shutdown at two seconds, so a lingering task cannot hang the window;
-the child process is cleaned up with the connection.
-
-`AgentClient` is created once by `main`, before any window, and stops the runtime
-from an application quit observer.
-## Deliberately absent
-
-Workspace management, conversation tree, branches, agent pool, multiple concurrent
-turns, PTY/SSH, PDF/Markdown/Perf viewers, plugin system, command palette, JSON
-layout, custom runtime and configurable keybindings. Each one waits until the
-single-viewer experience is stable. Deleting stored sessions is deliberately not
-here either: the crate releases and closes, and the history stays Goose's to
-remove.
-
-See [agent.md](agent.md) for startup, limitations and validation.
-
-## Using the ACP SDK
-
-The crate is a business layer over the official SDK, not a second protocol
-client. Where ACP already has the type, the crate uses it:
-
-- `SessionId` and `SessionInfo` identify sessions in the application. Listings
-  retain the title, working directory and additional directories.
-- `ConfigOption` exposes the reported value and choices. `src/chat` adapts them
-  to the composer.
-- `ToolCall` and `Content` preserve structured values without exposing the ACP
-  schema in the transcript.
-
-Two SDK decisions are recorded here because they will be asked again:
-
-**`ActiveSession` is not used.** Its `send_prompt` takes text only and keeps just
-the stop reason, and its dynamic message routing sits *behind* the global
-`on_receive_notification` handler this crate registers to route every session's
-notifications. Adopting it would cost multimodal prompts, full `PromptResponse`s,
-and the global router. `ConnectionTo` gives everything the crate needs without
-those losses.
-
-**History replay stays ours.** `RestoreSessionBuilder` installs routing and
-cleans it up on failure, but it does not expose a "history finished" boundary or
-a drain. Committing a transcript only when the load succeeds, and keeping history
-out of the next prompt's output, needs our own buffer; the protocol routing is the
-part the SDK does well, and the part that is one notification channel here.
-
-The crate is no longer a protocol client of its own. The second command system is
-gone: there is no `Backend`, no `Command` enum, no `dispatch`, no `RequestId`
-table of pending creates and loads, and no `SessionEvent` vocabulary for the SDK's
-replies. A connection is a `ConnectionTo<Agent>` plus the task that owns it; the
-runtime sends `NewSessionRequest`, `LoadSessionRequest`, `PromptRequest`,
-`SetSessionConfigOptionRequest`, `CancelNotification` and `CloseSessionRequest`
-itself, and reads the typed responses. Results it cannot wait for are tagged with
-the agent or session they belong to, which is the only correlation the crate
-needs. The provider extension methods and the permission queue stayed, because
-neither is protocol plumbing.
-
-A transition carries events, a rejection, and **at most one** ACP request. That
-invariant is what lets the actor's loop be a loop instead of a queue: publish the
-state, send the one request, and what that request causes is the next transition.
-The old `Vec<Action>` and its merge could express a sequence no transition ever
-produced.
-
-### Message order and connection generations
-
-Notifications and responses travel through **one** channel per connection, and
-the response side is filled by the SDK's ordered callback
-(`on_receiving_result`), not by a task that awaits `block_task`. ACP orders a
-turn's last chunk before the response that ends it, and the SDK lets a callback
-run before it dispatches anything behind the response; two channels and a
-`select!` would have thrown that order away, so a transcript could still be
-missing its last chunk when `TurnFinished` arrived.
-
-Requests are handed to the SDK **on the runtime task**, before anything the same
-transition causes next, and only the wait for the answer happens elsewhere. A
-`tokio::spawn` that also sent the request would make "accepted" mean "a task was
-created", and a cancel could overtake the prompt it was meant to stop.
-
-Each connection owns its channel. When a connection is replaced, its channel is
-dropped, so a late outcome from the old one — a failed model change, a turn that
-ended after the drop — cannot touch the agent state the new connection is
-building. No request ids and no generation numbers are needed: the channel *is*
-the generation.
-
-A turn that was running when its connection went away ends as
-`TurnOutcome::Interrupted` (with `completed_turns` incremented and a
-`TurnFinished` event), whether the runtime notices the transport closing first or
-the pending request failing with `is_incoming_transport_closed`. Nobody waits for
-an answer that can no longer arrive, and `is_unknown()` says the result is
-unknown rather than empty.
-
-### What a late answer can and cannot do
-
-An answer can arrive after the thing that asked for it is gone — a session Goose
-finished making for an agent the business released, a load whose agent was
-dropped, a request that failed because the connection closed. Those are handled
-where the outcome is read, not by a lifecycle framework:
-
-- a session made for an agent that no longer exists is **closed**, not indexed;
-- a load is only applied to the agent that is waiting for it, and a load whose
-  agent is gone is dropped;
-- a failed response is `abandon`ed only for an agent that still exists.
-
-A failed registration of the SDK's ordered response callback is reported as a
-send failure instead of being ignored, so a request whose answer can never be
-delivered does not look accepted.
-
-When the transport closes, the runtime first lets the connection task finish and
-then reads everything it queued. The SDK returns from a connection only once its
-dispatch loop — the thing that runs the response callbacks — is done, so a turn
-answered just before the pipe closed is *finished*, not interrupted. The 2.2.0
-SDK closes the remaining registration window only for its own ordered requests
-(`prepare_request` is not public yet); upgrading is the place to revisit that.
-
-### One load per session, one owner per request
-
-Closing a released session used to be delegated to a task, which could put the
-`session/close` behind a later `session/load` of the same session. It is submitted
-on the runtime task now and the answer is `detach`ed, like every other request the
-runtime does not wait for.
-
-A session whose history is still streaming cannot be replaced: the stream belongs
-to the session, not to the agent that asked for it, and history notifications carry
-no id that could tell two streams apart. A second agent asking for the same session
-while a load is running becomes its *successor*: the load keeps filling the buffer
-it started with, the successor starts its own load when the first one ends, and the
-first one's history is discarded — `Loading` holds both `agent` (who asked, if it
-still exists) and `waiting` (who goes next).
-
-A provider flow carries a ticket. A disconnect or a newer request takes the ticket
-away, so an answer that arrives afterwards is dropped instead of replacing the
-catalog the new connection is building.
-
-### Submission: input and attachments
-
-A `Submission` separates user `input` from supporting `attachments`. Both use
-the domain `Content` type. The runtime assembles them once, input first, and
-converts them to an ACP `PromptRequest` at dispatch. Command and skill
-interpretation belongs to Goose, not Wings.
-
-A delayed rejection returns the whole submission in `SubmissionRejection`, but
-the composer restores only `input_text()`, never attachment text.
-
-The transcript records the assembled content and keeps the original submission
-as `Option<Arc<Submission>>`. Chat displays local user input inline and puts
-attachments in one collapsed section. History replay has `submission: None`
-and displays the original content as received; it cannot reconstruct the input
-and attachment split. `MessageId` is local to the reconstructed transcript and
-must not be used as a durable identifier across restores.
-
-### Available commands
-
-For a live session, applications read ACP-native command descriptors from
-`AgentSnapshot::available_commands()` and observe changes with `Agent::watch()`.
-Updates replace the whole list; early updates are scoped to their create or
-load, and disconnect clears the live list.
-
-Before a session exists, `AgentClient::list_available_commands()` asks Goose
-for commands in the client's working directory. This opens the connection on
-demand but does not create a session. An unsupported extension returns an empty
-list; other discovery errors are returned to the caller independently of chat.
+provider 目录和 `Agent` 从不互相持有：provider 条目产出一个 `ModelConfig`，agent 消费一个，两者共用同一条 ACP 连接。两个 agent 可以在一条连接上跑在两个 provider 和模型上，各有自己的会话和上下文，刷新目录或修改默认值对它们都没有影响。`default_model_config` 读的是目录上一次报告的内容；`load_default_model` 在什么都还没读到时会先问 Goose。
+
+### 一个会话，一个 agent
+
+`client.open("session")` 是显示已存会话的唯一途径，对同一个会话请求两次返回同一个 agent：每个会话最多一个 agent，且最多只有一个 `session/load` 在飞。第二个调用方加入已经在跑的那次加载，而不是另起一个。
+
+丢失连接的 agent 会先回到 `Loading`，而不是直接去 `session/load`，所以不会有人在会话重新加载期间看到一个空闲的 agent，prompt 也会等会话就绪，而不是被拒绝。
+
+### 模型是一次事务
+
+新会话在请求时就把 provider 放进 `session/new` 的 `_meta`，随后通过 Goose 报告的配置项依次选择 `provider`、`model`、`thinking_effort`，之后第一条 prompt 才发出。一步算作已应用，是当 agent *报告*了它，而不是当请求被接受：每次 `set_config_option` 之后，都要把报告出来的配置项与要求的值核对。无法应用的模型会被报告，prompt 被退回；之后的 prompt 会被拒绝，而不是跑在一个没人要求的模型上。agent 不提供的思考强度会被跳过并报告，不算致命错误。
+
+断线的 agent 恢复会话时会重跑同一套事务；而被恢复的*已存*会话完全不套用模型：它跑在 Goose 保存的配置上。调用方在输入区做的选择从此成为该 agent 要求的状态，因此同样要经过核对。
+
+### 调用方读到什么
+
+调用方读 `snapshot()` 得到状态，或者 await `watch()`。快照在描述它的事件*之前*发布，所以对事件作出反应的订阅者已经能看到该事件对应的状态。
+
+`subscribe()` 是变更通知：`TranscriptChanged` 指明变化的那一条消息，`StatusChanged` 报告新状态，`TurnFinished(TurnOutcome)` 报告终态。这条流可能丢事件——落后的订阅者会收到 `AgentEvent::Resync` 并重新读快照。`rejection()` 与 `rejections()` 支持草稿恢复，`completed_turns()` 与 `outcome()` 描述最近一次结算。
+
+`submit()` 接受提交时返回 `Turn`。它的 `result()` 不依赖快照，也不依赖事件流。`Rejected` 携带原始提交，表示其 prompt 确定没有发出。`Interrupted` 表示执行结果未知，调用方不应自动重试。`Completed(StopReason)` 保留后端的 ACP 原因，并不代表业务成功：拒绝和协议限制与 `EndTurn` 是不同的。`Cancelled` 对应 ACP 的取消原因。快照是 agent 当前的视图，不是某个 turn 独占的输出。
+
+### 释放、关闭、删除
+
+这三件事分开处理。**释放（release）** 发生在没有任何 `Agent` 或 `Turn` 句柄让 agent 存活时。运行时释放它、丢弃它的权限弹窗、忘掉它的会话绑定。**关闭（close）** 即 `Agent::close()`，在一个不忙碌的会话上解绑并重置本地 transcript，但不释放 agent。这两条路径都可以向支持该能力的活跃后端尽力发送 `session/close`。**删除（delete）** 移除已存历史，那是 Goose 的文件，不是我们的——crate 永远不做。
+
+运行时活到 `shutdown()` 或最后一个 `AgentClient` 被丢弃。ACP 初始化有上限；关闭时会排空已经投递的响应而不发后续请求，结算剩余的 turn，并清空权限。在缺少执行超时的前提下，只要传输仍然响应、而 prompt 没有终态响应，就仍需要后端确认的取消、断开或关闭才能了结。
+## GPUI 之上
+
+应用把两边桥接起来，而不让任何一边渗进另一边：
+
+- `main` 在任何一帧绘制之前创建窗口要用的那个 agent，并交给 `MainScreen`；没有任何屏幕阻塞绘制线程。权限答复是异步进行的；快照变化时弹窗关闭。
+- `src/follow.rs` 在 `cx.background_spawn` 里等待运行时的通道，因为 GPUI 要求窗口任务的唤醒发生在窗口线程上。
+- `Chat` 保留 agent 快照的一份副本并转发 transcript 变更，所以 `ChatScreen` 只碰发生变化的那一条消息：追加的消息构建一个视图，更新的消息重绘并重新测量自己。`Resync` 会让屏幕重新整体读取。没有东西按帧复制 transcript——`Chat` 交出的就是 agent 发布的那个 `Arc`。
+
+## 界面
+
+窗口只有一个阅读器，没有别的：没有菜单栏、标题栏装饰、状态栏、页脚或常驻导航。用户 turn 得到一个浅色表面；agent 的回答按文档排版。推理和工具调用默认折叠，直到被打开。正文居中在可读的行宽（820 px，`READING_WIDTH`），同时容器仍填满窗口，以便未来的视图使用整个宽度。
+
+输入区是一个表面、一个动作位：空闲时发送，生成时停止，并在 agent 确认 turn 结束之前显示 `Stopping…` 且该位置禁用。
+
+输入框上方是 agent 报告的会话选项——模型、思考强度，以及其他任何东西——每项一个控件，agent 不提供时就不显示。选择永远不会被乐观地应用：agent 的回答或它的更新通知会替换列表。这些选项来自 `session/new`、`session/load` 的响应以及之后的更新，所以会话不会在 agent 开口之前一片空白。过渡状态显示在旁边——turn 运行时是 `Generating…`，失败则是输入框上方的一行短文字，而不是全局横幅。一旦读者向上滚动，尾部跟随立即暂停，所以流式输出不会把正在读的段落拽走；回到底部则恢复跟随。
+
+有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器列出 Goose 在单个响应里报告的会话，并按标题或 id 过滤；agent 的 cursor 被忽略，所以会分页历史的后端只会显示第一页。
+
+按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。
+
+启动排版在启动时应用一次：正文 16px，界面文字与代码 14px，圆角 8px，跟随系统的浅色/深色模式。外观设置可以改模式和正文字号，并被记住供下次运行使用。
+
+## 状态
+
+`AgentStatus` 是单个 agent 的连接/turn 状态：`Ready`、`Creating`、`Loading`、`Idle`、`Configuring`、`Prompting`、`Cancelling`、`Disconnected`。`Ready` 是更早版本没有的状态：agent 对象已存在，Goose 还没有为它创建会话，而第一条 prompt 才是去要会话的那件事。Wings 打开时有一个 `Ready` 的 agent，也没有任何 agent 进程。
+
+取消是一种状态，不是一条通知：`Cancelling` 会挡住第二次 Cancel 和第二个 prompt，只有当 agent 用 `Finished` 确认该 turn 之后，agent 才回到 `Idle`。取消失败会报告错误并把 agent 当作已断开，而不是假定它停了。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
+
+屏幕只持有自己的 UI 状态（草稿、滚动、折叠、展开的 provider），并通过它们观察的句柄行事：`ChatScreen` 观察 `Chat`，`ModelsScreen` 读 provider 快照，`MainScreen` 显示当前 agent 的权限视图。`Chat` 持有 `Agent` 和它快照的副本；`MainScreen` 决定打开哪个浮层，并应用 chat 报告的草稿效果。agent 运行时和窗口是两个线程，中间是通道，从不共享状态。
+
+prompt 有自己的生命周期。agent 保存它已接受但尚未投递的 prompt，在会话和模型就绪时投递它。创建、加载或配置失败会把 prompt 放回快照的 `rejection()`，于是调用方恢复文本，而不是把它发到别处。连接断开时已经投递出去的 prompt 不会重试：agent 把结果标记为未知，因为 Goose 可能已经执行了该轮的一部分。
+
+模型是在第一条 prompt 之前应用的一次事务。新会话请求时把 provider 放进 `session/new` 的 `_meta`；随后模型和思考强度通过 Goose 报告的配置项逐个选择，因为每次变更都必须在下一个变更和 prompt 之前结算——并且被*报告为已应用*。无法应用的模型会被报告，之后的 prompt 会被拒绝，所以不会有东西跑在没人要求的模型上；agent 不提供的思考强度会被跳过并报告。被恢复的会话保留 Goose 随它保存的模型和目录；丢失连接的 agent 会重新应用它创建时的模型，而已存会话会在列表为它报告的目录里恢复，而不是应用恰好所处的那个目录。
+
+断开连接会保留会话 id：下一条 prompt 会重新加载那个会话，而不是另起一个，因为 agent 可能已经执行了丢失那轮的一部分。如果加载失败，prompt 会退回，而 `Ctrl+N` 用于刻意开启一个全新的 agent。
+
+权限住在内部队列里。会话正在加载或没有归属时收到的请求会被取消。活动请求通过 `AgentSnapshot::permission()` 暴露，通过 `Agent::resolve_permission()` 答复。会话和 `PermissionId` 都必须匹配，所以过期的弹窗无法答复替换它的那个请求。取消一个 turn 只丢弃该会话的请求；连接丢失则全部丢弃。
+
+## 传输与生命周期
+
+Wings 按需启动 agent：第一条消息（或会话操作）让运行时打开一个 `Connection`，它会拉起 `goose acp`，在子进程的 stdin/stdout 管道上讲 ACP。在此之前不存在任何进程。启动、管道、stderr 捕获和退出清理都归 SDK，所以 Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。
+
+列表失败会作为 `ClientEvent::ListFailed` 上报并显示在选择器里：历史查询失败说明不了连接的状态。
+
+一个后台线程跑一个 Tokio 运行时、连接和 actor。窗口通过一个命令通道与它对话并读取快照与事件；actor 通过 SDK 的 `ConnectionTo<Agent>` 与 agent 对话。请求是 spawn 出去的，从不在 actor 里 await，所以 turn 运行期间权限弹窗、取消或第二个 agent 都能继续被服务。每个结果回来时都带着它所属的 agent 或会话；协议的 request id 留在连接内部。
+
+SDK 的处理函数里什么都不等。权限处理函数转发请求然后返回，对人的等待发生在它自己的任务上——一个会等待的处理函数会挡住它后面所有消息。同样的规则也解释了为什么 prompt 是作为请求 spawn 出去，而不是在 actor 上 await。
+
+失败的请求（被拒绝的加载、不支持的能力、agent 无法满足的 `session/new`）会报告给发起它的 agent，并保持连接存活；只有传输失败才终结连接，此时运行时会标记所有 agent 为断开、把从未发出的 prompt 退回，并在下次有需要时打开新连接。
+
+退出时要求 agent 取消正在运行的 turn、停掉连接，并把运行时关闭压在两秒，这样残留任务无法挂住窗口；子进程随连接清理。
+
+`AgentClient` 由 `main` 在任何窗口之前创建一次，并在应用退出的观察者里停掉运行时。
+
+## 刻意缺失的东西
+
+工作区管理、对话树、分支、agent 池、多个并发 turn、PTY/SSH、PDF/Markdown/性能视图、插件系统、命令面板、JSON 布局、自定义运行时，以及可配置的快捷键。每一项都要等单视图体验稳定。删除已存会话也刻意不在这里：crate 负责释放和关闭，历史是 Goose 的，由它移除。
+
+启动、限制和验证见 [agent.md](agent.md)。
+## 使用 ACP SDK
+
+这个 crate 是官方 SDK 之上的业务层，不是第二个协议客户端。凡是 ACP 已有类型的地方，crate 就使用它：
+
+- `SessionId` 与 `SessionInfo` 在应用里标识会话。列表保留标题、工作目录和附加目录。
+- `ConfigOption` 暴露报告出来的值和候选项。`src/chat` 把它们适配成输入区需要的形态。
+- `ToolCall` 与 `Content` 保留结构化取值，同时不让 ACP schema 渗进 transcript。
+
+有两个 SDK 决策记录在此，因为它们会被反复问到：
+
+**不使用 `ActiveSession`。** 它的 `send_prompt` 只收文本、也只保留 stop reason，而且它的动态消息路由位于本 crate 为路由所有会话通知而注册的全局 `on_receive_notification` 处理器*之后*。采用它就要放弃多模态 prompt、完整的 `PromptResponse` 和全局路由器。`ConnectionTo` 给出了 crate 需要的一切，而不必付出这些代价。
+
+**历史回放仍然是我们自己的。** `RestoreSessionBuilder` 安装路由并在失败时清理，但它没有暴露“历史结束”的边界，也没有 drain。只在加载成功时提交 transcript、并把历史排除在下一条 prompt 的输出之外，需要我们自己的缓冲区；协议路由是 SDK 做得好的部分，而在这边它就是一条通知通道。
+
+这个 crate 不再是自己的一套协议客户端。第二套命令系统已经消失：没有 `Backend`，没有 `Command` 枚举，没有 `dispatch`，没有为挂起的创建和加载维护的 `RequestId` 表，也没有针对 SDK 回复的 `SessionEvent` 词汇。一个连接就是 `ConnectionTo<Agent>` 加上拥有它的任务；运行时自己发送 `NewSessionRequest`、`LoadSessionRequest`、`PromptRequest`、`SetSessionConfigOptionRequest`、`CancelNotification` 和 `CloseSessionRequest`，并读取带类型的响应。它无法等待的结果会打上所属 agent 或会话的标记，这是 crate 需要的唯一关联方式。provider 扩展方法和权限队列保留了下来，因为两者都不是协议管道。
+
+一个 transition 携带事件、一个 rejection，以及**至多一个** ACP 请求。正是这条不变式让 actor 的循环是一个循环而不是一个队列：发布状态、发出那一个请求，而该请求引发的东西就是下一个 transition。旧的 `Vec<Action>` 及其合并能表达出任何 transition 都产生不了的序列。
+
+### 消息顺序与连接代际
+
+通知和响应在每条连接上走**同一条**通道，响应侧由 SDK 的有序回调（`on_receiving_result`）填充，而不是由某个 await `block_task` 的任务填充。ACP 保证一个 turn 的最后一个 chunk 排在结束它的响应之前，而 SDK 允许回调在它派发该响应之后的内容之前运行；两条通道加一个 `select!` 会丢掉这个顺序，于是 `TurnFinished` 到达时 transcript 可能还缺最后一个 chunk。
+
+请求是在**运行时任务上**交给 SDK 的，早于同一 transition 引发的后续动作，只有对答案的等待发生在别处。一个连发请求一起包办的 `tokio::spawn` 会让“已接受”意味着“任务已创建”，而一个取消可能越过它本要阻止的那条 prompt。
+
+每条连接拥有自己的通道。连接被替换时，它的通道被丢弃，所以来自旧连接的迟到结果——失败的模型变更、断开之后才结束的 turn——无法触碰新连接正在构建的 agent 状态。既不需要 request id，也不需要代际号：通道*就是*代际。
+
+连接消失时正在运行的 turn 以 `TurnOutcome::Interrupted` 结束（`completed_turns` 递增，并发出 `TurnFinished` 事件），无论运行时是先注意到传输关闭，还是先看到挂起请求以 `is_incoming_transport_closed` 失败。没有人去等一个不可能到来的答案，而 `is_unknown()` 表明结果未知，而不是空。
+
+### 迟到的答案能做什么、不能做什么
+
+答案可能在请求它的东西消失之后才到——Goose 为某个业务已释放的 agent 创建完成的会话、所属 agent 已被丢弃的加载、因连接关闭而失败的请求。这些都在读取结果的地方处理，而不是靠一套生命周期框架：
+
+- 为已不存在的 agent 创建的会话会被**关闭**，而不建立索引；
+- 加载只会应用给正在等它的那个 agent，所属 agent 已消失的加载被丢弃；
+- 失败的响应只会对仍然存在的 agent 执行 `abandon`。
+
+注册 SDK 有序响应回调失败时，会作为发送失败上报而不是被忽略，这样答案永远无法投递的请求不会显得像被接受了。
+
+传输关闭时，运行时先让连接任务结束，再读取它排队的一切。SDK 只有在派发循环——也就是运行响应回调的东西——结束之后才从连接返回，所以恰在管道关闭前得到答复的 turn 是*已完成*，而不是被中断。2.2.0 版 SDK 只为自己发起的有序请求关闭剩余的注册窗口（`prepare_request` 尚未公开）；升级 SDK 是重新审视这一点的地方。
+
+### 每个会话一次加载，每个请求一个归属者
+
+关闭已释放会话过去被委托给一个任务，这可能把 `session/close` 排到同一会话之后的 `session/load` 后面。现在它在运行时任务上提交，答案被 `detach`，和其他运行时不必等待的请求一样。
+
+历史仍在流式到达的会话不能被替换：流属于会话，而不属于请求它的 agent，并且历史通知不携带任何能区分两个流的 id。加载运行时第二个 agent 请求同一会话，会成为它的*后继者*：加载继续填充它一开始的缓冲区，后继者在第一个结束时启动自己的加载，而第一个的历史被丢弃——`Loading` 同时持有 `agent`（谁请求的，如果它还在）和 `waiting`（下一个是谁）。
+
+provider 流程带一张票据。断开或更新的请求会取走票据，所以之后到达的答案会被丢弃，而不是替换新连接正在构建的目录。
+
+### 提交：输入与附件
+
+`Submission` 把用户 `input` 与支持性 `attachments` 分开。两者都使用领域类型 `Content`。运行时只组装一次，输入在前，在派发时转换成 ACP 的 `PromptRequest`。命令与 skill 的解释属于 Goose，不属于 Wings。
+
+延迟的拒绝会在 `SubmissionRejection` 里退回整个提交，但输入区只恢复 `input_text()`，从不恢复附件文本。
+
+transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Submission>>`。Chat 把本地用户输入内联显示，并把附件放进一个折叠区域。历史回放是 `submission: None`，按收到的样子显示原始内容；它无法还原输入与附件的划分。`MessageId` 是重建后的 transcript 局部标识，不得在恢复之间当作持久 id 使用。
+
+### 可用命令
+
+对于活着的会话，应用从 `AgentSnapshot::available_commands()` 读取领域类型 `Command`，并通过 `Agent::watch()` 观察变化。更新会整体替换列表；早到的更新被限定在各自的 create 或 load 范围内，断开连接会清空活列表。
+
+会话尚不存在时，`AgentClient::list_available_commands()` 会在 client 的工作目录里向 Goose 询问命令。这会按需打开连接，但不创建会话。不支持的扩展返回空列表；其他发现错误独立于聊天返回给调用方。

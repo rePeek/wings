@@ -1,170 +1,86 @@
-# The agent
+# 智能体
 
-Wings talks to a local agent over **ACP stdio**. The agent process is started on
-demand: Wings opens instantly and spawns `goose acp` the first time a message (or
-a session operation) needs it. The SDK owns the process — launch, pipes, stderr
-capture, exit cleanup — so Wings implements no transport of its own.
+Wings 通过 **ACP stdio** 与本机上的 agent 通信。agent 进程按需启动：Wings 打开是瞬间的，第一次有消息（或会话操作）需要它时，才拉起 `goose acp`。进程归 SDK 管——启动、管道、stderr 捕获、退出清理——所以 Wings 自己不实现任何传输层。
 
 ```sh
 nix develop
-just agent-configure    # once, if this machine has never run Goose
+just agent-configure    # 这台机器从未跑过 Goose 时执行一次
 just run
 ```
 
-No server, port or secret key. Wings needs the `goose` binary on `PATH` (the devShell provides it) and a provider
-configured in Goose. A packaged build will point `AcpAgent` at the bundled binary
-instead — see `agent_config()` in `src/agent/acp.rs`. Goose keeps its state in
-the platform data directory; a checkout that already has `.wings/goose` keeps
-using it, and `WINGS_GOOSE_ROOT` overrides both.
+没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `crates/wings-agent/src/acp.rs` 里的 `agent_config()`。Goose 把状态存在平台数据目录里；已有的 checkout 如果存在 `.wings/goose` 就继续用它，`WINGS_DATA_DIR` 会改变数据目录，从而改变这个位置。
 
-## What happens on first message
+## 第一条消息发生了什么
 
-With no session yet, the first `Enter` asks the agent for a session and keeps the
-draft. When `session/new` succeeds the agent applies its model — the provider goes
-with the session request, then the model and thinking effort are chosen through
-the options Goose reports — and only then is the draft sent as the first prompt.
-If the agent cannot start, has no provider, or refuses the model, the error is
-shown above the composer and **the draft comes back**, so nothing typed is lost.
-Starting Goose or configuring a provider later only requires pressing `Enter`
-again; Wings reconnects by itself.
+还没有会话时，第一次 `Enter` 会向 agent 申请一个会话，并保留草稿。`session/new` 成功后，agent 应用它的模型——provider 随会话请求一起发出，然后模型和思考强度通过 Goose 报告的配置项来选择——这之后草稿才作为第一条 prompt 发出。如果 agent 起不来、没有 provider，或者拒绝该模型，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。稍后再启动 Goose 或配置 provider，只需要再按一次 `Enter`，Wings 会自己重连。
 
-## Choosing the model
+## 选择模型
 
-Goose owns providers, credentials and the model list they report. Wings keeps one
-file of its own, `model.json`, in the data directory (`WINGS_DATA_DIR`, otherwise
-the platform data directory next to `config.json`):
+provider、凭据以及它们报告的模型列表都归 Goose。Wings 只保留一个自己的文件 `model.json`，放在数据目录里（`WINGS_DATA_DIR`，否则是与 `config.json` 同级的平台数据目录）：
 
 ```json
 { "providerId": "openai", "modelId": "gpt-5", "thinkingEffort": "high" }
 ```
 
-Every field is optional. No file, an empty one, or one that names nothing means
-"let Goose decide": a new conversation then starts on the provider and model
-configured for Goose, and the composer shows what the session actually uses. A
-model chosen in the composer carries over to the next `Ctrl+N`. A model the
-session cannot apply is reported instead of being silently replaced by the
-default.
+每个字段都是可选的。没有文件、文件为空，或文件里什么都没指定，都表示“让 Goose 决定”：新会话使用 Goose 配置的 provider 和模型启动，输入区显示该会话实际在用什么。在输入区选定的模型会带到下一次 `Ctrl+N`。会话无法应用的模型会被报告出来，而不是被悄悄替换成默认值。
 
-## Implemented baseline
+## 已实现的基线
 
-Initialize, new session, prompt, cancel, text/reasoning chunks, tool cards,
-permission approval/decline through a dialog, session list through `session/list`
-(if advertised), load by session ID from the picker, and the agent's per-session
-config options (model, thinking effort) in the composer. Prompt execution does not block
-receiving Cancel or permission choices; a rejected command reports an error
-without dropping the connection.
+初始化、新建会话、prompt、取消、文本与推理流、工具卡片、通过弹窗批准/拒绝权限、通过 `session/list` 列出会话（如果后端声明支持）、从选择器按会话 ID 加载，以及输入区里的会话配置项（模型、思考强度）。执行 prompt 期间不会阻塞接收 Cancel 或权限选择；被拒绝的命令会报错，但不会断开连接。
 
-Shutdown asks the agent to cancel a running turn, disconnects, and caps the wait
-at two seconds so a lingering task cannot hang the window; the child process is
-cleaned up with the connection.
+关闭时要求 agent 取消正在运行的 turn、断开连接，并把等待上限压在两秒，避免残留任务挂住窗口；子进程随连接一起清理。
 
-The native Settings dialog opens with Ctrl+, (Cmd+, on macOS) while idle.
-Appearance changes light/dark mode and font size without starting the agent, and
-is remembered for the next run. Models lists Goose's providers and edits the
-subscription or API-key setup and the default provider/model; a missing or partial
-model setup only affects the next chat, and never changes a conversation that is
-already open.
+空闲时按 `Ctrl+,`（macOS 上是 `Cmd+,`）打开原生设置对话框。外观设置切换浅色/深色和字号，不会启动 agent，并会被记住供下次运行使用。Models 页面列出 Goose 的 provider，编辑订阅或 API key 的配置以及默认 provider/模型；模型设置缺失或不完整只影响下一次聊天，绝不会改动已经打开的会话。
 
-Not implemented: renaming or deleting stored sessions, searching sessions the
-agent has not listed yet, multiple simultaneous sessions, and choosing a
-different agent. A dropped connection keeps the session: the next message loads it
-again and never replays the lost prompt, because the agent may already have run
-part of it.
+未实现：重命名或删除已存会话、搜索 agent 尚未列出的会话、同时存在多个会话、切换不同的 agent。连接断开后会话保留：下一条消息会重新加载它，并且绝不重放丢失的那条 prompt，因为 Goose 可能已经执行了该轮的一部分。
 
-## Validation
+## 验证
 
-`just fmt-check`, `just check`, `just lint`, `just test` never spawn an agent and
-never call a model. UI integration tests cover lazy start, first-message session
-creation, restoring a draft when the agent cannot start, reconnecting after a
-dropped connection, composer submission, busy-turn input preservation, Stop
-cancellation, permission answers and queues, failed versus successful history
-loads, listing and reopening a stored session, stale turn and stale create
-results, dismissing an overlay without cancelling the turn, retained message
-identity and tail-follow pausing.
+`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：懒启动、第一条消息创建会话、agent 起不来时恢复草稿、断线后重连、输入区提交、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、历史加载失败与成功、列出并重新打开已存会话、过期的 turn 与过期的 create 结果、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
 
-These spawn the real `goose acp` binary and are ignored by default:
+下面这些会启动真正的 `goose acp` 二进制，默认被忽略：
 
 ```sh
 cargo test -- --ignored --nocapture
 ```
 
-The ignored tests also cover a real prompt turn, the config options the agent
-reports on `session/new`, and a bounded shutdown while a request is pending. They
-need `GOOSE_PROVIDER` and `GOOSE_MODEL` for the Wings Goose root; without them
-they print `skipped` instead of failing.
+被忽略的测试还覆盖一次真实的 prompt 往返、agent 在 `session/new` 上报告的配置项，以及有请求挂起时的限时关闭。它们需要 `GOOSE_PROVIDER` 和 `GOOSE_MODEL` 指向 Wings 的 Goose 根；没有这两个变量时会打印 `skipped`，而不是失败。
 
-Still needing manual validation: permission interoperability against a real
-tool call, cancel during a live turn, and an agent crash mid-turn.
+仍需人工验证：对真实工具调用的权限互操作、live turn 期间的取消、以及 turn 进行中 agent 崩溃。
 
-## The agent crate
+## agent crate
 
-Everything the agent does lives in `crates/wings-agent`, which has no GPUI
-dependency: the ACP connection, the client actor, the agents, the provider
-catalog, the permission queue and the transcript. Wings depends on it, never the
-other way around, and Cargo enforces that.
+agent 做的事情都在 `crates/wings-agent` 里，它不依赖 GPUI：ACP 连接、client actor、各个 agent、provider 目录、权限队列和 transcript。Wings 依赖它，反过来不成立，这由 Cargo 强制。
 
-The v1 public API has two service handles: `AgentClient` owns the runtime,
-provider operations and session lookup; `Agent` owns turns, snapshots, session
-configuration and permission decisions. Applications use domain types such as
-`Content`, `Capabilities`, `ConfigOption` and `SessionPage`, not ACP schemas.
-Provider updates come from `client.watch_providers()`. A permission appears on
-its owning `AgentSnapshot` and is answered with `agent.resolve_permission()`.
+v1 的公共 API 有两个服务句柄：`AgentClient` 负责运行时、provider 操作和会话查询；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 的更新来自 `client.watch_providers()`。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。
 
-The same crate can be used without a window:
+同一个 crate 可以脱离窗口使用：
 
 ```sh
 GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
     cargo run -p wings-agent --example chat -- "hello"
 ```
 
-For an image-capable backend and model, pass `--image ./picture.png` before the
-prompt. `client.capabilities().await` initializes ACP without creating a session
-or sending a prompt. The capabilities are also available through
-`agent.snapshot().capabilities()` and are cleared when the connection ends.
-Image, audio and embedded-resource blocks are rejected before dispatch if ACP
-support isn't advertised. Protocol support does not guarantee model support.
+对于支持图像的后端和模型，在 prompt 之前传 `--image ./picture.png`。`client.capabilities().await` 只初始化 ACP，不创建会话也不发送 prompt。能力同样可以通过 `agent.snapshot().capabilities()` 读取，并在连接结束时清空。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
 
-`cargo test -p wings-agent` needs no UI either. The tests that spawn the real
-agent are ignored like the application's; they are run with `GOOSE_PATH_ROOT`
-(and `GOOSE_PROVIDER`/`GOOSE_MODEL` for the model path), as documented above.
+`cargo test -p wings-agent` 同样不需要 UI。会启动真实 agent 的测试和应用的测试一样被忽略；用 `GOOSE_PATH_ROOT`（以及模型路径所需的 `GOOSE_PROVIDER`/`GOOSE_MODEL`）运行，如上所述。
 
-## What changed with the split
+## 拆分带来了什么变化
 
-The agent crate keeps three things apart that used to blur together:
+agent crate 把过去混在一起的三件事分开：
 
-- **release** — no `Agent` or `Turn` handle remains, so the runtime frees the
-  object, its pending requests and its permission dialogs.
-- **close** — `agent.close().await` unbinds a non-busy session, resets its local
-  transcript, and keeps the agent reusable. It queues `session/close` when the
-  live backend supports it. Success only confirms local release.
-- **delete** — removing stored history. Never done here; it is Goose's file.
+- **释放（release）**——没有任何 `Agent` 或 `Turn` 句柄残留，运行时便释放该对象、它挂起的请求和权限弹窗。
+- **关闭（close）**——`agent.close().await` 在一个不忙碌的会话上解绑、重置本地 transcript，并让 agent 继续可用。当活着的后端支持时，它会排入 `session/close`。成功只确认本地释放。
+- **删除（delete）**——移除已存历史。这里永远不做；那是 Goose 的文件。
 
-A stored session has at most one agent: `client.open()` twice returns the same
-one, and only one `session/load` runs for it. An agent that lost its connection
-goes back to `Loading` before it reloads, so nothing looks idle while its session
-is being fetched.
+一个已存会话最多只有一个 agent：`client.open()` 调用两次返回同一个，且只为它跑一次 `session/load`。丢失连接的 agent 会先回到 `Loading` 再重新加载，所以在会话被取回期间不会有东西看起来是空闲的。
 
-Use `client.list_sessions_page(SessionQuery::new())` for direct results
-without subscribing. Set `cwd` to an absolute directory to filter sessions and
-pass `next_cursor` unchanged with the same filter to fetch more. Listing also
-remembers the directory for a later `open()`. Existing event-based listing stays
-available for the GUI.
+用 `client.list_sessions_page(SessionQuery::new())` 直接拿结果，而不必订阅。把 `cwd` 设为绝对目录可以过滤会话，翻页时原样传回 `next_cursor` 并保持同样的过滤条件。列表操作还会记住该目录，供之后的 `open()` 使用。基于事件的列表方式仍然保留给 GUI。
 
-ACP startup has a 15-second deadline, including initialization. Connection
-cleanup waits up to two seconds for the SDK task before aborting it. This is not
-a timeout on individual turns.
+ACP 启动有 15 秒上限，包含初始化。连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
 
-The model is a transaction, verified against what the agent reports after each
-step, and re-run when a disconnected agent resumes. The prompt is only sent once
-the reported options match what was asked for. A rejection is retained in the
-snapshot for restoring a draft even after `Resync`.
+模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的 agent 恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求留在快照里，即便经历 `Resync` 之后也能用来恢复草稿。
 
-Use `agent.submit(submission).await?.result().await?` to wait for a specific
-turn without subscribing. That wait yields an outcome, not per-turn output.
-Retry only when appropriate: `Rejected` returns a definitely unsent submission;
-`Interrupted` leaves its execution unknown. Dropping a `Turn` does not send a
-cancel request.
+用 `agent.submit(submission).await?.result().await?` 等待某个 turn，而不必订阅。这个等待给出的是结果，不是逐 turn 的输出。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。丢弃一个 `Turn` 不会发送取消请求。
 
-The transcript is shared, not copied: `AgentSnapshot::messages()` hands out the
-`Arc` the agent published, so a streamed chunk costs one message view update on
-screen instead of a copy of the history.
+transcript 是共享的，不是复制的：`AgentSnapshot::messages()` 交出的就是 agent 发布的那个 `Arc`，所以流式到达的一个 chunk 只让屏幕上的一条消息视图更新，而不是复制整段历史。
