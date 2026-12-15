@@ -128,6 +128,9 @@ impl Chat {
     /// Shows a stored session. It keeps the model and directory Goose saved with
     /// it, and replaces what is shown only once its history is there.
     pub(crate) fn load_conversation(&mut self, session: String, cx: &mut Context<Self>) {
+        if !self.state().is_ready() {
+            return;
+        }
         self.loading = true;
         let client = self.client.clone();
         let chat = cx.weak_entity();

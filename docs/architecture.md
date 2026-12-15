@@ -126,7 +126,7 @@ pub struct AgentUpdate {
 
 有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器通过 `list_sessions_page()` 逐页取会话，按标题或 id 过滤，并在后端给出 cursor 时提供 Load more。
 
-按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。
+按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。agent 忙碌时选择会话会被拒绝并说明原因，不会打断正在运行的 turn。
 
 启动排版在启动时应用一次：正文 16px，界面文字与代码 14px，圆角 8px，跟随系统的浅色/深色模式。外观设置可以改模式和正文字号，并被记住供下次运行使用。
 

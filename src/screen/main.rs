@@ -266,6 +266,17 @@ impl MainScreen {
     }
 
     fn open_stored(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat.read(cx).state().is_ready() {
+            if let Some(picker) = self.picker.clone() {
+                picker.update(cx, |picker, cx| {
+                    picker.set_error(
+                        "Finish the running turn before switching sessions.".into(),
+                        cx,
+                    )
+                });
+            }
+            return;
+        }
         self.close_picker(window, cx);
         self.chat
             .update(cx, |chat, cx| chat.load_conversation(id, cx));
@@ -1040,5 +1051,61 @@ mod tests {
         });
         let stored = cx.update(|cx| harness.app.read(cx).stored.clone());
         assert_eq!(stored[0].session_id, SessionId::new("current-page"));
+    }
+
+    #[gpui_kit::test]
+    fn switching_sessions_during_a_turn_is_refused(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_session(SESSION, cx);
+        harness.type_and_send(cx, "hello");
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        assert!(matches!(harness.next(cx), Command::Prompt { .. }));
+
+        harness.open_sessions(cx);
+        assert!(matches!(harness.next(cx), Command::List));
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![SessionInfo::new(
+                    SessionId::new("other-session"),
+                    std::path::PathBuf::from("/"),
+                )],
+                next_cursor: None,
+            })),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).stored.len() == 1)
+        });
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("session-other-session", cx);
+        })
+        .unwrap();
+
+        assert_eq!(harness.state(cx), AgentStatus::Executing);
+        assert!(
+            harness.agents.commands().try_recv().is_err(),
+            "no load was requested while the turn runs"
+        );
+        assert!(
+            cx.update(|cx| harness.app.read(cx).picker.is_some()),
+            "the picker stays open so the reason is visible"
+        );
+        let shown = cx.update(|cx| {
+            harness
+                .app
+                .read(cx)
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.read(cx).error().map(str::to_owned))
+        });
+        assert!(
+            shown
+                .as_deref()
+                .is_some_and(|message| message.contains("Finish the running turn")),
+            "{shown:?}"
+        );
+        assert_eq!(harness.session_id(cx).as_deref(), Some(SESSION));
     }
 }
