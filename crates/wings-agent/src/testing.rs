@@ -261,7 +261,7 @@ impl TestClient {
     }
 
     pub async fn create_with(&self, model: ModelConfig) -> Agent {
-        self.client.create(model).await.expect("an agent")
+        self.client.create_with(model).await.expect("an agent")
     }
 
     pub async fn open_session(&self, id: &str) -> Agent {

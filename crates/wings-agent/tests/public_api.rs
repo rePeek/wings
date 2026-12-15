@@ -13,6 +13,8 @@ fn the_public_api_needs_no_runtime() {
 
     let submission = Submission::text("hello");
     assert_eq!(submission.input_text(), "hello");
+    assert_eq!(Submission::from("hello"), submission);
+    assert_eq!(Submission::from("hello".to_owned()), submission);
 
     let status = AgentStatus::default();
     assert_eq!(status, AgentStatus::Ready);
@@ -44,11 +46,11 @@ async fn an_agent_runs_on_the_configuration_goose_already_has() {
     })
     .expect("the client starts");
     let agent = client
-        .create(ModelConfig::default())
+        .create()
         .await
         .expect("an agent that takes the backend defaults");
     let turn: Turn = agent
-        .submit(Submission::text("Reply with the single word: pong"))
+        .submit("Reply with the single word: pong")
         .await
         .expect("the submission is accepted");
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
@@ -96,11 +98,11 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
     })
     .expect("the client starts");
     let agent = client
-        .create(ModelConfig::new(provider, model))
+        .create_with(ModelConfig::new(provider, model))
         .await
         .expect("an agent");
     let turn: Turn = agent
-        .submit(Submission::text("Reply with the single word: pong"))
+        .submit("Reply with the single word: pong".to_owned())
         .await
         .expect("the submission is accepted");
     let _id: TurnId = turn.id();

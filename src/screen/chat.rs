@@ -447,9 +447,7 @@ mod tests {
         });
         let agents = TestClient::start();
         let client = agents.client().clone();
-        let agent = client
-            .block_on(client.create(ModelConfig::default()))
-            .expect("an agent");
+        let agent = client.block_on(client.create()).expect("an agent");
         let chat = cx.new(|cx| Chat::new(client, agent, ModelConfig::default(), cx));
         let (handle, screen) = cx
             .update(|cx| {

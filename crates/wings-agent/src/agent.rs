@@ -304,7 +304,8 @@ impl Agent {
         .await
     }
 
-    pub async fn submit(&self, submission: Submission) -> Result<Turn, AgentError> {
+    pub async fn submit(&self, submission: impl Into<Submission>) -> Result<Turn, AgentError> {
+        let submission = submission.into();
         let id = self.id;
         let receipt = crate::client::ask(&self.lifetime().commands, move |reply| {
             ClientCommand::Submit {
@@ -1389,6 +1390,37 @@ mod tests {
             agents.commands().try_recv().is_err(),
             "nothing is spawned yet"
         );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_can_be_given_as_text_or_as_a_submission() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+
+        agent.submit("as str").await.unwrap();
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(crate::testing::prompt_text(&content), "as str");
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+
+        agent.submit("as owned".to_owned()).await.unwrap();
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(crate::testing::prompt_text(&content), "as owned");
+        agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+        agents.wait_status(&agent, AgentStatus::Idle).await;
+
+        agent
+            .submit(Submission::from("as submission"))
+            .await
+            .unwrap();
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(crate::testing::prompt_text(&content), "as submission");
     }
 
     #[tokio::test]

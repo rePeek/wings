@@ -407,9 +407,7 @@ mod tests {
                     let quit = cx.on_app_quit(|_| async {});
                     // The application creates its first agent before the window,
                     // so the test does the same.
-                    let agent = client
-                        .block_on(client.create(ModelConfig::default()))
-                        .expect("an agent");
+                    let agent = client.block_on(client.create()).expect("an agent");
                     cx.new(|cx| {
                         MainScreen::new(
                             client,

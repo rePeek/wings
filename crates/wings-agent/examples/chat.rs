@@ -26,20 +26,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "Say hello in one sentence.".to_owned()
     };
-    let mut submission = Submission::text(text);
-    submission.attachments.extend(image);
-
     let model = ModelConfig {
         provider_id: std::env::var("GOOSE_PROVIDER").unwrap_or_default(),
         model_id: std::env::var("GOOSE_MODEL").unwrap_or_default(),
-        thinking_effort: None,
+        thinking_effort: std::env::var("GOOSE_THINKING_EFFORT").ok(),
     };
     let client = AgentClient::start_with(Launch {
         goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
         working_dir: std::env::current_dir().ok(),
     })?;
-    let agent = client.create(model).await?;
-    let turn = agent.submit(submission).await?;
+    let agent = if model.is_empty() {
+        client.create().await?
+    } else {
+        client.create_with(model).await?
+    };
+    let turn = match image {
+        Some(attachment) => {
+            let mut submission = Submission::from(text);
+            submission.attachments.push(attachment);
+            agent.submit(submission).await?
+        }
+        None => agent.submit(text).await?,
+    };
     let outcome = turn.result().await?;
 
     let messages = agent.transcript().messages();

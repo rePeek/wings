@@ -7,6 +7,18 @@ pub struct Submission {
     pub attachments: Vec<Content>,
 }
 
+impl From<&str> for Submission {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<String> for Submission {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
 impl Submission {
     pub fn text(text: impl Into<String>) -> Self {
         let text: String = text.into();

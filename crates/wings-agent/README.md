@@ -58,12 +58,12 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 | `Agent` | `id`、`updates: watch::Receiver<Arc<AgentUpdate>>`、`_lifetime: Arc<Lifetime>` | 可克隆。`current()` 返回最新一次发布的完整更新，`snapshot()` / `transcript()` 各取一半；写操作转成 `ClientCommand`。最后一个句柄被丢弃时 `Lifetime::drop` 发 `Release`。 |
 | `Turn` | `id`、`outcome: oneshot::Receiver<TurnOutcome>`、`_lifetime: Arc<Lifetime>` | 单次消费。`result()` 只等结算，不读快照、不订阅事件。丢弃 `Turn` 不会取消 turn。 |
 
-`AgentClient` 的公开面：`start` / `start_with`、`block_on`、`create`、`open`、
+`AgentClient` 的公开面：`start` / `start_with`、`block_on`、`create`、`create_with`、`open`、
 `list_sessions_page`、`capabilities`、`shutdown`。
 
 `Agent` 的公开面：`id`、`current`、`snapshot`、`transcript`、`status`、`session_id`、
-`watch`、`submit`、`cancel`、`close`、`set_config_choice`、`show_error`、
-`resolve_permission`。
+`watch`、`submit`（接受 `impl Into<Submission>`）、`cancel`、`close`、`set_config_choice`、
+`show_error`、`resolve_permission`。
 
 ### 2.2 状态与快照
 
@@ -145,6 +145,7 @@ pub struct AgentChanges {
 
 ```rust
 pub struct Submission { pub input: Vec<Content>, pub attachments: Vec<Content> }
+// From<&str> 与 From<String> 走 Submission::text，所以 submit("...") 可用
 pub struct ModelConfig { provider_id, model_id, thinking_effort: Option<String> }
 ```
 
@@ -266,7 +267,7 @@ AgentClient::start_with(Launch)
 ### 3.2 创建 agent
 
 ```
-AgentClient::create(model)
+AgentClient::create()            // create_with(model)
   └─ ask(commands, |reply| ClientCommand::Create{model, reply})
        ├─ commands.send(..).await
        ├─ AgentRuntime::handle_command
@@ -282,7 +283,7 @@ AgentClient::create(model)
 ### 3.3 第一次 prompt（六段链路）
 
 ```
-① Agent::submit(submission)
+① Agent::submit(submission)       // impl Into<Submission>
      └─ ask(.., ClientCommand::Submit{agent, submission, reply})
 
 ② AgentRuntime::submit_turn

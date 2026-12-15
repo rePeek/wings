@@ -43,17 +43,17 @@ wings/
 
 ## 使用 agent
 
-这一节完全不涉及 GPUI。程序启动一个 client，拿到一个 `ModelConfig`——来自 `model.json`，或者为空表示跟随后端——然后要一个 agent：
+这一节完全不涉及 GPUI。最短的用法只需要三个对象：`AgentClient`、`Agent`、`Turn`：
 
 ```rust
 let client = AgentClient::start_with(Launch::default())?;
-let model = ModelConfig::default();          // 跟随后端自己的配置
-let agent = client.create(model).await?;
+let agent = client.create().await?;          // 跟随后端自己的配置
 
-let turn = agent.submit(Submission::text("hello")).await?;
-let outcome = turn.result().await?;
+let outcome = agent.submit("hello").await?.result().await?;
 client.shutdown().await?;
 ```
+
+需要指定模型时用 `client.create_with(ModelConfig::new("openai", "gpt-5"))`；`submit` 接受 `&str`、`String` 或带附件的 `Submission`。
 
 `crates/wings-agent/examples/chat.rs` 就是这个程序，并且能对着真实的 Goose 跑：
 

@@ -28,7 +28,7 @@ fn main() {
         // The first agent belongs to the application, like the client: it is
         // created once, before any frame draws, and handed to the window.
         let agent = client
-            .block_on(client.create(model.clone()))
+            .block_on(client.create_with(model.clone()))
             .expect("the agent runtime is available at start-up");
         let quit = cx.on_app_quit({
             let client = client.clone();

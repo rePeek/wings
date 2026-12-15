@@ -221,7 +221,11 @@ impl AgentClient {
         self.inner.commands.clone()
     }
 
-    pub async fn create(&self, model: ModelConfig) -> Result<Agent, AgentError> {
+    pub async fn create(&self) -> Result<Agent, AgentError> {
+        self.create_with(ModelConfig::default()).await
+    }
+
+    pub async fn create_with(&self, model: ModelConfig) -> Result<Agent, AgentError> {
         ask(&self.inner.commands, move |reply| ClientCommand::Create {
             model,
             reply,

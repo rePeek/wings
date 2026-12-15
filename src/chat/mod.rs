@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wings_agent::{
     Agent, AgentClient, AgentError, AgentStatus, AgentUpdate, Message, ModelConfig, SessionId,
-    Submission, TranscriptChange,
+    TranscriptChange,
 };
 
 /// Draft changes the screen applies after accepting or failing a prompt.
@@ -81,10 +81,9 @@ impl Chat {
             return vec![];
         }
         let agent = self.agent.clone();
-        let submission = Submission::text(text.clone());
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            if agent.submit(submission).await.is_err()
+            if agent.submit(text.clone()).await.is_err()
                 && let Some(chat) = chat.upgrade()
             {
                 chat.update(cx, |_, cx| cx.emit(ChatEvent::RestoreDraft(text)));
@@ -114,7 +113,7 @@ impl Chat {
         let model = self.next_model();
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let Ok(agent) = client.create(model).await else {
+            let Ok(agent) = client.create_with(model).await else {
                 return;
             };
             if let Some(chat) = chat.upgrade() {
