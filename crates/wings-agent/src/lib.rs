@@ -14,7 +14,7 @@ pub use agent::{
     Agent, AgentError, AgentId, AgentSnapshot, AgentStatus, StopReason, SubmissionRejection, Turn,
     TurnId, TurnOutcome,
 };
-pub use client::{AgentClient, ClientEvent, ClientEventReceiver, Launch};
+pub use client::{AgentClient, Launch};
 pub use content::{Audio, Content, Image, Resource, ResourceKind, ResourceLink};
 pub use model::ModelConfig;
 pub use permission::{PermissionId, PermissionView};

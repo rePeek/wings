@@ -61,7 +61,7 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 `AgentClient` 的公开面：`start` / `start_with`、`block_on`、provider 相关
 （`provider_snapshot`、`watch_providers`、`refresh_providers`、`sign_in`、
 `save_provider`、`remove_provider`、`set_default_model`、`load_default_model`）、
-`subscribe`、`create`、`open`、`list_sessions`、`list_sessions_page`、
+`create`、`open`、`list_sessions_page`、
 `capabilities`、`list_available_commands`、`shutdown`。
 
 `Agent` 的公开面：`id`、`current`、`snapshot`、`transcript`、`status`、`session_id`、
@@ -240,7 +240,7 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 | `Step` | `id`、`value`、`required` | 配置事务的一步 |
 | `Lifetime` | `id`、`commands` | `Agent` / `Turn` 共享；`Drop` 发 `Release` |
 | `AgentRuntime` | 连接与身份：`connect`、`working_dir`、`commands`、`next_agent`、`mail`、`inbox`、`connection`、`isolated_connection`；索引：`agents`、`sessions`、`loading`、`dirs`、`early_commands`、`creating`；发布：`providers`、`queue`、`events` | 线程内独占 |
-| `ClientCommand` | 15 个稳定变体（另有 3 个 `#[cfg(test)]`），除 `ShowError`/`Release`/`Shutdown` 外都带 `reply: oneshot::Sender<Result<T, AgentError>>` | mailbox |
+| `ClientCommand` | 14 个稳定变体（另有 3 个 `#[cfg(test)]`），除 `ShowError`/`Release`/`Shutdown` 外都带 `reply: oneshot::Sender<Result<T, AgentError>>` | mailbox |
 | `Mail` | `Session(Box<SessionNotification>)` / `Permission(Box<PendingPermission>)` / `DeviceCode(DeviceCode)` / `Outcome(Outcome)` | inbox |
 | `Outcome` | `Created` / `Loaded` / `TurnFinished` / `Options` / `Listed`，每个带所属 `agent` 或 `session` | 回调投递 |
 | `Loading` | `agent: Option<AgentId>`、`waiting: Option<AgentId>`、`transcript`、`available_commands` | `AgentRuntime::loading` |
@@ -274,9 +274,9 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 AgentClient::start_with(Launch)
   ├─ 起 tokio 多线程 runtime，拿 Handle
   ├─ 建 async_channel 命令队列 (mailbox)
-  ├─ Providers::new(commands) / PermissionQueue::new() / events: broadcast
+  ├─ Providers::new(commands) / PermissionQueue::new()
   ├─ connect: Connect = |mail| Connection::open(goose_root, mail)
-  ├─ AgentRuntime { connect, commands, providers, queue, events, ... }
+  ├─ AgentRuntime { connect, commands, providers, queue, ... }
   ├─ std::thread::spawn → runtime.block_on(AgentRuntime::run(mailbox))
   └─ 返回 AgentClient { inner }
 ```

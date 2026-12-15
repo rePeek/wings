@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 
 enum Reply {
     Created {
@@ -177,7 +177,6 @@ impl TestClient {
         let (commands, mailbox) = async_channel::unbounded();
         let providers = Providers::new(commands.clone());
         let queue = PermissionQueue::new();
-        let (events, _) = broadcast::channel(32);
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
         let fake_task: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
@@ -210,17 +209,11 @@ impl TestClient {
                 })
             })
         };
-        let actor = AgentRuntime::for_testing(
-            connect,
-            commands.clone(),
-            providers.clone(),
-            queue,
-            events.clone(),
-        );
+        let actor = AgentRuntime::for_testing(connect, commands.clone(), providers.clone(), queue);
         handle.spawn(actor.run(mailbox));
 
         Self {
-            client: AgentClient::from_parts(commands, providers, events, handle.clone()),
+            client: AgentClient::from_parts(commands, providers, handle.clone()),
             calls: call_rx,
             answers,
             fake: fake_task,

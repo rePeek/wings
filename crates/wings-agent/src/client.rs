@@ -5,9 +5,7 @@ use crate::agent::{
 use crate::model::ModelConfig;
 use crate::permission::{PermissionId, PermissionQueue};
 use crate::provider::Providers;
-use crate::session::{
-    Capabilities, Command, SessionInfo as DomainSessionInfo, SessionPage, SessionQuery,
-};
+use crate::session::{Capabilities, Command, SessionPage, SessionQuery};
 use crate::submission::Submission;
 use crate::transcript::Transcript;
 use agent_client_protocol::Error;
@@ -23,29 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::sync::{broadcast, oneshot};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClientEvent {
-    Listed(Vec<DomainSessionInfo>),
-    ListFailed(String),
-}
-
-pub struct ClientEventReceiver {
-    events: broadcast::Receiver<ClientEvent>,
-}
-
-impl ClientEventReceiver {
-    pub async fn recv(&mut self) -> Option<ClientEvent> {
-        loop {
-            match self.events.recv().await {
-                Ok(event) => return Some(event),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    }
-}
+use tokio::sync::oneshot;
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
     pub goose_root: Option<PathBuf>,
@@ -88,9 +64,6 @@ pub(crate) enum ClientCommand {
     ShowError {
         agent: AgentId,
         message: String,
-    },
-    ListSessions {
-        reply: oneshot::Sender<Result<(), AgentError>>,
     },
     ListSessionsPage {
         request: SessionQuery,
@@ -149,7 +122,6 @@ struct ClientInner {
     commands: async_channel::Sender<ClientCommand>,
     closed: async_channel::Receiver<()>,
     providers: Providers,
-    events: broadcast::Sender<ClientEvent>,
     runtime: tokio::runtime::Handle,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -185,7 +157,6 @@ impl AgentClient {
         let (commands, mailbox) = async_channel::unbounded();
         let providers = Providers::new(commands.clone());
         let queue = PermissionQueue::new();
-        let (events, _) = broadcast::channel(32);
 
         let goose_root = launch.goose_root.clone();
         let connect: Connect = Arc::new(move |mail| {
@@ -198,7 +169,6 @@ impl AgentClient {
             commands: commands.clone(),
             providers: providers.clone(),
             queue,
-            events: events.clone(),
             agents: HashMap::new(),
             sessions: HashMap::new(),
             loading: HashMap::new(),
@@ -221,7 +191,6 @@ impl AgentClient {
             commands,
             closed,
             providers,
-            events,
             runtime: handle.clone(),
             thread: Mutex::new(None),
         });
@@ -243,7 +212,6 @@ impl AgentClient {
     pub(crate) fn from_parts(
         commands: async_channel::Sender<ClientCommand>,
         providers: Providers,
-        events: broadcast::Sender<ClientEvent>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
         let (_, closed) = async_channel::bounded(1);
@@ -252,7 +220,6 @@ impl AgentClient {
                 commands,
                 closed,
                 providers,
-                events,
                 runtime,
                 thread: Mutex::new(None),
             }),
@@ -302,12 +269,6 @@ impl AgentClient {
         self.inner.providers.load_default_model().await
     }
 
-    pub fn subscribe(&self) -> ClientEventReceiver {
-        ClientEventReceiver {
-            events: self.inner.events.subscribe(),
-        }
-    }
-
     pub async fn create(&self, model: ModelConfig) -> Result<Agent, AgentError> {
         ask(&self.inner.commands, move |reply| ClientCommand::Create {
             model,
@@ -320,13 +281,6 @@ impl AgentClient {
         let session = SessionId::new(session.into());
         ask(&self.inner.commands, move |reply| ClientCommand::Open {
             session,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn list_sessions(&self) -> Result<(), AgentError> {
-        ask(&self.inner.commands, |reply| ClientCommand::ListSessions {
             reply,
         })
         .await
@@ -417,7 +371,7 @@ pub(crate) enum Outcome {
     },
     Listed {
         result: Result<ListSessionsResponse, Error>,
-        reply: Option<SessionPageReply>,
+        reply: SessionPageReply,
     },
 }
 
@@ -434,7 +388,6 @@ pub(crate) struct AgentRuntime {
     commands: async_channel::Sender<ClientCommand>,
     providers: Providers,
     queue: PermissionQueue,
-    events: broadcast::Sender<ClientEvent>,
     agents: HashMap<AgentId, AgentEntry>,
     sessions: HashMap<SessionId, AgentId>,
     loading: HashMap<SessionId, Loading>,
@@ -572,9 +525,6 @@ impl AgentRuntime {
                 };
                 self.sync_permissions();
                 let _ = reply.send(result);
-            }
-            ClientCommand::ListSessions { reply } => {
-                let _ = reply.send(self.request_session_listing().await);
             }
             ClientCommand::ListSessionsPage { request, reply } => {
                 self.request_session_page(request, reply).await;
@@ -716,39 +666,32 @@ impl AgentRuntime {
         }
     }
 
-    async fn request_session_listing(&mut self) -> Result<(), AgentError> {
-        self.connected().await?;
-        self.register_session_listing(ListSessionsRequest::new(), None)
-            .map_err(|_| AgentError::new("the connection is gone"))
-    }
-
     async fn request_session_page(&mut self, request: SessionQuery, reply: SessionPageReply) {
         if let Err(error) = self.connected().await {
             let _ = reply.send(Err(error));
             return;
         }
-        let _ = self.register_session_listing(request.to_acp(), Some(reply));
+        let _ = self.register_session_listing(request.to_acp(), reply);
     }
 
     fn register_session_listing(
         &self,
         request: ListSessionsRequest,
-        reply: Option<SessionPageReply>,
+        reply: SessionPageReply,
     ) -> Result<(), AgentError> {
         let live = self.connection.as_ref().expect("connected");
         let mail = self.mail.clone().expect("connected mailbox");
-        let supported = live.supports_list();
-        let reply = match (supported, reply) {
-            (false, Some(reply)) => {
-                let _ = reply.send(Err(AgentError::new(
-                    "the backend does not advertise session listing",
-                )));
-                return Ok(());
-            }
-            (_, reply) => reply,
-        };
-        let sent = supported.then(|| live.to().send_request(request));
-        Self::register_response_callback(sent, mail, |result| Outcome::Listed { result, reply })
+        if !live.supports_list() {
+            let _ = reply.send(Err(AgentError::new(
+                "the backend does not advertise session listing",
+            )));
+            return Ok(());
+        }
+        let sent = live.to().send_request(request);
+        Self::register_response_callback(Some(sent), mail, |result| Outcome::Listed {
+            result,
+            reply,
+        })
     }
 
     async fn connected(&mut self) -> Result<(), AgentError> {
@@ -1066,25 +1009,11 @@ impl AgentRuntime {
                             .insert(session.session_id.clone(), session.cwd.clone());
                     }
                 }
-                if let Some(reply) = reply {
-                    let _ = reply.send(
-                        result
-                            .map(SessionPage::from_acp)
-                            .map_err(AgentError::from_any),
-                    );
-                } else {
-                    let event = match result {
-                        Ok(response) => ClientEvent::Listed(
-                            response
-                                .sessions
-                                .into_iter()
-                                .map(DomainSessionInfo::from_acp)
-                                .collect(),
-                        ),
-                        Err(error) => ClientEvent::ListFailed(error.to_string()),
-                    };
-                    let _ = self.events.send(event);
-                }
+                let _ = reply.send(
+                    result
+                        .map(SessionPage::from_acp)
+                        .map_err(AgentError::from_any),
+                );
             }
         }
     }
@@ -1369,7 +1298,6 @@ impl AgentRuntime {
         commands: async_channel::Sender<ClientCommand>,
         providers: Providers,
         queue: PermissionQueue,
-        events: broadcast::Sender<ClientEvent>,
     ) -> Self {
         Self {
             connect,
@@ -1377,7 +1305,6 @@ impl AgentRuntime {
             commands,
             providers,
             queue,
-            events,
             agents: HashMap::new(),
             sessions: HashMap::new(),
             loading: HashMap::new(),
@@ -1480,7 +1407,6 @@ mod shutdown_tests {
             commands.clone(),
             Providers::new(commands.clone()),
             PermissionQueue::new(),
-            broadcast::channel(16).0,
         );
         let ready_id = runtime.next_agent();
         let (mut ready, ready_handle) =

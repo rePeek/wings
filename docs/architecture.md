@@ -150,7 +150,7 @@ prompt 有自己的生命周期。agent 保存它已接受但尚未投递的 pro
 
 Wings 按需启动 agent：第一条消息（或会话操作）让运行时打开一个 `Connection`，它会拉起 `goose acp`，在子进程的 stdin/stdout 管道上讲 ACP。在此之前不存在任何进程。启动、管道、stderr 捕获和退出清理都归 SDK，所以 Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。
 
-列表失败会作为 `ClientEvent::ListFailed` 上报并显示在选择器里：历史查询失败说明不了连接的状态。
+分页失败显示在选择器里并保留 cursor，可以重试：历史查询失败说明不了连接的状态。
 
 一个后台线程跑一个 Tokio 运行时、连接和 actor。窗口通过一个命令通道与它对话并读取快照与事件；actor 通过 SDK 的 `ConnectionTo<Agent>` 与 agent 对话。请求是 spawn 出去的，从不在 actor 里 await，所以 turn 运行期间权限弹窗、取消或第二个 agent 都能继续被服务。每个结果回来时都带着它所属的 agent 或会话；协议的 request id 留在连接内部。
 

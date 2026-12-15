@@ -75,7 +75,7 @@ agent crate 把过去混在一起的三件事分开：
 
 一个已存会话最多只有一个 agent：`client.open()` 调用两次返回同一个，且只为它跑一次 `session/load`。丢失连接的 agent 会先回到 `Loading` 再重新加载，所以在会话被取回期间不会有东西看起来是空闲的。
 
-用 `client.list_sessions_page(SessionQuery::new())` 直接拿结果，而不必订阅。把 `cwd` 设为绝对目录可以过滤会话，翻页时原样传回 `next_cursor` 并保持同样的过滤条件。列表操作还会记住该目录，供之后的 `open()` 使用。基于事件的列表方式仍然保留给 GUI。
+用 `client.list_sessions_page(SessionQuery::new())` 直接拿结果，而不必订阅。把 `cwd` 设为绝对目录可以过滤会话，翻页时原样传回 `next_cursor` 并保持同样的过滤条件。列表操作还会记住该目录，供之后的 `open()` 使用；`list_sessions_page` 是唯一的列表接口。
 
 ACP 启动有 15 秒上限，包含初始化。连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
 

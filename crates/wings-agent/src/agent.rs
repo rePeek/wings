@@ -1308,7 +1308,7 @@ impl AgentEntry {
 mod tests {
     use crate::agent::{AgentStatus, StopReason, Turn, TurnOutcome};
     use crate::model::ModelConfig;
-    use crate::session::SessionId;
+    use crate::session::{SessionId, SessionQuery};
     use crate::submission::Submission;
     use crate::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
@@ -2108,41 +2108,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listing_is_reported_to_the_application() {
+    async fn a_listing_answers_the_page_request() {
         let agents = TestClient::start();
-        let mut events = agents.client().subscribe();
-
-        agents
-            .client()
-            .list_sessions()
-            .await
-            .expect("a listing request");
+        let client = agents.client().clone();
+        let fetch =
+            tokio::spawn(async move { client.list_sessions_page(SessionQuery::new()).await });
         let Command::List = agents.next().await else {
             panic!("expected a listing request");
         };
+        let info = crate::session::SessionInfo {
+            session_id: SessionId::new("one"),
+            cwd: std::path::PathBuf::from("/"),
+            title: Some("First chat".into()),
+            additional_directories: Vec::new(),
+        };
         agents
             .feed(BackendEvent::Session(SessionEvent::Listed {
-                sessions: vec![crate::session::SessionInfo {
-                    session_id: SessionId::new("one"),
-                    cwd: std::path::PathBuf::from("/"),
-                    title: Some("First chat".into()),
-                    additional_directories: Vec::new(),
-                }],
+                sessions: vec![info.clone()],
             }))
             .await;
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        let page = tokio::time::timeout(std::time::Duration::from_secs(2), fetch)
             .await
-            .expect("an event")
-            .expect("the client is alive");
-        assert_eq!(
-            event,
-            crate::ClientEvent::Listed(vec![crate::session::SessionInfo {
-                session_id: SessionId::new("one"),
-                cwd: std::path::PathBuf::from("/"),
-                title: Some("First chat".into()),
-                additional_directories: Vec::new(),
-            }])
-        );
+            .expect("an answer")
+            .expect("the task finished")
+            .expect("the listing succeeded");
+        assert_eq!(page.sessions, vec![info]);
+        assert!(page.next_cursor.is_none());
+        assert!(agents.commands().try_recv().is_err());
     }
 
     #[tokio::test]
