@@ -5,7 +5,6 @@ use crate::client::{AgentClient, AgentRuntime, ClientCommand};
 use crate::content::Content;
 use crate::model::ModelConfig;
 use crate::permission::PermissionQueue;
-use crate::provider::Providers;
 use crate::session::{
     ConfigOption, SessionId as DomainSessionId, SessionInfo as DomainSessionInfo,
     SessionPage as DomainSessionPage, SessionQuery as DomainSessionQuery,
@@ -175,7 +174,6 @@ impl TestClient {
         };
 
         let (commands, mailbox) = async_channel::unbounded();
-        let providers = Providers::new(commands.clone());
         let queue = PermissionQueue::new();
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
@@ -209,11 +207,11 @@ impl TestClient {
                 })
             })
         };
-        let actor = AgentRuntime::for_testing(connect, commands.clone(), providers.clone(), queue);
+        let actor = AgentRuntime::for_testing(connect, commands.clone(), queue);
         handle.spawn(actor.run(mailbox));
 
         Self {
-            client: AgentClient::from_parts(commands, providers, handle.clone()),
+            client: AgentClient::from_parts(commands, handle.clone()),
             calls: call_rx,
             answers,
             fake: fake_task,

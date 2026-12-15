@@ -1,8 +1,7 @@
 use crate::client::Mail;
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, BoxFuture, Client, ConnectionTo, JsonRpcRequest,
-    JsonRpcResponse, UntypedMessage,
+    AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, JsonRpcRequest, JsonRpcResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -10,9 +9,6 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 use crate::permission::PermissionId;
-use crate::provider::{
-    Defaults, DeviceCode, Provider, ProviderAction, ProviderResult, ProviderSetup,
-};
 
 pub struct PendingPermission {
     id: PermissionId,
@@ -83,8 +79,6 @@ impl PendingPermission {
     }
 }
 
-const DEVICE_CODE_METHOD: &str = "_goose/unstable/providers/authentication/device-code";
-
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     let mut config = AcpAgentConfig::new("goose")
         .arg("acp")
@@ -114,79 +108,6 @@ pub(crate) fn session_meta(provider: Option<&str>) -> Option<Meta> {
     Some(meta)
 }
 
-pub(crate) fn apply_providers(
-    connection: &ConnectionTo<Agent>,
-    action: ProviderAction,
-) -> BoxFuture<'_, ProviderResult> {
-    Box::pin(apply(connection, action))
-}
-
-async fn apply(connection: &ConnectionTo<Agent>, action: ProviderAction) -> ProviderResult {
-    match action {
-        ProviderAction::List => {}
-        ProviderAction::Save { provider, fields } => {
-            let fields = fields
-                .into_iter()
-                .map(|(key, value)| ProviderConfigFieldUpdate { key, value })
-                .collect();
-            let request = ProviderConfigSaveRequest {
-                provider_id: provider,
-                fields,
-            };
-            connection
-                .send_request(request)
-                .block_task()
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        ProviderAction::SignIn { provider } => {
-            let request = ProviderConfigAuthenticateRequest {
-                provider_id: provider,
-            };
-            connection
-                .send_request(request)
-                .block_task()
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        ProviderAction::Remove { provider } => {
-            let request = ProviderConfigDeleteRequest {
-                provider_id: provider,
-            };
-            connection
-                .send_request(request)
-                .block_task()
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        ProviderAction::SetDefault { provider, model } => {
-            connection
-                .send_request(DefaultsSaveRequest {
-                    provider_id: provider,
-                    model_id: model,
-                })
-                .block_task()
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-    }
-
-    let response = connection
-        .send_request(ListProvidersRequest::default())
-        .block_task()
-        .await
-        .map_err(|error| error.to_string())?;
-    let defaults = connection
-        .send_request(DefaultsReadRequest {})
-        .block_task()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(ProviderSetup {
-        providers: response.entries,
-        defaults,
-    })
-}
-
 pub(crate) async fn list_available_commands(
     connection: &ConnectionTo<Agent>,
     cwd: std::path::PathBuf,
@@ -212,75 +133,6 @@ struct ListAvailableCommandsRequest {
 #[serde(rename_all = "camelCase")]
 struct ListAvailableCommandsResponse {
     available_commands: Vec<AvailableCommand>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "_goose/unstable/providers/list", response = ListProvidersResponse)]
-#[serde(rename_all = "camelCase")]
-struct ListProvidersRequest {
-    #[serde(default)]
-    provider_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
-struct ListProvidersResponse {
-    #[serde(default)]
-    entries: Vec<Provider>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(
-    method = "_goose/unstable/providers/config/save",
-    response = ProviderConfigChangeResponse
-)]
-#[serde(rename_all = "camelCase")]
-struct ProviderConfigSaveRequest {
-    provider_id: String,
-    fields: Vec<ProviderConfigFieldUpdate>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProviderConfigFieldUpdate {
-    key: String,
-    value: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(
-    method = "_goose/unstable/providers/config/delete",
-    response = ProviderConfigChangeResponse
-)]
-#[serde(rename_all = "camelCase")]
-struct ProviderConfigDeleteRequest {
-    provider_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(
-    method = "_goose/unstable/providers/config/authenticate",
-    response = ProviderConfigChangeResponse
-)]
-#[serde(rename_all = "camelCase")]
-struct ProviderConfigAuthenticateRequest {
-    provider_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
-struct ProviderConfigChangeResponse {
-    #[serde(default)]
-    status: Option<serde_json::Value>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "_goose/unstable/defaults/read", response = Defaults)]
-struct DefaultsReadRequest {}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "_goose/unstable/defaults/save", response = Defaults)]
-#[serde(rename_all = "camelCase")]
-struct DefaultsSaveRequest {
-    provider_id: String,
-    model_id: Option<String>,
 }
 
 pub(crate) struct Connection {
@@ -316,8 +168,7 @@ impl Connection {
         let (task_running, task_ended) = watch::channel(());
 
         let session_mail = mail.clone();
-        let permission_mail = mail.clone();
-        let device_mail = mail;
+        let permission_mail = mail;
 
         let mut task = tokio::spawn(async move {
             let _running = task_running;
@@ -326,18 +177,6 @@ impl Connection {
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
                         let _ = session_mail.try_send(Mail::Session(Box::new(notification)));
-                        Ok(())
-                    },
-                    agent_client_protocol::on_receive_notification!(),
-                )
-                .on_receive_notification(
-                    async move |notification: UntypedMessage, _cx| {
-                        if notification.method == DEVICE_CODE_METHOD
-                            && let Ok(code) =
-                                serde_json::from_value::<DeviceCode>(notification.params)
-                        {
-                            let _ = device_mail.try_send(Mail::DeviceCode(code));
-                        }
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
@@ -604,34 +443,6 @@ mod goose_tests {
                         .block_task()
                         .await?;
                     assert!(response.agent_info.is_some());
-                    Ok(())
-                },
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "spawns goose acp; reads the provider list over stdio"]
-    async fn goose_lists_providers_over_stdio() {
-        Client
-            .builder()
-            .connect_with(
-                AcpAgent::new(agent_config(None)),
-                |connection: ConnectionTo<Agent>| async move {
-                    connection
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let providers = apply(&connection, ProviderAction::List)
-                        .await
-                        .expect("providers are listed over ACP")
-                        .providers;
-                    assert!(
-                        providers.iter().any(|provider| provider.id == "openai"),
-                        "the OpenAI provider is reported: {providers:?}"
-                    );
-                    assert!(providers.iter().any(|provider| provider.id == "claude-acp"));
                     Ok(())
                 },
             )

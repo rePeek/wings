@@ -4,7 +4,6 @@ use crate::agent::{
 };
 use crate::model::ModelConfig;
 use crate::permission::{PermissionId, PermissionQueue};
-use crate::provider::Providers;
 use crate::session::{Capabilities, Command, SessionPage, SessionQuery};
 use crate::submission::Submission;
 use crate::transcript::Transcript;
@@ -72,10 +71,6 @@ pub(crate) enum ClientCommand {
     ListAvailableCommands {
         reply: oneshot::Sender<Result<Vec<Command>, AgentError>>,
     },
-    Providers {
-        action: crate::provider::ProviderAction,
-        reply: oneshot::Sender<crate::provider::ProviderResult>,
-    },
     ResolvePermission {
         agent: AgentId,
         id: PermissionId,
@@ -121,7 +116,6 @@ pub(crate) async fn ask<T>(
 struct ClientInner {
     commands: async_channel::Sender<ClientCommand>,
     closed: async_channel::Receiver<()>,
-    providers: Providers,
     runtime: tokio::runtime::Handle,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -155,7 +149,6 @@ impl AgentClient {
         let handle = runtime.handle().clone();
 
         let (commands, mailbox) = async_channel::unbounded();
-        let providers = Providers::new(commands.clone());
         let queue = PermissionQueue::new();
 
         let goose_root = launch.goose_root.clone();
@@ -167,7 +160,6 @@ impl AgentClient {
             connect,
             working_dir,
             commands: commands.clone(),
-            providers: providers.clone(),
             queue,
             agents: HashMap::new(),
             sessions: HashMap::new(),
@@ -190,7 +182,6 @@ impl AgentClient {
         let inner = Arc::new(ClientInner {
             commands,
             closed,
-            providers,
             runtime: handle.clone(),
             thread: Mutex::new(None),
         });
@@ -211,7 +202,6 @@ impl AgentClient {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn from_parts(
         commands: async_channel::Sender<ClientCommand>,
-        providers: Providers,
         runtime: tokio::runtime::Handle,
     ) -> Self {
         let (_, closed) = async_channel::bounded(1);
@@ -219,7 +209,6 @@ impl AgentClient {
             inner: Arc::new(ClientInner {
                 commands,
                 closed,
-                providers,
                 runtime,
                 thread: Mutex::new(None),
             }),
@@ -233,40 +222,6 @@ impl AgentClient {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn commands_for_tests(&self) -> async_channel::Sender<ClientCommand> {
         self.inner.commands.clone()
-    }
-
-    pub fn provider_snapshot(&self) -> crate::provider::ProvidersSnapshot {
-        self.inner.providers.snapshot()
-    }
-
-    pub fn watch_providers(
-        &self,
-    ) -> tokio::sync::watch::Receiver<crate::provider::ProvidersSnapshot> {
-        self.inner.providers.subscribe()
-    }
-
-    pub async fn refresh_providers(&self) {
-        self.inner.providers.refresh().await;
-    }
-
-    pub async fn sign_in(&self, provider: String) {
-        self.inner.providers.sign_in(provider).await;
-    }
-
-    pub async fn save_provider(&self, provider: String, fields: Vec<(String, String)>) {
-        self.inner.providers.save(provider, fields).await;
-    }
-
-    pub async fn remove_provider(&self, provider: String) {
-        self.inner.providers.remove(provider).await;
-    }
-
-    pub async fn set_default_model(&self, provider: String, model: Option<String>) {
-        self.inner.providers.set_default(provider, model).await;
-    }
-
-    pub async fn load_default_model(&self) -> Option<ModelConfig> {
-        self.inner.providers.load_default_model().await
     }
 
     pub async fn create(&self, model: ModelConfig) -> Result<Agent, AgentError> {
@@ -346,8 +301,7 @@ pub(crate) type Connect = Arc<
 pub(crate) enum Mail {
     Session(Box<SessionNotification>),
     Permission(Box<crate::acp::PendingPermission>),
-    DeviceCode(crate::provider::DeviceCode),
-    Outcome(Outcome),
+    Outcome(Box<Outcome>),
 }
 
 pub(crate) enum Outcome {
@@ -386,7 +340,6 @@ pub(crate) struct AgentRuntime {
     connect: Connect,
     working_dir: PathBuf,
     commands: async_channel::Sender<ClientCommand>,
-    providers: Providers,
     queue: PermissionQueue,
     agents: HashMap<AgentId, AgentEntry>,
     sessions: HashMap<SessionId, AgentId>,
@@ -548,20 +501,6 @@ impl AgentRuntime {
                     let _ = reply.send(result);
                 });
             }
-            ClientCommand::Providers { action, reply } => {
-                if let Err(error) = self.connected().await {
-                    let _ = reply.send(Err(error.message().to_owned()));
-                    return ControlFlow::Continue(());
-                }
-                let Some(live) = self.connection.as_ref() else {
-                    let _ = reply.send(Err("the connection is gone".to_owned()));
-                    return ControlFlow::Continue(());
-                };
-                let to = live.to().clone();
-                tokio::spawn(async move {
-                    let _ = reply.send(crate::acp::apply_providers(&to, action).await);
-                });
-            }
             ClientCommand::Open { session, reply } => match self.connected().await {
                 Ok(()) => {
                     let agent = self.open(session);
@@ -712,7 +651,6 @@ impl AgentRuntime {
                 Ok(())
             }
             Err(error) => {
-                self.providers.on_failed(Some(error.clone()));
                 let error = AgentError::new(error);
                 self.finalize_connection_end(ConnectionEnd::InitializationFailed(error.clone()));
                 Err(error)
@@ -849,8 +787,7 @@ impl AgentRuntime {
                     permission.select(None);
                 }
             }
-            Mail::DeviceCode(code) => self.providers.on_device_code(code),
-            Mail::Outcome(outcome) => self.on_outcome(outcome, follow_ups),
+            Mail::Outcome(outcome) => self.on_outcome(*outcome, follow_ups),
         }
     }
 
@@ -1071,10 +1008,7 @@ impl AgentRuntime {
         self.loading.clear();
         let failure = match &end {
             ConnectionEnd::InitializationFailed(error) => Some(error),
-            ConnectionEnd::Disconnected | ConnectionEnd::Shutdown => {
-                self.providers.on_disconnected();
-                None
-            }
+            ConnectionEnd::Disconnected | ConnectionEnd::Shutdown => None,
         };
         self.queue.clear();
         self.sync_permissions();
@@ -1261,11 +1195,11 @@ impl AgentRuntime {
         map: impl FnOnce(Result<Response, Error>) -> Outcome + Send + 'static,
     ) -> Result<(), AgentError> {
         let Some(sent) = sent else {
-            let _ = mail.try_send(Mail::Outcome(map(Err(Error::method_not_found()))));
+            let _ = mail.try_send(Mail::Outcome(Box::new(map(Err(Error::method_not_found())))));
             return Ok(());
         };
         sent.on_receiving_result(move |result| async move {
-            let _ = mail.try_send(Mail::Outcome(map(result)));
+            let _ = mail.try_send(Mail::Outcome(Box::new(map(result))));
             Ok(())
         })
         .map_err(AgentError::from_any)
@@ -1296,14 +1230,12 @@ impl AgentRuntime {
     pub(crate) fn for_testing(
         connect: Connect,
         commands: async_channel::Sender<ClientCommand>,
-        providers: Providers,
         queue: PermissionQueue,
     ) -> Self {
         Self {
             connect,
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             commands,
-            providers,
             queue,
             agents: HashMap::new(),
             sessions: HashMap::new(),
@@ -1405,7 +1337,6 @@ mod shutdown_tests {
         let mut runtime = AgentRuntime::for_testing(
             Arc::new(|_| panic!("shutdown must not open a connection")),
             commands.clone(),
-            Providers::new(commands.clone()),
             PermissionQueue::new(),
         );
         let ready_id = runtime.next_agent();
@@ -1435,16 +1366,16 @@ mod shutdown_tests {
 
         let (mail, inbox) = async_channel::unbounded();
         runtime.inbox = Some(inbox);
-        mail.try_send(Mail::Outcome(Outcome::Created {
+        mail.try_send(Mail::Outcome(Box::new(Outcome::Created {
             agent: pending_id,
             result: Ok(NewSessionResponse::new(AcpSessionId::new("created"))),
-        }))
+        })))
         .unwrap();
-        mail.try_send(Mail::Outcome(Outcome::TurnFinished {
+        mail.try_send(Mail::Outcome(Box::new(Outcome::TurnFinished {
             session,
             turn: receipt.id,
             result: Ok(PromptResponse::new(AcpStopReason::EndTurn)),
-        }))
+        })))
         .unwrap();
 
         let (reply, mut stopped) = oneshot::channel();
@@ -1492,11 +1423,13 @@ mod shutdown_tests {
 
         let old_mail = backend.connection_mail();
         backend
-            .fail_next_prompt_callback_with_queued_mail(Mail::Outcome(Outcome::TurnFinished {
-                session: AcpSessionId::new("other"),
-                turn: other_turn.id(),
-                result: Ok(PromptResponse::new(AcpStopReason::MaxTokens)),
-            }))
+            .fail_next_prompt_callback_with_queued_mail(Mail::Outcome(Box::new(
+                Outcome::TurnFinished {
+                    session: AcpSessionId::new("other"),
+                    turn: other_turn.id(),
+                    result: Ok(PromptResponse::new(AcpStopReason::MaxTokens)),
+                },
+            )))
             .await;
         let turn = agent
             .submit(Submission::text("uncertain prompt"))
