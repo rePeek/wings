@@ -4,7 +4,7 @@ use crate::agent::{
 };
 use crate::model::ModelConfig;
 use crate::permission::{PermissionId, PermissionQueue};
-use crate::session::{Capabilities, Command, SessionPage, SessionQuery};
+use crate::session::{Capabilities, SessionPage, SessionQuery};
 use crate::submission::Submission;
 use crate::transcript::Transcript;
 use agent_client_protocol::Error;
@@ -67,9 +67,6 @@ pub(crate) enum ClientCommand {
     ListSessionsPage {
         request: SessionQuery,
         reply: SessionPageReply,
-    },
-    ListAvailableCommands {
-        reply: oneshot::Sender<Result<Vec<Command>, AgentError>>,
     },
     ResolvePermission {
         agent: AgentId,
@@ -259,13 +256,6 @@ impl AgentClient {
     pub async fn capabilities(&self) -> Result<Capabilities, AgentError> {
         ask(&self.inner.commands, |reply| ClientCommand::Capabilities {
             reply,
-        })
-        .await
-    }
-
-    pub async fn list_available_commands(&self) -> Result<Vec<Command>, AgentError> {
-        ask(&self.inner.commands, |reply| {
-            ClientCommand::ListAvailableCommands { reply }
         })
         .await
     }
@@ -481,25 +471,6 @@ impl AgentRuntime {
             }
             ClientCommand::ListSessionsPage { request, reply } => {
                 self.request_session_page(request, reply).await;
-            }
-            ClientCommand::ListAvailableCommands { reply } => {
-                if let Err(error) = self.connected().await {
-                    let _ = reply.send(Err(error));
-                    return ControlFlow::Continue(());
-                }
-                let Some(live) = self.connection.as_ref() else {
-                    let _ = reply.send(Err(AgentError::new("the connection is gone")));
-                    return ControlFlow::Continue(());
-                };
-                let to = live.to().clone();
-                let cwd = self.working_dir.clone();
-                tokio::spawn(async move {
-                    let result = crate::acp::list_available_commands(&to, cwd)
-                        .await
-                        .map(|commands| commands.into_iter().map(Command::from_acp).collect())
-                        .map_err(AgentError::from_any);
-                    let _ = reply.send(result);
-                });
             }
             ClientCommand::Open { session, reply } => match self.connected().await {
                 Ok(()) => {
@@ -1253,30 +1224,6 @@ impl AgentRuntime {
             inbox: None,
             next_agent: 0,
         }
-    }
-}
-
-#[cfg(test)]
-mod command_discovery_tests {
-    use crate::testing::{Command, TestClient};
-
-    #[tokio::test]
-    async fn unsupported_discovery_keeps_sessions_lazy_and_chat_usable() {
-        let agents = TestClient::start();
-        let agent = agents.create().await;
-        let commands = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            agents.client().list_available_commands(),
-        )
-        .await
-        .expect("discovery responds")
-        .expect("an unsupported extension is not an error");
-        assert!(commands.is_empty());
-        assert!(agent.snapshot().session_id().is_none());
-        assert!(agents.commands().is_empty());
-
-        agents.prompt(&agent, "hello").await;
-        assert!(matches!(agents.next().await, Command::New { .. }));
     }
 }
 

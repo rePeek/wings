@@ -1,9 +1,6 @@
 use crate::client::Mail;
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
-use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, JsonRpcRequest, JsonRpcResponse,
-};
-use serde::{Deserialize, Serialize};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -95,33 +92,6 @@ pub(crate) fn session_meta(provider: Option<&str>) -> Option<Meta> {
         serde_json::Value::String(provider.to_owned()),
     );
     Some(meta)
-}
-
-pub(crate) async fn list_available_commands(
-    connection: &ConnectionTo<Agent>,
-    cwd: std::path::PathBuf,
-) -> Result<Vec<AvailableCommand>, agent_client_protocol::Error> {
-    match connection
-        .send_request(ListAvailableCommandsRequest { cwd })
-        .block_task()
-        .await
-    {
-        Ok(response) => Ok(response.available_commands),
-        Err(error) if error.code == ErrorCode::MethodNotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "_goose/unstable/slash-commands/list", response = ListAvailableCommandsResponse)]
-struct ListAvailableCommandsRequest {
-    cwd: std::path::PathBuf,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
-#[serde(rename_all = "camelCase")]
-struct ListAvailableCommandsResponse {
-    available_commands: Vec<AvailableCommand>,
 }
 
 pub(crate) struct Connection {
