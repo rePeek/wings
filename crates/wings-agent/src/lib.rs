@@ -8,10 +8,11 @@ mod provider;
 mod session;
 mod submission;
 mod transcript;
+mod update;
 
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentEventReceiver, AgentId, AgentSnapshot, AgentStatus,
-    StopReason, SubmissionRejection, Turn, TurnId, TurnOutcome,
+    Agent, AgentError, AgentId, AgentSnapshot, AgentStatus, StopReason, SubmissionRejection, Turn,
+    TurnId, TurnOutcome,
 };
 pub use client::{AgentClient, ClientEvent, ClientEventReceiver, Launch};
 pub use content::{Audio, Content, Image, Resource, ResourceKind, ResourceLink};
@@ -28,7 +29,9 @@ pub use session::{
 pub use submission::Submission;
 pub use transcript::{
     Message, MessageContent, MessageId, Role, ToolCall, ToolCallStatus, ToolKind, TranscriptChange,
+    TranscriptSnapshot,
 };
+pub use update::{AgentChanges, AgentUpdate};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

@@ -1,5 +1,5 @@
 use crate::acp::{Connection, PendingPermission};
-use crate::agent::{Agent, AgentEvent, AgentSnapshot, AgentStatus};
+use crate::agent::{Agent, AgentStatus};
 use crate::client::Mail;
 use crate::client::{AgentClient, AgentRuntime, ClientCommand};
 use crate::content::Content;
@@ -11,6 +11,7 @@ use crate::session::{
     SessionPage as DomainSessionPage, SessionQuery as DomainSessionQuery,
 };
 use crate::submission::Submission;
+use crate::update::AgentUpdate;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, CloseSessionRequest, InitializeRequest,
@@ -476,7 +477,7 @@ impl TestClient {
         self.block_on(self.load_request())
     }
 
-    pub async fn wait(&self, agent: &Agent, reached: impl Fn(&AgentSnapshot) -> bool) {
+    pub async fn wait(&self, agent: &Agent, reached: impl Fn(&AgentUpdate) -> bool) {
         let mut watch = agent.watch();
         for _ in 0..500 {
             if reached(&watch.borrow_and_update()) {
@@ -491,16 +492,16 @@ impl TestClient {
         }
         panic!(
             "the agent did not reach the expected state: {:?}",
-            agent.snapshot()
+            agent.current()
         );
     }
 
     pub async fn wait_status(&self, agent: &Agent, status: AgentStatus) {
-        self.wait(agent, |snapshot| snapshot.status() == status)
+        self.wait(agent, |update| update.agent.status() == status)
             .await;
     }
 
-    pub fn wait_blocking(&self, agent: &Agent, reached: impl Fn(&AgentSnapshot) -> bool) {
+    pub fn wait_blocking(&self, agent: &Agent, reached: impl Fn(&AgentUpdate) -> bool) {
         self.block_on(self.wait(agent, reached));
     }
 
@@ -511,24 +512,25 @@ impl TestClient {
         runtime.block_on(future)
     }
 
-    pub fn record(&self, agent: &Agent) -> Arc<Mutex<Vec<AgentEvent>>> {
+    pub fn record(&self, agent: &Agent) -> Arc<Mutex<Vec<Arc<AgentUpdate>>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        let mut events = agent.subscribe();
+        let mut updates = agent.watch();
+        let task = async move {
+            loop {
+                if updates.changed().await.is_err() {
+                    return;
+                }
+                let update = updates.borrow_and_update().clone();
+                sink.lock().expect("updates").push(update);
+            }
+        };
         match &self.runtime {
             Some(runtime) => {
-                runtime.spawn(async move {
-                    while let Some(event) = events.recv().await {
-                        sink.lock().expect("events").push(event);
-                    }
-                });
+                runtime.spawn(task);
             }
             None => {
-                tokio::spawn(async move {
-                    while let Some(event) = events.recv().await {
-                        sink.lock().expect("events").push(event);
-                    }
-                });
+                tokio::spawn(task);
             }
         }
         seen

@@ -42,8 +42,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let turn = agent.submit(submission).await?;
     let outcome = turn.result().await?;
 
-    let snapshot = agent.snapshot();
-    for message in snapshot.messages().iter() {
+    let messages = agent.transcript().messages();
+    for message in messages.iter() {
         let role = match message.role {
             wings_agent::Role::User => "you",
             wings_agent::Role::Assistant => "agent",

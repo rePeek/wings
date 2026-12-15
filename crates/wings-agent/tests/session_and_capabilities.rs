@@ -7,8 +7,8 @@ use agent_client_protocol::schema::v1::{
 use std::{path::PathBuf, time::Duration};
 use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
 use wings_agent::{
-    AgentEvent, AgentStatus, Audio, Content, Image, Resource, ResourceKind, ResourceLink,
-    SessionId, SessionInfo, SessionQuery, StopReason, Submission, Turn, TurnOutcome,
+    AgentStatus, Audio, Content, Image, Resource, ResourceKind, ResourceLink, SessionId,
+    SessionInfo, SessionQuery, StopReason, Submission, Turn, TurnOutcome,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -36,7 +36,7 @@ async fn capabilities_are_published_without_a_session_and_cleared_on_disconnect(
         .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
         .await;
     backend
-        .wait(&first, |snapshot| snapshot.capabilities().is_none())
+        .wait(&first, |update| update.agent.capabilities().is_none())
         .await;
     let reconnected = backend.client().capabilities().await.unwrap();
     assert_eq!(second.snapshot().capabilities(), Some(&reconnected));
@@ -175,7 +175,10 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
         result(image_turn).await,
         TurnOutcome::Completed(StopReason::EndTurn)
     );
-    assert_eq!(image_agent.snapshot().messages()[1].text(), "image answer");
+    assert_eq!(
+        image_agent.transcript().messages()[1].text(),
+        "image answer"
+    );
     assert_eq!(text_agent.status(), AgentStatus::Executing);
     backend.stream_then_finish(
         &["text answer"],
@@ -185,7 +188,7 @@ async fn independent_agents_accept_multimodal_turns_and_return_independent_resul
         result(text_turn).await,
         TurnOutcome::Completed(StopReason::EndTurn)
     );
-    assert_eq!(text_agent.snapshot().messages()[1].text(), "text answer");
+    assert_eq!(text_agent.transcript().messages()[1].text(), "text answer");
 }
 
 #[tokio::test]
@@ -268,7 +271,7 @@ async fn close_releases_a_binding_without_deleting_the_session() {
     assert_eq!(backend.next().await, Command::Close(session));
     assert_eq!(clone.status(), AgentStatus::Ready);
     assert!(clone.session_id().is_none());
-    assert!(clone.snapshot().messages().is_empty());
+    assert!(clone.transcript().messages().is_empty());
     clone.close().await.unwrap();
     assert!(backend.commands().is_empty());
 
@@ -357,7 +360,6 @@ async fn turn_results_and_observers_preserve_protocol_stop_reasons() {
         StopReason::Refusal,
         StopReason::Cancelled,
     ] {
-        let mut events = agent.subscribe();
         let turn = agent.submit(Submission::text("answer")).await.unwrap();
         assert!(matches!(backend.next().await, Command::Prompt { .. }));
         let acp_reason = match reason {
@@ -375,13 +377,16 @@ async fn turn_results_and_observers_preserve_protocol_stop_reasons() {
         };
         assert_eq!(result(turn).await, expected);
         assert_eq!(agent.snapshot().outcome(), Some(&expected));
+        let mut watch = agent.watch();
         let observed = tokio::time::timeout(DEADLINE, async {
-            while let Some(event) = events.recv().await {
-                if let AgentEvent::TurnFinished(outcome) = event {
+            loop {
+                if let Some(outcome) = watch.borrow_and_update().agent.outcome().cloned()
+                    && outcome == expected
+                {
                     return outcome;
                 }
+                watch.changed().await.expect("the agent is alive");
             }
-            panic!("agent event stream closed");
         })
         .await
         .unwrap();

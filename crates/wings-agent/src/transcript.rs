@@ -316,10 +316,6 @@ impl Transcript {
             TranscriptChange::Updated { index }
         }]
     }
-
-    pub(crate) fn message(&self, index: usize) -> Option<&Message> {
-        self.messages.get(index)
-    }
 }
 
 fn display(content: acp::ContentBlock) -> Option<MessageContent> {
@@ -340,6 +336,38 @@ impl std::fmt::Debug for Transcript {
         f.debug_struct("Transcript")
             .field("messages", &self.messages.len())
             .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptSnapshot {
+    revision: u64,
+    messages: Arc<Vec<Message>>,
+}
+
+impl TranscriptSnapshot {
+    pub(crate) fn new(revision: u64, messages: Arc<Vec<Message>>) -> Self {
+        Self { revision, messages }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn messages(&self) -> Arc<Vec<Message>> {
+        self.messages.clone()
+    }
+
+    pub fn message(&self, index: usize) -> Option<&Message> {
+        self.messages.get(index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
     }
 }
 

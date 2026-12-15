@@ -4,12 +4,13 @@ use crate::model::ModelConfig;
 use crate::permission::PermissionView;
 use crate::session::{Capabilities, Command, ConfigOption, SessionId};
 use crate::submission::Submission;
-use crate::transcript::{Message, Role, Transcript, TranscriptChange};
+use crate::transcript::{Role, Transcript, TranscriptChange, TranscriptSnapshot};
+use crate::update::{AgentChanges, AgentUpdate};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1 as acp;
 use std::fmt;
 use std::sync::{Arc, Weak};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TurnId(u64);
@@ -138,19 +139,10 @@ impl TurnOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum AgentEvent {
-    TranscriptChanged(TranscriptChange),
-    StatusChanged(AgentStatus),
-    TurnFinished(TurnOutcome),
-    Resync,
-}
-
-#[derive(Clone, Debug)]
 pub struct AgentSnapshot {
     model: ModelConfig,
     status: AgentStatus,
     session_id: Option<SessionId>,
-    transcript: Transcript,
     config_options: Arc<Vec<ConfigOption>>,
     available_commands: Arc<Vec<Command>>,
     capabilities: Option<Arc<Capabilities>>,
@@ -168,7 +160,6 @@ impl Default for AgentSnapshot {
             model: ModelConfig::default(),
             status: AgentStatus::Ready,
             session_id: None,
-            transcript: Transcript::new(),
             config_options: Arc::default(),
             available_commands: Arc::default(),
             capabilities: None,
@@ -193,14 +184,6 @@ impl AgentSnapshot {
 
     pub fn session_id(&self) -> Option<&SessionId> {
         self.session_id.as_ref()
-    }
-
-    pub fn messages(&self) -> Arc<Vec<Message>> {
-        self.transcript.shared()
-    }
-
-    pub fn message(&self, index: usize) -> Option<&Message> {
-        self.transcript.message(index)
     }
 
     pub fn config_options(&self) -> Arc<Vec<ConfigOption>> {
@@ -244,20 +227,6 @@ impl AgentSnapshot {
     }
 }
 
-pub struct AgentEventReceiver {
-    events: broadcast::Receiver<AgentEvent>,
-}
-
-impl AgentEventReceiver {
-    pub async fn recv(&mut self) -> Option<AgentEvent> {
-        match self.events.recv().await {
-            Ok(event) => Some(event),
-            Err(broadcast::error::RecvError::Lagged(_)) => Some(AgentEvent::Resync),
-            Err(broadcast::error::RecvError::Closed) => None,
-        }
-    }
-}
-
 pub struct Turn {
     id: TurnId,
     outcome: oneshot::Receiver<TurnOutcome>,
@@ -290,8 +259,7 @@ impl fmt::Debug for Turn {
 #[derive(Clone)]
 pub struct Agent {
     id: AgentId,
-    snapshot: watch::Receiver<AgentSnapshot>,
-    events: broadcast::Sender<AgentEvent>,
+    updates: watch::Receiver<Arc<AgentUpdate>>,
     _lifetime: Arc<Lifetime>,
 }
 
@@ -300,16 +268,24 @@ impl Agent {
         self.id
     }
 
-    pub fn snapshot(&self) -> AgentSnapshot {
-        self.snapshot.borrow().clone()
+    pub fn current(&self) -> Arc<AgentUpdate> {
+        self.updates.borrow().clone()
+    }
+
+    pub fn snapshot(&self) -> Arc<AgentSnapshot> {
+        self.current().agent.clone()
+    }
+
+    pub fn transcript(&self) -> Arc<TranscriptSnapshot> {
+        self.current().transcript.clone()
     }
 
     pub fn status(&self) -> AgentStatus {
-        self.snapshot.borrow().status
+        self.updates.borrow().agent.status
     }
 
     pub fn session_id(&self) -> Option<SessionId> {
-        self.snapshot.borrow().session_id.clone()
+        self.updates.borrow().agent.session_id.clone()
     }
     pub async fn resolve_permission(
         &self,
@@ -389,14 +365,8 @@ impl Agent {
             .await;
     }
 
-    pub fn subscribe(&self) -> AgentEventReceiver {
-        AgentEventReceiver {
-            events: self.events.subscribe(),
-        }
-    }
-
-    pub fn watch(&self) -> watch::Receiver<AgentSnapshot> {
-        self.snapshot.clone()
+    pub fn watch(&self) -> watch::Receiver<Arc<AgentUpdate>> {
+        self.updates.clone()
     }
 
     fn lifetime(&self) -> &Lifetime {
@@ -405,14 +375,12 @@ impl Agent {
 
     pub(crate) fn new(
         id: AgentId,
-        snapshot: watch::Receiver<AgentSnapshot>,
-        events: broadcast::Sender<AgentEvent>,
+        updates: watch::Receiver<Arc<AgentUpdate>>,
         lifetime: Arc<Lifetime>,
     ) -> Self {
         Self {
             id,
-            snapshot,
-            events,
+            updates,
             _lifetime: lifetime,
         }
     }
@@ -465,14 +433,19 @@ pub(crate) enum Request {
 
 #[derive(Debug, Default)]
 pub(crate) struct Transition {
-    pub(crate) events: Vec<AgentEvent>,
+    pub(crate) changes: AgentChanges,
     pub(crate) request: Option<Request>,
     settlement: Option<(oneshot::Sender<TurnOutcome>, TurnOutcome)>,
 }
 
 impl Transition {
-    fn event(mut self, event: AgentEvent) -> Self {
-        self.events.push(event);
+    pub(crate) fn state_changed(mut self) -> Self {
+        self.changes.state_changed = true;
+        self
+    }
+
+    pub(crate) fn transcript_change(mut self, change: TranscriptChange) -> Self {
+        self.changes.transcript.push(change);
         self
     }
 
@@ -482,7 +455,7 @@ impl Transition {
     }
 
     pub(crate) fn merge(&mut self, other: Transition) {
-        self.events.extend(other.events);
+        self.changes.merge(other.changes);
         if other.request.is_some() {
             self.request = other.request;
         }
@@ -630,7 +603,11 @@ impl AgentState {
         self.model_refused = None;
         self.error = None;
         self.status_transition(AgentStatus::Ready)
-            .event(AgentEvent::TranscriptChanged(TranscriptChange::Reset))
+            .transcript_change(TranscriptChange::Reset)
+    }
+
+    pub(crate) fn transcript(&self) -> &Transcript {
+        &self.transcript
     }
 
     pub(crate) fn snapshot(&self) -> AgentSnapshot {
@@ -638,7 +615,6 @@ impl AgentState {
             model: self.model.clone(),
             status: self.status,
             session_id: self.session_id.as_ref().map(SessionId::from_acp),
-            transcript: self.transcript.clone(),
             config_options: Arc::new(
                 self.config_options
                     .iter()
@@ -756,8 +732,7 @@ impl AgentState {
         } else {
             model_configuration_steps(&self.requested)
         };
-        let mut transition =
-            Transition::default().event(AgentEvent::TranscriptChanged(TranscriptChange::Reset));
+        let mut transition = Transition::default().transcript_change(TranscriptChange::Reset);
         transition.merge(self.status_transition(AgentStatus::Idle));
         transition.merge(self.advance_model_configuration());
         transition
@@ -1019,27 +994,28 @@ impl AgentState {
     pub(crate) fn apply(&mut self, update: acp::SessionUpdate) -> Transition {
         let update = match update {
             acp::SessionUpdate::AvailableCommandsUpdate(update) => {
-                if self.status != AgentStatus::Disconnected {
-                    self.replace_available_commands(update.available_commands);
+                if self.status == AgentStatus::Disconnected {
+                    return Transition::default();
                 }
-                return Transition::default();
+                self.replace_available_commands(update.available_commands);
+                return Transition::default().state_changed();
             }
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
                 self.replace_options(update.config_options);
-                return Transition::default();
+                return Transition::default().state_changed();
             }
             update => update,
         };
         let mut transition = Transition::default();
         for change in self.transcript.apply(update) {
-            transition = transition.event(AgentEvent::TranscriptChanged(change));
+            transition = transition.transcript_change(change);
         }
         transition
     }
 
     pub(crate) fn show_error(&mut self, message: String) -> Transition {
         self.error = Some(AgentError::new(message));
-        Transition::default()
+        Transition::default().state_changed()
     }
 
     pub(crate) fn finish(
@@ -1064,7 +1040,7 @@ impl AgentState {
                     .last()
                     .is_some_and(|message| message.role != Role::User);
                 let change = self.transcript.push_stopped(replied);
-                transition = transition.event(AgentEvent::TranscriptChanged(change));
+                transition = transition.transcript_change(change);
                 TurnOutcome::Cancelled
             }
             Ok(response) => TurnOutcome::Completed(StopReason::from_acp(response.stop_reason)),
@@ -1114,7 +1090,7 @@ impl AgentState {
             return Transition::default();
         };
         let change = self.transcript.push_submission(submission, content);
-        Transition::default().event(AgentEvent::TranscriptChanged(change))
+        Transition::default().transcript_change(change)
     }
 
     fn status_transition(&mut self, status: AgentStatus) -> Transition {
@@ -1125,7 +1101,7 @@ impl AgentState {
             return Transition::default();
         }
         self.status = status;
-        Transition::default().event(AgentEvent::StatusChanged(status))
+        Transition::default().state_changed()
     }
 
     fn prepare_prompt_for(&mut self, session: acp::SessionId) -> Transition {
@@ -1199,7 +1175,7 @@ impl AgentState {
         }
         self.completed_turns += 1;
         self.outcome = Some(outcome.clone());
-        let mut transition = Transition::default().event(AgentEvent::TurnFinished(outcome.clone()));
+        let mut transition = Transition::default().state_changed();
         transition.settlement = Some((active.result, outcome));
         transition
     }
@@ -1225,8 +1201,7 @@ impl AgentState {
 
 pub(crate) struct AgentEntry {
     pub(crate) state: AgentState,
-    snapshot: watch::Sender<AgentSnapshot>,
-    events: broadcast::Sender<AgentEvent>,
+    updates: watch::Sender<Arc<AgentUpdate>>,
     lifetime: Weak<Lifetime>,
 }
 
@@ -1250,17 +1225,21 @@ impl AgentEntry {
         state: AgentState,
         commands: async_channel::Sender<ClientCommand>,
     ) -> (Self, Agent) {
-        let (snapshot, receiver) = watch::channel(state.snapshot());
-        let (events, _) = broadcast::channel(256);
+        let initial = AgentUpdate {
+            revision: 0,
+            agent: Arc::new(state.snapshot()),
+            transcript: Arc::new(TranscriptSnapshot::new(0, state.transcript().shared())),
+            changes: AgentChanges::default(),
+        };
+        let (updates, receiver) = watch::channel(Arc::new(initial));
         let lifetime = Arc::new(Lifetime {
             id: state.id(),
             commands: commands.clone(),
         });
-        let handle = Agent::new(state.id(), receiver, events.clone(), lifetime.clone());
+        let handle = Agent::new(state.id(), receiver, lifetime.clone());
         let entry = Self {
             state,
-            snapshot,
-            events,
+            updates,
             lifetime: Arc::downgrade(&lifetime),
         };
         (entry, handle)
@@ -1270,17 +1249,42 @@ impl AgentEntry {
         let lifetime = self.lifetime.upgrade()?;
         Some(Agent::new(
             self.state.id(),
-            self.snapshot.subscribe(),
-            self.events.clone(),
+            self.updates.subscribe(),
             lifetime,
         ))
     }
 
     pub(crate) fn publish(&self, transition: Transition) {
-        self.snapshot.send_replace(self.state.snapshot());
-        for event in transition.events {
-            let _ = self.events.send(event);
+        let previous = self.updates.borrow().clone();
+        let state_changed = transition.changes.state_changed;
+        let transcript_changed = !transition.changes.transcript.is_empty();
+        if !state_changed && !transcript_changed {
+            debug_assert_eq!(self.state.snapshot(), *previous.agent);
+            if let Some((result, outcome)) = transition.settlement {
+                let _ = result.send(outcome);
+            }
+            return;
         }
+        let revision = previous.revision + 1;
+        let agent = if state_changed {
+            Arc::new(self.state.snapshot())
+        } else {
+            previous.agent.clone()
+        };
+        let transcript = if transcript_changed {
+            Arc::new(TranscriptSnapshot::new(
+                revision,
+                self.state.transcript().shared(),
+            ))
+        } else {
+            previous.transcript.clone()
+        };
+        self.updates.send_replace(Arc::new(AgentUpdate {
+            revision,
+            agent,
+            transcript,
+            changes: transition.changes,
+        }));
         if let Some((result, outcome)) = transition.settlement {
             let _ = result.send(outcome);
         }
@@ -1289,17 +1293,19 @@ impl AgentEntry {
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::{AgentEvent, AgentStatus, StopReason, Turn, TurnOutcome};
+    use crate::agent::{AgentStatus, StopReason, Turn, TurnOutcome};
     use crate::model::ModelConfig;
     use crate::session::SessionId;
     use crate::submission::Submission;
     use crate::testing::{
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient, fixtures,
     };
+    use crate::update::AgentUpdate;
     use agent_client_protocol::schema::v1::{
         PromptResponse, SessionConfigOptionValue, SessionId as AcpSessionId,
         StopReason as AcpStopReason,
     };
+    use std::sync::Arc;
 
     fn acp_select(
         id: &str,
@@ -1380,7 +1386,7 @@ mod tests {
     async fn the_first_prompt_creates_a_session_and_is_sent_when_it_exists() {
         let agents = TestClient::start();
         let agent = agents.create().await;
-        let _events = agents.record(&agent);
+        let updates = agents.record(&agent);
 
         agents.prompt(&agent, "hello").await;
         agents.create_request().await;
@@ -1399,13 +1405,17 @@ mod tests {
         assert_eq!(crate::testing::prompt_text(&content), "hello");
         agents.wait_status(&agent, AgentStatus::Executing).await;
         assert_eq!(agent.session_id(), Some(SessionId::new("one")));
-        assert_eq!(agent.snapshot().messages().len(), 1);
+        assert_eq!(agent.transcript().messages().len(), 1);
+        let seen = updates.lock().expect("updates");
+        let revisions: Vec<u64> = seen.iter().map(|update| update.revision).collect();
         assert!(
-            _events
-                .lock()
-                .expect("events")
-                .iter()
-                .any(|event| matches!(event, AgentEvent::StatusChanged(AgentStatus::Creating)))
+            revisions.windows(2).all(|pair| pair[0] < pair[1]),
+            "revisions increase monotonically: {revisions:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|update| update.agent.status() == AgentStatus::Creating),
+            "the creating state was published"
         );
     }
 
@@ -1555,8 +1565,8 @@ mod tests {
             panic!("expected a prompt");
         };
         assert_eq!(content.len(), 2);
-        assert_eq!(agent.snapshot().messages().len(), 1);
-        assert_eq!(agent.snapshot().messages()[0].content.len(), 2);
+        assert_eq!(agent.transcript().messages().len(), 1);
+        assert_eq!(agent.transcript().messages()[0].content.len(), 2);
     }
 
     #[tokio::test]
@@ -1944,7 +1954,7 @@ mod tests {
                 .message()
                 .contains("configuration result callback")
         );
-        assert!(agent.snapshot().messages().is_empty());
+        assert!(agent.transcript().messages().is_empty());
 
         let retry = agent.submit(rejection.submission).await.unwrap();
         assert!(old_mail.is_closed());
@@ -2038,10 +2048,10 @@ mod tests {
 
         agents.feed(history("two", "answer two")).await;
         agents
-            .wait(&second, |snapshot| snapshot.messages().len() == 2)
+            .wait(&second, |update| update.messages().len() == 2)
             .await;
-        assert_eq!(first.snapshot().messages().len(), 1);
-        assert_eq!(second.snapshot().messages()[1].text(), "answer two");
+        assert_eq!(first.transcript().messages().len(), 1);
+        assert_eq!(second.transcript().messages()[1].text(), "answer two");
 
         agents.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         assert_eq!(
@@ -2152,6 +2162,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_update_reuses_the_snapshot_it_did_not_change() {
+        let backend = TestClient::start();
+        let agent = backend.open_session("one").await;
+        let updates = backend.record(&agent);
+        let turn = agent.submit(Submission::text("hello")).await.unwrap();
+        assert!(matches!(backend.next().await, Command::Prompt { .. }));
+        backend.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+        turn_result(turn).await;
+        backend.wait_status(&agent, AgentStatus::Idle).await;
+
+        let seen = updates.lock().expect("updates");
+        let mut previous: Option<&Arc<AgentUpdate>> = None;
+        for update in seen.iter() {
+            if let Some(before) = previous
+                && update.follows(before.revision)
+            {
+                assert_eq!(
+                    update.changes.state_changed,
+                    !Arc::ptr_eq(&update.agent, &before.agent),
+                    "a contiguous update rebuilds the snapshot only when the state changed"
+                );
+                assert_eq!(
+                    !update.changes.transcript.is_empty(),
+                    !Arc::ptr_eq(&update.transcript, &before.transcript),
+                    "a contiguous update rebuilds the transcript only when a change was reported"
+                );
+            }
+            previous = Some(update);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_publishes_a_transcript_reset() {
+        let backend = TestClient::start();
+        let agent = backend.open_session("one").await;
+        agent.submit(Submission::text("hello")).await.unwrap();
+        assert!(matches!(backend.next().await, Command::Prompt { .. }));
+        backend.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+        backend.wait_status(&agent, AgentStatus::Idle).await;
+        assert_eq!(agent.transcript().len(), 1);
+        let updates = backend.record(&agent);
+
+        agent.close().await.unwrap();
+        backend.next().await;
+        backend.wait_status(&agent, AgentStatus::Ready).await;
+
+        assert!(agent.transcript().is_empty());
+        let seen = updates.lock().expect("updates");
+        let reset = seen
+            .iter()
+            .find(|update| update.transcript.is_empty())
+            .expect("the reset was published");
+        assert_eq!(
+            reset.changes.transcript,
+            vec![crate::TranscriptChange::Reset]
+        );
+        assert!(
+            reset.changes.state_changed,
+            "the close publishes both at once"
+        );
+    }
+
+    #[tokio::test]
     async fn permissions_are_queued_only_for_sessions_an_agent_holds() {
         let agents = TestClient::start();
         let (unknown, mut unknown_reply) = fixtures::permission("nobody");
@@ -2201,7 +2274,7 @@ mod tests {
     async fn wait_permission(agent: &crate::Agent) -> crate::PermissionView {
         let mut watch = agent.watch();
         for _ in 0..500 {
-            if let Some(active) = watch.borrow_and_update().permission().cloned() {
+            if let Some(active) = watch.borrow_and_update().agent.permission().cloned() {
                 return active;
             }
             if tokio::time::timeout(std::time::Duration::from_millis(20), watch.changed())
@@ -2217,7 +2290,7 @@ mod tests {
     async fn wait_permission_idle(agent: &crate::Agent) {
         let mut watch = agent.watch();
         for _ in 0..500 {
-            if watch.borrow_and_update().permission().is_none() {
+            if watch.borrow_and_update().agent.permission().is_none() {
                 return;
             }
             let _ =
@@ -2318,27 +2391,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_subscriber_is_told_to_resync() {
+    async fn a_late_subscriber_reads_the_latest_state_and_sees_the_gap() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let mut events = agent.subscribe();
+        let mut watch = agent.watch();
+        let start = watch.borrow_and_update().revision;
 
         for ix in 0..300 {
             agents.feed(history("one", &format!(" {ix}"))).await;
         }
-        let told = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match events.recv().await {
-                    Some(AgentEvent::Resync) => return true,
-                    Some(_) => continue,
-                    None => return false,
-                }
-            }
-        })
-        .await
-        .expect("an event");
-        assert!(told, "a subscriber that fell behind is told so");
-        assert_eq!(agent.snapshot().messages().len(), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), watch.changed())
+            .await
+            .expect("an update")
+            .expect("the agent is alive");
+        let update = watch.borrow_and_update().clone();
+        assert!(
+            !update.follows(start),
+            "intermediate revisions were coalesced into one update"
+        );
+        assert_eq!(update.transcript.messages().len(), 1);
+        assert_eq!(
+            update.transcript.messages()[0].text(),
+            agent.transcript().messages()[0].text()
+        );
+        assert_eq!(update.revision, agent.current().revision);
     }
 
     #[tokio::test]
@@ -2370,7 +2446,7 @@ mod tests {
     async fn a_turns_chunks_arrive_before_the_response_that_ends_it() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let mut events = agent.subscribe();
+        let updates = agents.record(&agent);
         let turn = agent.submit(Submission::text("hello")).await.unwrap();
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
 
@@ -2384,31 +2460,38 @@ mod tests {
         assert_eq!(snapshot.status(), AgentStatus::Idle);
         assert_eq!(snapshot.outcome(), Some(&completed));
 
-        let messages = agent.snapshot().messages();
+        let messages = agent.transcript().messages();
         assert_eq!(
             messages.last().map(|message| message.text()),
             Some("first answer".to_owned())
         );
-        let mut changes = 0;
-        loop {
-            match events
-                .events
-                .try_recv()
-                .expect("events published before result")
-            {
-                AgentEvent::TranscriptChanged(_) => changes += 1,
-                AgentEvent::TurnFinished(outcome) if outcome == completed => break,
-                _ => {}
-            }
-        }
-        assert_eq!(changes, 3, "the prompt and both chunks precede completion");
+        let seen = updates.lock().expect("updates");
+        assert!(
+            seen.iter().any(
+                |update| !update.changes.transcript.is_empty() && !update.changes.state_changed
+            ),
+            "a chunk publishes a transcript change without a state change"
+        );
+        let finished = seen
+            .iter()
+            .find(|update| update.agent.outcome() == Some(&completed))
+            .expect("the completion was published");
+        assert!(
+            finished.changes.state_changed,
+            "a completion publishes a state change"
+        );
+        assert_eq!(
+            finished.transcript.messages().last().map(|m| m.text()),
+            Some("first answer".to_owned()),
+            "the last chunk is already in the transcript when the outcome is visible"
+        );
     }
 
     #[tokio::test]
     async fn a_dropped_connection_ends_the_running_turn_as_interrupted() {
         let agents = TestClient::start();
         let agent = agents.open_session("one").await;
-        let events = agents.record(&agent);
+        let updates = agents.record(&agent);
         let turn = agent.submit(Submission::text("hello")).await.unwrap();
         assert!(matches!(agents.next().await, Command::Prompt { .. }));
 
@@ -2429,10 +2512,13 @@ mod tests {
                 .outcome()
                 .is_some_and(|outcome| outcome.is_unknown())
         );
-        assert!(events.lock().expect("events").iter().any(|event| matches!(
-            event,
-            AgentEvent::TurnFinished(crate::TurnOutcome::Interrupted)
-        )));
+        assert!(updates.lock().expect("updates").iter().any(|update| {
+            update.changes.state_changed
+                && update
+                    .agent
+                    .outcome()
+                    .is_some_and(|outcome| outcome.is_unknown())
+        }));
     }
 
     #[tokio::test]
@@ -2491,7 +2577,7 @@ mod tests {
         assert_eq!(snapshot.completed_turns(), 1);
         assert_eq!(snapshot.rejections(), 1);
         assert_eq!(snapshot.outcome(), Some(&TurnOutcome::Rejected(rejection)));
-        assert!(snapshot.messages().is_empty());
+        assert!(agent.transcript().messages().is_empty());
     }
 }
 
@@ -2590,7 +2676,7 @@ mod closing_tests {
             .await;
         agents.wait_status(&second, AgentStatus::Idle).await;
 
-        let messages = second.snapshot().messages();
+        let messages = second.transcript().messages();
         assert_eq!(
             messages
                 .iter()
@@ -2674,7 +2760,7 @@ mod submission_tests {
             ]
         );
 
-        let message = &agent.snapshot().messages()[0];
+        let message = &agent.transcript().messages()[0];
         assert_eq!(message.text(), "the questionthe file");
         assert_eq!(message.submission.as_deref(), Some(&submission));
     }
@@ -2733,7 +2819,7 @@ mod submission_tests {
             panic!("expected a prompt");
         };
         assert_eq!(content, vec![block("question"), block("file")]);
-        let message = &agent.snapshot().messages()[0];
+        let message = &agent.transcript().messages()[0];
         assert_eq!(message.submission.as_deref(), Some(&submission));
     }
 
@@ -2762,7 +2848,7 @@ mod submission_tests {
             .await;
         agents.wait_status(&agent, AgentStatus::Idle).await;
 
-        let messages = agent.snapshot().messages();
+        let messages = agent.transcript().messages();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "replayed");
         assert!(
@@ -2846,7 +2932,11 @@ mod available_command_tests {
         report(&agents, "one", vec![command("first")]).await;
         watch.changed().await.unwrap();
         assert_eq!(
-            watch.borrow_and_update().available_commands().as_slice(),
+            watch
+                .borrow_and_update()
+                .agent
+                .available_commands()
+                .as_slice(),
             [command("first")]
         );
         report(&agents, "one", vec![command("second")]).await;

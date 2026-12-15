@@ -1,6 +1,7 @@
 use wings_agent::{
-    Agent, AgentClient, AgentEvent, AgentSnapshot, AgentStatus, Launch, Message, ModelConfig,
-    SessionQuery, StopReason, Submission, TranscriptChange, Turn, TurnId, TurnOutcome,
+    Agent, AgentClient, AgentSnapshot, AgentStatus, AgentUpdate, Launch, Message, ModelConfig,
+    SessionQuery, StopReason, Submission, TranscriptChange, TranscriptSnapshot, Turn, TurnId,
+    TurnOutcome,
 };
 #[test]
 fn the_public_api_needs_no_runtime() {
@@ -24,7 +25,8 @@ fn the_public_api_needs_no_runtime() {
     fn send<T: Send>() {}
     send::<Agent>();
     send::<AgentClient>();
-    send::<AgentEvent>();
+    send::<AgentUpdate>();
+    send::<TranscriptSnapshot>();
     send::<AgentSnapshot>();
     send::<TranscriptChange>();
     send::<Message>();
@@ -70,7 +72,8 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
         snapshot.rejection().is_none(),
         "the submission was delivered"
     );
-    let reply = snapshot
+    let reply = agent
+        .transcript()
         .messages()
         .iter()
         .filter(|message| message.role == wings_agent::Role::Assistant)
@@ -122,7 +125,7 @@ async fn the_client_lists_and_resumes_stored_sessions() {
             .await
             .expect("an agent for a stored session");
         let mut watch = agent.watch();
-        while watch.borrow().status() != AgentStatus::Idle {
+        while watch.borrow().agent.status() != AgentStatus::Idle {
             if tokio::time::timeout(std::time::Duration::from_secs(60), watch.changed())
                 .await
                 .is_err()

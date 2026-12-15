@@ -527,7 +527,7 @@ impl AgentRuntime {
                     entry
                         .state
                         .set_capabilities(Some(connection.capabilities()));
-                    entry.publish(Transition::default());
+                    entry.publish(Transition::default().state_changed());
                 }
                 self.agents.insert(id, entry);
                 let _ = reply.send(Ok(handle));
@@ -761,7 +761,7 @@ impl AgentRuntime {
                 let capabilities = connection.capabilities();
                 for entry in self.agents.values_mut() {
                     entry.state.set_capabilities(Some(capabilities.clone()));
-                    entry.publish(Transition::default());
+                    entry.publish(Transition::default().state_changed());
                 }
                 self.connection = Some(connection);
                 self.mail = Some(mail);
@@ -802,7 +802,7 @@ impl AgentRuntime {
         entry
             .state
             .set_capabilities(self.connection.as_ref().map(Connection::capabilities));
-        entry.publish(Transition::default());
+        entry.publish(Transition::default().state_changed());
         self.agents.insert(id, entry);
         if let Some(loading) = self.loading.get_mut(&session) {
             loading.waiting = Some(id);
@@ -919,7 +919,7 @@ impl AgentRuntime {
                 .and_then(|session| self.queue.view_for_session(session));
             if entry.state.snapshot().permission() != view.as_ref() {
                 entry.state.set_permission(view);
-                entry.publish(Transition::default());
+                entry.publish(Transition::default().state_changed());
             }
         }
     }
@@ -1168,7 +1168,7 @@ impl AgentRuntime {
                     _ => entry.state.disconnect(failure.cloned()),
                 }
             };
-            entry.publish(transition);
+            entry.publish(transition.state_changed());
         }
     }
 
@@ -1535,7 +1535,7 @@ mod shutdown_tests {
         };
         assert_eq!(rejection.submission.input_text(), "held for creation");
         assert_eq!(rejection.error.message(), "the agent runtime shut down");
-        assert!(pending_handle.snapshot().messages().is_empty());
+        assert!(pending_handle.transcript().messages().is_empty());
         assert_eq!(ready_handle.snapshot().completed_turns(), 1);
         assert_eq!(
             ready_handle.snapshot().outcome(),
@@ -1580,7 +1580,7 @@ mod shutdown_tests {
         let snapshot = agent.snapshot();
         assert_eq!(snapshot.completed_turns(), 1);
         assert!(snapshot.rejection().is_none());
-        assert_eq!(snapshot.messages()[0].text(), "uncertain prompt");
+        assert_eq!(agent.transcript().messages()[0].text(), "uncertain prompt");
 
         let retry = agent.submit(Submission::text("new prompt")).await.unwrap();
         assert_eq!(backend.connection_count(), 2);
@@ -1628,7 +1628,7 @@ mod shutdown_tests {
                 content: vec!["new prompt".into()]
             }
         );
-        let messages = agent.snapshot().messages();
+        let messages = agent.transcript().messages();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "new prompt");
         assert_eq!(agent.snapshot().completed_turns(), 1);

@@ -10,8 +10,8 @@ use gpui_kit::*;
 use std::rc::Rc;
 use std::sync::Arc;
 use wings_agent::{
-    Agent, AgentClient, AgentError, AgentEvent, AgentSnapshot, AgentStatus, Message, ModelConfig,
-    SessionId, Submission, TranscriptChange,
+    Agent, AgentClient, AgentError, AgentStatus, AgentUpdate, Message, ModelConfig, SessionId,
+    Submission, TranscriptChange,
 };
 
 /// Draft changes the screen applies after accepting or failing a prompt.
@@ -37,8 +37,9 @@ pub(crate) struct Chat {
     /// The model the next conversation starts on when the agent reports no
     /// options of its own: what `model.json` said.
     model: ModelConfig,
-    /// The agent's published state, kept here so a view reads it synchronously.
-    snapshot: AgentSnapshot,
+    /// The agent's latest published state, kept here so a view reads it
+    /// synchronously.
+    update: Arc<AgentUpdate>,
     /// How many rejections this chat has already given back, so the same one is
     /// not restored twice.
     rejections: u64,
@@ -46,7 +47,6 @@ pub(crate) struct Chat {
     load_error: Option<AgentError>,
     /// True while a picked session is on its way; the previous one stays shown.
     loading: bool,
-    _events: Task<()>,
     _watch: Task<()>,
     _loading: Option<Task<()>>,
 }
@@ -58,19 +58,17 @@ impl Chat {
         model: ModelConfig,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snapshot = agent.snapshot();
-        let rejections = snapshot.rejections();
-        let events = Self::follow_events(&agent, cx);
-        let watch = Self::follow_snapshot(&agent, cx);
+        let update = agent.current();
+        let rejections = update.agent.rejections();
+        let watch = Self::follow_updates(&agent, cx);
         Self {
             client,
             agent,
             model,
-            snapshot,
+            update,
             rejections,
             load_error: None,
             loading: false,
-            _events: events,
             _watch: watch,
             _loading: None,
         }
@@ -153,12 +151,12 @@ impl Chat {
             let (agent, loaded) = cx
                 .background_spawn(async move {
                     let mut watch = agent.watch();
-                    while !watch.borrow().status().is_ready() {
+                    while !watch.borrow().agent.status().is_ready() {
                         if watch.changed().await.is_err() {
                             break;
                         }
                     }
-                    let loaded = watch.borrow().status() == AgentStatus::Idle;
+                    let loaded = watch.borrow().agent.status() == AgentStatus::Idle;
                     (agent, loaded)
                 })
                 .await;
@@ -188,7 +186,7 @@ impl Chat {
 
     /// Model, thinking effort and whatever else the agent offers for this session.
     pub(crate) fn config_options(&self) -> Rc<Vec<ConfigOption>> {
-        Rc::new(options(&self.snapshot.config_options()))
+        Rc::new(options(&self.update.agent.config_options()))
     }
 
     pub(crate) fn set_config_choice(
@@ -222,7 +220,7 @@ impl Chat {
     /// The transcript as the agent published it. Shared, so a screen that only
     /// reads it costs nothing; there is no copy per frame.
     pub(crate) fn messages(&self) -> Arc<Vec<Message>> {
-        self.snapshot.messages()
+        self.update.messages()
     }
 
     pub(crate) fn agent(&self) -> Agent {
@@ -233,29 +231,29 @@ impl Chat {
         if self.loading {
             return AgentStatus::Loading;
         }
-        self.snapshot.status()
+        self.update.agent.status()
     }
 
     pub(crate) fn id(&self) -> Option<SessionId> {
-        self.snapshot.session_id().cloned()
+        self.update.agent.session_id().cloned()
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
         self.load_error
             .clone()
-            .or_else(|| self.snapshot.error().cloned())
+            .or_else(|| self.update.agent.error().cloned())
     }
 
     /// True while a config change is on its way to the agent.
     pub(crate) fn configuring(&self) -> bool {
-        self.snapshot.is_configuring()
+        self.update.agent.is_configuring()
     }
 
     /// What a conversation created now would run on: the agent's confirmed
     /// choices when it reports them, otherwise the model Wings started with.
     fn next_model(&self) -> ModelConfig {
         let choice = |id: &str| {
-            current(&self.snapshot.config_options(), id).filter(|current| !current.is_empty())
+            current(&self.update.agent.config_options(), id).filter(|current| !current.is_empty())
         };
         ModelConfig {
             provider_id: choice("provider").unwrap_or_else(|| self.model.provider_id.clone()),
@@ -266,10 +264,9 @@ impl Chat {
     }
 
     fn adopt(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        self.snapshot = agent.snapshot();
-        self.rejections = self.snapshot.rejections();
-        self._events = Self::follow_events(&agent, cx);
-        self._watch = Self::follow_snapshot(&agent, cx);
+        self.update = agent.current();
+        self.rejections = self.update.agent.rejections();
+        self._watch = Self::follow_updates(&agent, cx);
         self.agent = agent;
         // The new agent's transcript replaces the old one wholesale; nothing of
         // the previous conversation can be applied to it.
@@ -277,43 +274,17 @@ impl Chat {
         cx.notify();
     }
 
-    /// Forwards the transcript changes a screen applies one message at a time.
-    fn follow_events(agent: &Agent, cx: &mut Context<Self>) -> Task<()> {
-        let chat = cx.weak_entity();
-        let mut events = agent.subscribe();
-        cx.spawn(async move |_, cx| {
-            loop {
-                let Some((receiver, event)) = cx
-                    .background_spawn(crate::follow::next_agent_event(events))
-                    .await
-                else {
-                    return;
-                };
-                events = receiver;
-                let change = match event {
-                    AgentEvent::TranscriptChanged(change) => change,
-                    // Events were lost; the screen re-reads the snapshot instead.
-                    AgentEvent::Resync => TranscriptChange::Reset,
-                    _ => continue,
-                };
-                let Some(chat) = chat.upgrade() else {
-                    return;
-                };
-                chat.update(cx, |_, cx| cx.emit(ChatEvent::Transcript(change)));
-            }
-        })
-    }
-
-    /// Keeps the snapshot current, so every change repaints the screen. The
-    /// transcript is read from it, never copied: a streamed chunk touches one
-    /// message.
-    fn follow_snapshot(agent: &Agent, cx: &mut Context<Self>) -> Task<()> {
+    /// Keeps the agent's latest state and forwards the transcript changes a
+    /// screen applies one message at a time. A revision that does not follow the
+    /// previous one means the runtime coalesced updates, so the screen rebuilds
+    /// from the snapshot instead of applying a partial change.
+    fn follow_updates(agent: &Agent, cx: &mut Context<Self>) -> Task<()> {
         let chat = cx.weak_entity();
         let mut watch = agent.watch();
         watch.mark_changed();
         cx.spawn(async move |_, cx| {
             loop {
-                let Some((receiver, snapshot)) =
+                let Some((receiver, update)) =
                     cx.background_spawn(crate::follow::next_value(watch)).await
                 else {
                     return;
@@ -323,13 +294,22 @@ impl Chat {
                     return;
                 };
                 chat.update(cx, |chat, cx| {
-                    let restored = snapshot.rejections() > chat.rejections;
-                    chat.snapshot = snapshot;
+                    let contiguous = update.follows(chat.update.revision);
+                    let restored = update.agent.rejections() > chat.rejections;
+                    let changes = if contiguous {
+                        update.changes.transcript.clone()
+                    } else {
+                        vec![TranscriptChange::Reset]
+                    };
+                    chat.update = update;
+                    for change in changes {
+                        cx.emit(ChatEvent::Transcript(change));
+                    }
                     cx.notify();
                     // A prompt that never left comes back to the composer. The
-                    // snapshot carries it even if an event was missed.
-                    if restored && let Some(rejection) = chat.snapshot.rejection() {
-                        chat.rejections = chat.snapshot.rejections();
+                    // snapshot carries it even if a revision was skipped.
+                    if restored && let Some(rejection) = chat.update.agent.rejection() {
+                        chat.rejections = chat.update.agent.rejections();
                         cx.emit(ChatEvent::RestoreDraft(rejection.submission.input_text()));
                     }
                 });
