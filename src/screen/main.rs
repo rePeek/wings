@@ -314,8 +314,8 @@ impl MainScreen {
             return;
         }
 
-        let client = self.client.clone();
-        let settings = cx.new(|cx| SettingsScreen::new(client.clone(), self.config.clone(), cx));
+        let config = self.config.clone();
+        let settings = cx.new(|cx| SettingsScreen::new(config, cx));
         let weak = cx.entity().downgrade();
         SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
             if let Some(owner) = weak.upgrade() {
@@ -325,8 +325,6 @@ impl MainScreen {
                 });
             }
         });
-        cx.spawn(async move |_, _| client.refresh_providers().await)
-            .detach();
         self.settings = Some(settings);
         cx.notify();
     }
@@ -370,18 +368,6 @@ impl Render for MainScreen {
                 cx.listener(|this, _: &OpenSessions, window, cx| this.open_sessions(window, cx)),
             )
             .child(self.chat_screen.clone())
-    }
-}
-
-/// The model a new conversation starts on: `model.json` when it names one,
-/// otherwise what Goose considers its default.
-pub(crate) fn initial_model(client: &AgentClient, model: ModelConfig) -> ModelConfig {
-    if model.is_empty() {
-        client
-            .block_on(client.load_default_model())
-            .unwrap_or(model)
-    } else {
-        model
     }
 }
 

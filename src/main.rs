@@ -27,7 +27,6 @@ fn main() {
         .expect("start the agent client");
         // The first agent belongs to the application, like the client: it is
         // created once, before any frame draws, and handed to the window.
-        let model = screen::main::initial_model(&client, model);
         let agent = client
             .block_on(client.create(model.clone()))
             .expect("the agent runtime is available at start-up");
