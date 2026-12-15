@@ -56,11 +56,26 @@ async fn an_agent_runs_on_the_configuration_goose_already_has() {
         .expect("the turn should finish")
         .expect("the runtime delivered the outcome");
     assert_eq!(outcome, TurnOutcome::Completed(StopReason::EndTurn));
+    let snapshot = agent.snapshot();
     assert!(
-        !agent.snapshot().model().is_empty(),
-        "the session reports the model Goose chose: {:?}",
-        agent.snapshot().model()
+        snapshot.model().provider().is_some(),
+        "the session reports the provider Goose chose: {:?}",
+        snapshot.model()
     );
+    assert!(
+        snapshot.model().model().is_some(),
+        "the session reports the model Goose chose: {:?}",
+        snapshot.model()
+    );
+    assert_eq!(snapshot.status(), AgentStatus::Idle);
+    let reply = agent
+        .transcript()
+        .messages()
+        .iter()
+        .filter(|message| message.role == wings_agent::Role::Assistant)
+        .map(|message| message.text())
+        .collect::<String>();
+    assert!(!reply.trim().is_empty(), "the agent answered: {reply:?}");
     client.shutdown().await.expect("the runtime stops");
 }
 

@@ -80,22 +80,11 @@ impl PendingPermission {
 }
 
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
-    let mut config = AcpAgentConfig::new("goose")
-        .arg("acp")
-        .env("GOOSE_DISABLE_KEYRING", "1");
+    let mut config = AcpAgentConfig::new("goose").arg("acp");
     if let Some(root) = root {
         config = config.env("GOOSE_PATH_ROOT", root.to_string_lossy().into_owned());
     }
     config
-}
-
-fn client_meta() -> Meta {
-    let mut meta = Meta::new();
-    meta.insert(
-        "goose".into(),
-        serde_json::json!({"customNotifications": true}),
-    );
-    meta
 }
 
 pub(crate) fn session_meta(provider: Option<&str>) -> Option<Meta> {
@@ -216,8 +205,7 @@ impl Connection {
             let Ok(to) = ready_rx.await else {
                 return std::future::pending().await;
             };
-            let mut request = InitializeRequest::new(ProtocolVersion::V1);
-            request.client_capabilities.meta = Some(client_meta());
+            let request = InitializeRequest::new(ProtocolVersion::V1);
             let response = to
                 .send_request(request)
                 .block_task()
@@ -421,12 +409,9 @@ mod goose_tests {
                 .environment()
                 .contains_key("GOOSE_PATH_ROOT")
         );
-        assert_eq!(
-            config
-                .environment()
-                .get("GOOSE_DISABLE_KEYRING")
-                .map(String::as_str),
-            Some("1")
+        assert!(
+            !config.environment().contains_key("GOOSE_DISABLE_KEYRING"),
+            "the keyring policy belongs to Goose, not to Wings"
         );
     }
 

@@ -44,7 +44,7 @@ provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goos
 cargo test -- --ignored --nocapture
 ```
 
-被忽略的测试还覆盖一次真实的 prompt 往返、agent 在 `session/new` 上报告的配置项，以及有请求挂起时的限时关闭。它们需要 `GOOSE_PROVIDER` 和 `GOOSE_MODEL` 指向 Wings 的 Goose 根；没有这两个变量时会打印 `skipped`，而不是失败。
+被忽略的测试分两类配置要求：`an_agent_runs_on_the_configuration_goose_already_has` 只需要 Goose 已经配置好（`goose configure` 或环境变量），验证零覆盖、纯跟随后端默认配置；需要显式指定模型的那几条（`an_agent_runs_a_turn_on_a_real_goose` 等）则要求 `GOOSE_PROVIDER` 和 `GOOSE_MODEL`，缺失时会打印 `skipped` 而不是失败。其余 ignored 测试覆盖 agent 在 `session/new` 上报告的配置项和有请求挂起时的限时关闭。
 
 仍需人工验证：对真实工具调用的权限互操作、live turn 期间的取消、以及 turn 进行中 agent 崩溃。
 
