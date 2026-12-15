@@ -12,17 +12,17 @@ just run
 
 ## 第一条消息发生了什么
 
-还没有会话时，第一次 `Enter` 会向 agent 申请一个会话，并保留草稿。`session/new` 成功后，agent 应用它的模型——provider 随会话请求一起发出，然后模型和思考强度通过 Goose 报告的配置项来选择——这之后草稿才作为第一条 prompt 发出。如果 agent 起不来、没有 provider，或者拒绝该模型，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。稍后再启动 Goose 或配置 provider，只需要再按一次 `Enter`，Wings 会自己重连。
+还没有会话时，第一次 `Enter` 会向 agent 申请一个会话，并保留草稿。`session/new` 成功后，agent 应用它的模型——`ModelConfig` 里点名的 provider 随会话请求一起发出，模型和思考强度则通过 Goose 报告的配置项来选择——这之后草稿才作为第一条 prompt 发出。如果 agent 起不来、没有 provider，或者拒绝该模型，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。稍后再启动 Goose 或配置 provider，只需要再按一次 `Enter`，Wings 会自己重连。
 
 ## 选择模型
 
-provider、凭据以及它们报告的模型列表都归 Goose。Wings 只保留一个自己的文件 `model.json`，放在数据目录里（`WINGS_DATA_DIR`，否则是与 `config.json` 同级的平台数据目录）：
+provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goose configure` 配置。Wings 只认一个自己的文件 `model.json`，放在数据目录里（`WINGS_DATA_DIR`，否则是与 `config.json` 同级的平台数据目录）：
 
 ```json
 { "providerId": "openai", "modelId": "gpt-5", "thinkingEffort": "high" }
 ```
 
-每个字段都是可选的。没有文件、文件为空，或文件里什么都没指定，都表示“让 Goose 决定”：新会话使用 Goose 配置的 provider 和模型启动，输入区显示该会话实际在用什么。在输入区选定的模型会带到下一次 `Ctrl+N`。会话无法应用的模型会被报告出来，而不是被悄悄替换成默认值。
+每个字段都是可选的，含义是**对 Goose 默认配置的覆盖**：字段为空跟随后端，非空则由标准 `session/set_config_option` 应用到会话（断线恢复时会重新应用）。没有文件、文件为空，或文件里什么都没指定，都表示“让 Goose 决定”：新会话按 Goose 自己的配置启动，输入区显示该会话实际在用什么。在输入区选定的模型会带到下一次 `Ctrl+N`。会话无法应用的模型会被报告出来，而不是被悄悄替换成默认值。
 
 ## 已实现的基线
 
@@ -30,7 +30,7 @@ provider、凭据以及它们报告的模型列表都归 Goose。Wings 只保留
 
 关闭时要求 agent 取消正在运行的 turn、断开连接，并把等待上限压在两秒，避免残留任务挂住窗口；子进程随连接一起清理。
 
-空闲时按 `Ctrl+,`（macOS 上是 `Cmd+,`）打开原生设置对话框。外观设置切换浅色/深色和字号，不会启动 agent，并会被记住供下次运行使用。Models 页面列出 Goose 的 provider，编辑订阅或 API key 的配置以及默认 provider/模型；模型设置缺失或不完整只影响下一次聊天，绝不会改动已经打开的会话。
+空闲时按 `Ctrl+,`（macOS 上是 `Cmd+,`）打开原生设置对话框。外观设置切换浅色/深色和字号，不会启动 agent，并会被记住供下次运行使用。设置里没有模型或 provider 页：这些配置只属于 Goose。
 
 未实现：重命名或删除已存会话、搜索 agent 尚未列出的会话、同时存在多个会话、切换不同的 agent。会话切换只在 agent 空闲时允许：turn 运行、取消或配置期间选择器会拒绝，并说明原因。连接断开后会话保留：下一条消息会重新加载它，并且绝不重放丢失的那条 prompt，因为 Goose 可能已经执行了该轮的一部分。
 
@@ -50,9 +50,9 @@ cargo test -- --ignored --nocapture
 
 ## agent crate
 
-agent 做的事情都在 `crates/wings-agent` 里，它不依赖 GPUI：ACP 连接、client actor、各个 agent、provider 目录、权限队列和 transcript。Wings 依赖它，反过来不成立，这由 Cargo 强制。
+agent 做的事情都在 `crates/wings-agent` 里，它不依赖 GPUI：ACP 连接、client actor、各个 agent、权限队列和 transcript。Wings 依赖它，反过来不成立，这由 Cargo 强制。
 
-v1 的公共 API 有两个服务句柄：`AgentClient` 负责运行时、provider 操作和会话查询；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 的更新来自 `client.watch_providers()`。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为一个带 revision 的 `AgentUpdate`（`agent.watch()`），它同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
+v1 的公共 API 有两个服务句柄：`AgentClient` 负责运行时、会话查询和命令发现；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 与凭据由 Goose 管理，Wings 既不读取也不修改它们。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为一个带 revision 的 `AgentUpdate`（`agent.watch()`），它同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
 
 同一个 crate 可以脱离窗口使用：
 

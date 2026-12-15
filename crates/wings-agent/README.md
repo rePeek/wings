@@ -4,7 +4,7 @@ Wings 的 agent 能力层：一个不依赖 GPUI、不依赖应用数据目录�
 与本机的 `goose acp` 进程对话，并把结果整理成应用程序可以直接使用的领域模型。
 
 - 唯一的外部协议依赖是 `agent-client-protocol`（ACP SDK）。
-- 公共 API 只有两个服务句柄：`AgentClient`（运行时、provider、会话查询）和
+- 公共 API 只有两个服务句柄：`AgentClient`（运行时、会话查询、命令发现）和
   `Agent`（turn、快照、会话配置、权限决策）。
 - ACP 类型不出现在公共签名里；领域类型与 ACP 的转换集中在各模块的
   `from_acp` / `to_acp`。
@@ -54,15 +54,12 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 
 | 类型 | 结构 | 说明 |
 | --- | --- | --- |
-| `AgentClient` | `inner: Arc<ClientInner>` | 可克隆。`ClientInner` 持 `commands`、`closed`、`providers`、`events`、runtime handle、线程句柄。`Drop` 时发一次 `Shutdown`。 |
+| `AgentClient` | `inner: Arc<ClientInner>` | 可克隆。`ClientInner` 持 `commands`、`closed`、runtime handle、线程句柄。`Drop` 时发一次 `Shutdown`。 |
 | `Agent` | `id`、`updates: watch::Receiver<Arc<AgentUpdate>>`、`_lifetime: Arc<Lifetime>` | 可克隆。`current()` 返回最新一次发布的完整更新，`snapshot()` / `transcript()` 各取一半；写操作转成 `ClientCommand`。最后一个句柄被丢弃时 `Lifetime::drop` 发 `Release`。 |
 | `Turn` | `id`、`outcome: oneshot::Receiver<TurnOutcome>`、`_lifetime: Arc<Lifetime>` | 单次消费。`result()` 只等结算，不读快照、不订阅事件。丢弃 `Turn` 不会取消 turn。 |
 
-`AgentClient` 的公开面：`start` / `start_with`、`block_on`、provider 相关
-（`provider_snapshot`、`watch_providers`、`refresh_providers`、`sign_in`、
-`save_provider`、`remove_provider`、`set_default_model`、`load_default_model`）、
-`create`、`open`、`list_sessions_page`、
-`capabilities`、`list_available_commands`、`shutdown`。
+`AgentClient` 的公开面：`start` / `start_with`、`block_on`、`create`、`open`、
+`list_sessions_page`、`capabilities`、`list_available_commands`、`shutdown`。
 
 `Agent` 的公开面：`id`、`current`、`snapshot`、`transcript`、`status`、`session_id`、
 `watch`、`submit`、`cancel`、`close`、`set_config_choice`、`show_error`、
@@ -163,8 +160,8 @@ pub struct ResourceLink { pub name, pub uri, pub description, pub mime_type, pub
 ```
 
 `Submission::assemble()` 在构造 `Request::Prompt` 时把 `input` 与 `attachments` 拼成
-`Vec<acp::ContentBlock>`，这是内容跨到 ACP 的唯一位置。`ModelConfig` 是 provider
-目录与 agent 之间唯一共享的值。
+`Vec<acp::ContentBlock>`，这是内容跨到 ACP 的唯一位置。`ModelConfig` 是对后端默认
+配置的可选覆盖：空字段表示跟随后端，非空则由标准 `session/set_config_option` 应用。
 
 ### 2.5 会话、能力与配置
 
@@ -202,23 +199,7 @@ pub struct TranscriptSnapshot { revision: u64, messages: Arc<Vec<Message>> }
 它只有读方法（`revision`、`messages`、`message`、`len`、`is_empty`）。`MessageId`
 在重建时分配，所以只用于渲染身份。
 
-### 2.7 Provider
-
-| 类型 | 结构 | 说明 |
-| --- | --- | --- |
-| `Provider` | `id`、`name`、`description`、`configured`、`acp`、`visible_in_setup`、`deprecated`、`models`、`default_model`、`config_keys` | 反序列自 Goose 的 `_goose/unstable/providers` 扩展 |
-| `ConfigKey` | `name`、`label`、`secret`、`required`、`oauth_flow`、`device_code_flow` | 保存 API key 表单 |
-| `ProviderModel` | `id` | |
-| `Defaults` | `provider_id`、`model_id` | |
-| `DeviceCode` | `provider`、`code`、`uri` | 设备码登录 |
-| `RequestState` | `Idle` / `Loading` / `Authenticating(String)` | 忙碌态来源 |
-| `ProvidersSnapshot` | `providers`、`defaults`、`state`、`device_code`、`error` | 由 `watch` 发布 |
-
-辅助判定函数：`visible_in_models`、`uses_api_key`、`editable_keys`、`needs_sign_in`。
-`Providers`（内部）是命令发送端 + `watch` 缓存；它对外的动作都转成
-`ClientCommand::Providers`。
-
-### 2.8 权限
+### 2.7 权限
 
 ```rust
 pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub description: String, pub options: Vec<(String, String)> }
@@ -227,7 +208,7 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 只有一个可见类型：活动请求随该 agent 的快照发布，答复走
 `Agent::resolve_permission`。队列本身（`PermissionQueue`）是内部的，登记
 `PendingPermission` 并按会话过滤。
-### 2.9 内部类型
+### 2.8 内部类型
 
 | 类型 | 结构 / 形态 | 由谁持有 |
 | --- | --- | --- |
@@ -239,7 +220,7 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 | `Transition` | `changes: AgentChanges`、`request: Option<Request>`（至多一个）、`settlement: Option<(oneshot::Sender, TurnOutcome)>` | `AgentState` 产出，`AgentRuntime` 消费 |
 | `Step` | `id`、`value`、`required` | 配置事务的一步 |
 | `Lifetime` | `id`、`commands` | `Agent` / `Turn` 共享；`Drop` 发 `Release` |
-| `AgentRuntime` | 连接与身份：`connect`、`working_dir`、`commands`、`next_agent`、`mail`、`inbox`、`connection`、`isolated_connection`；索引：`agents`、`sessions`、`loading`、`dirs`、`early_commands`、`creating`；发布：`providers`、`queue`、`events` | 线程内独占 |
+| `AgentRuntime` | 连接与身份：`connect`、`working_dir`、`commands`、`next_agent`、`mail`、`inbox`、`connection`、`isolated_connection`；索引：`agents`、`sessions`、`loading`、`dirs`、`early_commands`、`creating`；发布：`queue` | 线程内独占 |
 | `ClientCommand` | 14 个稳定变体（另有 3 个 `#[cfg(test)]`），除 `ShowError`/`Release`/`Shutdown` 外都带 `reply: oneshot::Sender<Result<T, AgentError>>` | mailbox |
 | `Mail` | `Session(Box<SessionNotification>)` / `Permission(Box<PendingPermission>)` / `DeviceCode(DeviceCode)` / `Outcome(Outcome)` | inbox |
 | `Outcome` | `Created` / `Loaded` / `TurnFinished` / `Options` / `Listed`，每个带所属 `agent` 或 `session` | 回调投递 |
@@ -250,10 +231,9 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 | `Connection` | `to: ConnectionTo<Agent>`、`caps`、`stop`、`task`、`task_ended` | `AgentRuntime` |
 | `Closing` | `to` + `task_ended` | 用于 `select!` 侦测传输关闭 |
 | `PendingPermission` | 一次权限请求 + 答复通道 | `permission.rs` |
-| `Providers` | `commands` + `watch` 缓存 | `ClientInner` / `AgentRuntime` |
 | `Connect` | `Arc<dyn Fn(Sender<Mail>) -> BoxFuture<'static, Result<Connection, String>> + Send + Sync>` | 可替换：生产用 `Connection::open`，测试夹具用它注入假后端 |
 
-### 2.10 测试夹具（`feature = "testing"`，`#[cfg(test)]`）
+### 2.9 测试夹具（`feature = "testing"`，`#[cfg(test)]`）
 
 `TestClient` 用一个 `Connect` 注入一个进程内 ACP agent：
 
@@ -274,9 +254,9 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 AgentClient::start_with(Launch)
   ├─ 起 tokio 多线程 runtime，拿 Handle
   ├─ 建 async_channel 命令队列 (mailbox)
-  ├─ Providers::new(commands) / PermissionQueue::new()
+  ├─ PermissionQueue::new()
   ├─ connect: Connect = |mail| Connection::open(goose_root, mail)
-  ├─ AgentRuntime { connect, commands, providers, queue, ... }
+  ├─ AgentRuntime { connect, commands, queue, ... }
   ├─ std::thread::spawn → runtime.block_on(AgentRuntime::run(mailbox))
   └─ 返回 AgentClient { inner }
 ```
@@ -379,7 +359,6 @@ initialize 注册的处理函数（acp.rs）
   ├─ permission request     → Mail::Permission → inbox
   │    └─ on_mail → 有主的会话才入队；否则立刻 select(None)
   │         └─ sync_permissions → 逐个 agent 的 state.set_permission(publish)
-  ├─ provider 设备码        → Mail::DeviceCode → Providers::on_device_code（直接写 watch）
   └─ 响应                   → Mail::Outcome
 ```
 
@@ -404,7 +383,6 @@ Agent::cancel → ClientCommand::Cancel → AgentState::cancel
 传输关闭 → select! 的 closed 分支 → close_and_drain_connection → finalize_connection_end
   ├─ 每个 agent: AgentState::disconnect（保留 session_id，status = Disconnected）
   ├─ 未发出的 prompt 退回
-  └─ providers.on_disconnected()
 
 Disconnected 下再 submit
   ├─ status(Loading) + request(LoadSession{session})
@@ -432,19 +410,7 @@ Agent::resolve_permission(id, selection)
 
 加载中的会话收到的请求直接取消；不属于任何会话的请求同样取消。
 
-### 3.8 Provider
-
-```
-AgentClient::refresh_providers / sign_in / save_provider / remove_provider / set_default_model
-  └─ Providers::* → ClientCommand::Providers{action, reply}
-       ├─ connected().await（必要时先建连接）
-       └─ tokio::spawn(apply_providers(&to, action)) → reply
-```
-
-`watch_providers()` 给出 `ProvidersSnapshot` 的订阅；设备码通知从
-`Mail::DeviceCode` 进入后由 `Providers::on_device_code` 更新。
-
-### 3.9 释放与关闭
+### 3.8 释放与关闭
 
 ```
 最后一个 Agent / Turn 句柄 drop → Lifetime::drop → ClientCommand::Release
@@ -463,7 +429,7 @@ Agent::close → ClientCommand::CloseSession → AgentState::unbind
 `AgentClient::shutdown`：发 `ClientCommand::Shutdown` → actor 结算并关连接 →
 runtime `shutdown_timeout(2s)` → join 线程。
 
-### 3.10 读取方如何消费更新
+### 3.9 读取方如何消费更新
 
 `watch` 只保留最新值，不保留每个历史版本，所以读取方要自己记录
 `last_revision`：
@@ -509,8 +475,7 @@ loop {
 | `src/agent.rs` | 2900 | 前半：领域类型 + `AgentState` + `AgentEntry`；后半：测试模块 |
 | `src/update.rs` | 50 | `AgentUpdate` 与 `AgentChanges` |
 | `src/client.rs` | 1650 | `AgentClient`、`ClientCommand`、`AgentRuntime`；尾部：测试 |
-| `src/acp.rs` | 670 | `Connection`、权限请求、provider 扩展、initialize 处理函数 |
-| `src/provider.rs` | 630 | provider 目录、快照、动作 |
+| `src/acp.rs` | 520 | `Connection`、权限请求、slash 命令扩展、initialize 处理函数 |
 | `src/transcript.rs` | 580 | transcript 合并逻辑 + `TranscriptSnapshot` |
 | `src/session.rs` | 300 | 会话/能力/配置/命令的领域类型与转换 |
 | `src/content.rs` | 150 | 内容类型与转换 |
