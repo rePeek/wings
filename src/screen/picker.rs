@@ -2,7 +2,7 @@ use crate::keys::{PickerDown, PickerOpen, PickerUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
-        ActiveTheme,
+        ActiveTheme, Disableable,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
     },
@@ -13,6 +13,8 @@ use wings_agent::SessionInfo;
 /// Reports which stored session to open, or that a new one is wanted.
 pub(crate) struct SessionPicker {
     sessions: Vec<SessionInfo>,
+    next_cursor: Option<String>,
+    loading_more: bool,
     error: Option<String>,
     search: Entity<InputState>,
     query: String,
@@ -27,6 +29,7 @@ pub(crate) struct SessionPicker {
 pub(crate) enum PickerEvent {
     Open(String),
     New,
+    LoadMore,
 }
 
 impl EventEmitter<PickerEvent> for SessionPicker {}
@@ -53,6 +56,8 @@ impl SessionPicker {
         let focus = cx.focus_handle();
         Self {
             sessions,
+            next_cursor: None,
+            loading_more: false,
             error: None,
             search,
             query: String::new(),
@@ -63,11 +68,24 @@ impl SessionPicker {
         }
     }
 
-    /// A later listing replaces what the dialog shows without reopening it.
-    pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionInfo>, cx: &mut Context<Self>) {
+    /// What the catalog shows. The owner accumulates pages, so this only
+    /// replaces the list and remembers whether another page exists.
+    pub(crate) fn show(
+        &mut self,
+        sessions: Vec<SessionInfo>,
+        next_cursor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.sessions = sessions;
+        self.next_cursor = next_cursor;
+        self.loading_more = false;
         self.error = None;
         self.selected = self.selected.min(self.matches().len().saturating_sub(1));
+        cx.notify();
+    }
+
+    pub(crate) fn set_loading_more(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.loading_more = loading;
         cx.notify();
     }
 
@@ -177,6 +195,19 @@ impl Render for SessionPicker {
                 )
             })
             .child(rows)
+            .when(self.next_cursor.is_some(), |this| {
+                this.child(
+                    Button::new("session-more")
+                        .ghost()
+                        .label(if self.loading_more {
+                            "Loading…"
+                        } else {
+                            "Load more"
+                        })
+                        .disabled(self.loading_more)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::LoadMore))),
+                )
+            })
             .child(
                 Button::new("session-new")
                     .ghost()

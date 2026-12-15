@@ -6,7 +6,6 @@
 //! marshals the wake back where it belongs.
 
 use tokio::sync::watch;
-use wings_agent::{ClientEvent, ClientEventReceiver};
 
 /// The next value of a watched state.
 pub(crate) async fn next_value<T: Clone + Send + 'static>(
@@ -15,11 +14,4 @@ pub(crate) async fn next_value<T: Clone + Send + 'static>(
     receiver.changed().await.ok()?;
     let value = receiver.borrow_and_update().clone();
     Some((receiver, value))
-}
-
-pub(crate) async fn next_client_event(
-    mut receiver: ClientEventReceiver,
-) -> Option<(ClientEventReceiver, ClientEvent)> {
-    let event = receiver.recv().await?;
-    Some((receiver, event))
 }

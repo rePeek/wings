@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
 use wings_agent::{
-    AgentClient, ClientEvent, ModelConfig, PermissionId, PermissionView, SessionInfo,
+    AgentClient, ModelConfig, PermissionId, PermissionView, SessionInfo, SessionQuery,
 };
 
 /// Root of the application: assembles the chat and owns the overlay lifecycles.
@@ -28,8 +28,8 @@ pub(crate) struct MainScreen {
     picker: Option<Entity<SessionPicker>>,
     picker_subscription: Option<Subscription>,
     stored: Vec<SessionInfo>,
+    stored_cursor: Option<String>,
     _permissions: Subscription,
-    _listings: Task<()>,
     _quit: Subscription,
 }
 
@@ -52,7 +52,6 @@ impl MainScreen {
         let permission_listener = cx.observe_in(&chat, window, |screen, _, window, cx| {
             screen.sync_permission(window, cx);
         });
-        let listings = Self::follow_listings(&client, cx);
 
         Self {
             client,
@@ -67,52 +66,12 @@ impl MainScreen {
             picker: None,
             picker_subscription: None,
             stored: Vec::new(),
+            stored_cursor: None,
             _permissions: permission_listener,
-            _listings: listings,
             _quit: quit,
         }
     }
 
-    /// Session listings arrive on the client's event stream.
-    fn follow_listings(client: &AgentClient, cx: &mut Context<Self>) -> Task<()> {
-        let mut events = client.subscribe();
-        let screen = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            loop {
-                let Some((receiver, event)) = cx
-                    .background_spawn(crate::follow::next_client_event(events))
-                    .await
-                else {
-                    return;
-                };
-                events = receiver;
-                let Some(screen) = screen.upgrade() else {
-                    return;
-                };
-                screen.update(cx, |screen, cx| screen.on_client_event(event, cx));
-            }
-        })
-    }
-    fn on_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
-        match event {
-            ClientEvent::Listed(sessions) => self.store_listing(sessions, cx),
-            ClientEvent::ListFailed(message) => {
-                if let Some(picker) = self.picker.clone() {
-                    picker.update(cx, |picker, cx| picker.set_error(message, cx));
-                }
-            }
-        }
-    }
-
-    /// Keeps the picker in step with the newest listing.
-    fn store_listing(&mut self, stored: Vec<SessionInfo>, cx: &mut Context<Self>) {
-        self.stored = stored;
-        if let Some(picker) = self.picker.clone() {
-            let stored = self.stored.clone();
-            picker.update(cx, |picker, cx| picker.set_sessions(stored, cx));
-        }
-        cx.notify();
-    }
     /// Keeps the permission dialog showing the request that is actually active:
     /// a promoted request replaces the old dialog instead of reusing it.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -210,6 +169,9 @@ impl MainScreen {
                         this.close_picker(window, cx);
                         this.new_session(window, cx);
                     }
+                    PickerEvent::LoadMore => {
+                        this.fetch_sessions(this.stored_cursor.clone(), window, cx)
+                    }
                 }),
             );
         let weak = cx.entity().downgrade();
@@ -219,16 +181,57 @@ impl MainScreen {
             }
         });
         self.picker = Some(picker);
+        self.fetch_sessions(None, window, cx);
+        cx.notify();
+    }
+
+    /// Asks for one page of the catalog. `cursor` names the page after the ones
+    /// already shown; `None` replaces the list with the first page.
+    fn fetch_sessions(
+        &mut self,
+        cursor: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cursor.is_none() {
+            self.stored.clear();
+            self.stored_cursor = None;
+        }
+        if let Some(picker) = self.picker.clone() {
+            picker.update(cx, |picker, cx| picker.set_loading_more(true, cx));
+        }
         let client = self.client.clone();
         let chat = self.chat.clone();
-        cx.spawn(async move |_, cx| {
-            if let Err(error) = client.list_sessions().await {
-                chat.update(cx, |chat, cx| {
-                    chat.show_error(error.message().to_owned(), cx)
-                });
+        let request = SessionQuery::new().cursor(cursor.clone());
+        let spawned = cx.spawn_in(window, async move |screen, cx| {
+            let page = cx
+                .background_spawn(async move { client.list_sessions_page(request).await })
+                .await;
+            match page {
+                Ok(page) => {
+                    let _ = screen.update_in(cx, |screen, _, cx| screen.apply_page(page, cx));
+                }
+                Err(error) => {
+                    let message = error.message().to_owned();
+                    chat.update(cx, |chat, cx| chat.show_error(message.clone(), cx));
+                    let _ = screen.update_in(cx, |screen, _, cx| {
+                        if let Some(picker) = screen.picker.clone() {
+                            picker.update(cx, |picker, cx| picker.set_error(message, cx));
+                        }
+                    });
+                }
             }
-        })
-        .detach();
+        });
+        spawned.detach();
+    }
+
+    fn apply_page(&mut self, page: wings_agent::SessionPage, cx: &mut Context<Self>) {
+        self.stored.extend(page.sessions);
+        self.stored_cursor = page.next_cursor.clone();
+        if let Some(picker) = self.picker.clone() {
+            let stored = self.stored.clone();
+            picker.update(cx, |picker, cx| picker.show(stored, page.next_cursor, cx));
+        }
         cx.notify();
     }
 
@@ -347,7 +350,7 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
     use std::time::{Duration, Instant};
     use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use wings_agent::{AgentStatus, Message, ModelConfig, SessionId};
+    use wings_agent::{AgentStatus, Message, ModelConfig, SessionId, SessionInfo};
 
     const SESSION: &str = "session";
 
@@ -497,6 +500,15 @@ mod tests {
                 cx,
             );
             self.wait_for_status(cx, AgentStatus::Idle);
+        }
+
+        fn open_sessions(&self, cx: &mut TestAppContext) {
+            cx.update_window(self.handle, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::keys::OpenSessions), cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            self.wait(cx, |cx| cx.update(|cx| self.app.read(cx).picker.is_some()));
         }
     }
 
@@ -796,5 +808,63 @@ mod tests {
         });
         assert_eq!(harness.state(cx), AgentStatus::Executing);
         assert!(harness.agents.commands().try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_lists_one_page_and_can_ask_for_more(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_sessions(cx);
+        assert!(matches!(harness.next(cx), Command::List));
+
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![SessionInfo::new(
+                    SessionId::new("first-page"),
+                    std::path::PathBuf::from("/"),
+                )],
+                next_cursor: Some("page-2".into()),
+            })),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| {
+                let app = harness.app.read(cx);
+                app.stored.len() == 1 && app.stored_cursor.as_deref() == Some("page-2")
+            })
+        });
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("session-first-page").is_some());
+            window.click("session-more", cx);
+        })
+        .unwrap();
+
+        let Command::ListPage(query) = harness.next(cx) else {
+            panic!("expected a filtered page request");
+        };
+        assert_eq!(query.cursor.as_deref(), Some("page-2"));
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![SessionInfo::new(
+                    SessionId::new("second-page"),
+                    std::path::PathBuf::from("/"),
+                )],
+                next_cursor: None,
+            })),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).stored.len() == 2)
+        });
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("session-first-page").is_some());
+            assert!(window.try_find("session-second-page").is_some());
+            assert!(
+                window.try_find("session-more").is_none(),
+                "no cursor, no more pages"
+            );
+        })
+        .unwrap();
     }
 }
