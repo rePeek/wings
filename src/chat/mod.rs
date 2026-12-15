@@ -210,13 +210,6 @@ impl Chat {
         cx.notify();
     }
 
-    pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
-        let agent = self.agent.clone();
-        cx.spawn(async move |_, _| agent.show_error(message).await)
-            .detach();
-        cx.notify();
-    }
-
     /// The transcript as the agent published it. Shared, so a screen that only
     /// reads it costs nothing; there is no copy per frame.
     pub(crate) fn messages(&self) -> Arc<Vec<Message>> {
@@ -295,8 +288,12 @@ impl Chat {
                 };
                 chat.update(cx, |chat, cx| {
                     let contiguous = update.follows(chat.update.revision);
+                    let transcript_changed =
+                        !Arc::ptr_eq(&chat.update.transcript, &update.transcript);
                     let restored = update.agent.rejections() > chat.rejections;
-                    let changes = if contiguous {
+                    let changes = if !transcript_changed {
+                        Vec::new()
+                    } else if contiguous {
                         update.changes.transcript.clone()
                     } else {
                         vec![TranscriptChange::Reset]

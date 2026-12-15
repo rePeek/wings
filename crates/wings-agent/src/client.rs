@@ -1486,11 +1486,14 @@ mod shutdown_tests {
         let (mut ready, ready_handle) =
             AgentEntry::new(ready_id, ModelConfig::default(), commands.clone());
         let session = AcpSessionId::new("ready");
-        ready.state.bind(session.clone(), Vec::new());
-        let (mut receipt, dispatched) = ready.state.submit(Submission::text("running")).unwrap();
-        ready
-            .state
-            .record_prompt_handoff(&dispatched.request.unwrap());
+        let bound = ready.state.bind(session.clone(), Vec::new());
+        ready.publish(bound);
+        let (mut receipt, mut dispatched) =
+            ready.state.submit(Submission::text("running")).unwrap();
+        let request = dispatched.request.take().unwrap();
+        ready.publish(dispatched);
+        let handoff = ready.state.record_prompt_handoff(&request);
+        ready.publish(handoff);
         runtime.sessions.insert(session.clone(), ready_id);
         runtime.agents.insert(ready_id, ready);
 

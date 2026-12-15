@@ -14,6 +14,7 @@ use wings_agent::SessionInfo;
 pub(crate) struct SessionPicker {
     sessions: Vec<SessionInfo>,
     next_cursor: Option<String>,
+    loading: bool,
     loading_more: bool,
     error: Option<String>,
     search: Entity<InputState>,
@@ -57,6 +58,7 @@ impl SessionPicker {
         Self {
             sessions,
             next_cursor: None,
+            loading: false,
             loading_more: false,
             error: None,
             search,
@@ -78,6 +80,7 @@ impl SessionPicker {
     ) {
         self.sessions = sessions;
         self.next_cursor = next_cursor;
+        self.loading = false;
         self.loading_more = false;
         self.error = None;
         self.selected = self.selected.min(self.matches().len().saturating_sub(1));
@@ -89,10 +92,29 @@ impl SessionPicker {
         cx.notify();
     }
 
-    /// A failed listing is shown here; it does not affect the connection.
+    /// True while the first page is on its way and nothing is shown yet.
+    pub(crate) fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.loading = loading;
+        cx.notify();
+    }
+
+    /// A failed page is shown here and leaves the cursor in place, so the same
+    /// page can be asked for again.
     pub(crate) fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.loading_more = false;
         self.error = Some(message);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loading_more(&self) -> bool {
+        self.loading_more
     }
 
     /// Filters what the agent listed. ACP has no query parameter, so this narrows
@@ -180,14 +202,22 @@ impl Render for SessionPicker {
             .on_action(cx.listener(|this, _: &PickerOpen, _, cx| this.open_selected(cx)))
             .child(Input::new(&self.search).id("sessions-search"))
             .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                this.child(
+                    div()
+                        .id(SharedString::from("session-error"))
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
             })
             .when(empty && self.error.is_none(), |this| {
                 this.child(
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(if self.query.trim().is_empty() {
+                        .child(if self.loading {
+                            "Loading…"
+                        } else if self.query.trim().is_empty() {
                             "No stored sessions yet."
                         } else {
                             "No session matches that."

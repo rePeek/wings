@@ -1258,8 +1258,21 @@ impl AgentEntry {
         let previous = self.updates.borrow().clone();
         let state_changed = transition.changes.state_changed;
         let transcript_changed = !transition.changes.transcript.is_empty();
+
+        debug_assert!(
+            state_changed || self.state.snapshot() == *previous.agent,
+            "the transition changed the agent state without reporting it"
+        );
+        debug_assert!(
+            transcript_changed
+                || Arc::ptr_eq(
+                    &self.state.transcript().shared(),
+                    &previous.transcript.messages(),
+                ),
+            "the transition changed the transcript without reporting a change"
+        );
+
         if !state_changed && !transcript_changed {
-            debug_assert_eq!(self.state.snapshot(), *previous.agent);
             if let Some((result, outcome)) = transition.settlement {
                 let _ = result.send(outcome);
             }

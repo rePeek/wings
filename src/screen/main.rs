@@ -29,6 +29,10 @@ pub(crate) struct MainScreen {
     picker_subscription: Option<Subscription>,
     stored: Vec<SessionInfo>,
     stored_cursor: Option<String>,
+    /// The page request in flight, and the generation it belongs to. Replacing
+    /// either one drops the task, so a late answer cannot touch a newer picker.
+    listing: Option<Task<()>>,
+    listing_generation: u64,
     _permissions: Subscription,
     _quit: Subscription,
 }
@@ -67,6 +71,8 @@ impl MainScreen {
             picker_subscription: None,
             stored: Vec::new(),
             stored_cursor: None,
+            listing: None,
+            listing_generation: 0,
             _permissions: permission_listener,
             _quit: quit,
         }
@@ -186,51 +192,75 @@ impl MainScreen {
     }
 
     /// Asks for one page of the catalog. `cursor` names the page after the ones
-    /// already shown; `None` replaces the list with the first page.
+    /// already shown; `None` starts over from the first page. A newer request
+    /// cancels the one in flight, and its generation guards the answer anyway.
     fn fetch_sessions(
         &mut self,
         cursor: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if cursor.is_none() {
+        let first_page = cursor.is_none();
+        if first_page {
             self.stored.clear();
             self.stored_cursor = None;
         }
+        self.listing_generation += 1;
+        let generation = self.listing_generation;
         if let Some(picker) = self.picker.clone() {
-            picker.update(cx, |picker, cx| picker.set_loading_more(true, cx));
+            picker.update(cx, |picker, cx| {
+                if first_page {
+                    picker.set_loading(true, cx);
+                } else {
+                    picker.set_loading_more(true, cx);
+                }
+            });
         }
         let client = self.client.clone();
-        let chat = self.chat.clone();
         let request = SessionQuery::new().cursor(cursor.clone());
         let spawned = cx.spawn_in(window, async move |screen, cx| {
             let page = cx
                 .background_spawn(async move { client.list_sessions_page(request).await })
                 .await;
-            match page {
-                Ok(page) => {
-                    let _ = screen.update_in(cx, |screen, _, cx| screen.apply_page(page, cx));
+            let _ = screen.update_in(cx, |screen, _, cx| {
+                if screen.listing_generation != generation {
+                    return;
                 }
-                Err(error) => {
-                    let message = error.message().to_owned();
-                    chat.update(cx, |chat, cx| chat.show_error(message.clone(), cx));
-                    let _ = screen.update_in(cx, |screen, _, cx| {
-                        if let Some(picker) = screen.picker.clone() {
-                            picker.update(cx, |picker, cx| picker.set_error(message, cx));
-                        }
-                    });
-                }
-            }
+                screen.apply_listing(page, first_page, cx);
+            });
         });
-        spawned.detach();
+        self.listing = Some(spawned);
     }
 
-    fn apply_page(&mut self, page: wings_agent::SessionPage, cx: &mut Context<Self>) {
-        self.stored.extend(page.sessions);
-        self.stored_cursor = page.next_cursor.clone();
-        if let Some(picker) = self.picker.clone() {
-            let stored = self.stored.clone();
-            picker.update(cx, |picker, cx| picker.show(stored, page.next_cursor, cx));
+    fn apply_listing(
+        &mut self,
+        page: Result<wings_agent::SessionPage, wings_agent::AgentError>,
+        first_page: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.picker.clone() else {
+            return;
+        };
+        match page {
+            Ok(page) => {
+                for session in page.sessions {
+                    if first_page
+                        || !self
+                            .stored
+                            .iter()
+                            .any(|had| had.session_id == session.session_id)
+                    {
+                        self.stored.push(session);
+                    }
+                }
+                self.stored_cursor = page.next_cursor.clone();
+                let stored = self.stored.clone();
+                picker.update(cx, |picker, cx| picker.show(stored, page.next_cursor, cx));
+            }
+            Err(error) => {
+                let message = error.message().to_owned();
+                picker.update(cx, |picker, cx| picker.set_error(message, cx));
+            }
         }
         cx.notify();
     }
@@ -242,6 +272,8 @@ impl MainScreen {
     }
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.listing = None;
+        self.listing_generation += 1;
         if self.picker.take().is_some() {
             self.picker_subscription = None;
             window.close_dialog(cx);
@@ -866,5 +898,147 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_page_is_shown_and_can_be_asked_for_again(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_sessions(cx);
+        assert!(matches!(harness.next(cx), Command::List));
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![SessionInfo::new(
+                    SessionId::new("first-page"),
+                    std::path::PathBuf::from("/"),
+                )],
+                next_cursor: Some("page-2".into()),
+            })),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).stored.len() == 1)
+        });
+
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("session-more", cx);
+        })
+        .unwrap();
+        let Command::ListPage(query) = harness.next(cx) else {
+            panic!("expected a second page request");
+        };
+        assert_eq!(query.cursor.as_deref(), Some("page-2"));
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListFailed {
+                message: "the catalog is unavailable".into(),
+            }),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| {
+                harness
+                    .app
+                    .read(cx)
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.read(cx).error().is_some())
+            })
+        });
+        assert!(
+            !cx.update(|cx| {
+                harness
+                    .app
+                    .read(cx)
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.read(cx).is_loading_more())
+            }),
+            "a failed page stops the loading state"
+        );
+        let shown = cx.update(|cx| {
+            harness
+                .app
+                .read(cx)
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.read(cx).error().map(str::to_owned))
+        });
+        assert!(
+            shown
+                .as_deref()
+                .is_some_and(|message| message.contains("the catalog is unavailable")),
+            "the failure is shown: {shown:?}"
+        );
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("session-more", cx);
+        })
+        .unwrap();
+
+        let Command::ListPage(query) = harness.next(cx) else {
+            panic!("the failed page can be asked for again");
+        };
+        assert_eq!(query.cursor.as_deref(), Some("page-2"));
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![
+                    SessionInfo::new(SessionId::new("first-page"), std::path::PathBuf::from("/")),
+                    SessionInfo::new(SessionId::new("second-page"), std::path::PathBuf::from("/")),
+                ],
+                next_cursor: None,
+            })),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).stored.len() == 2)
+        });
+        let agent_error = cx.update(|cx| harness.app.read(cx).chat.read(cx).error().is_some());
+        assert!(!agent_error, "a listing failure is not the agent's error");
+    }
+
+    #[gpui_kit::test]
+    fn a_page_answered_after_the_picker_closed_is_dropped(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_sessions(cx);
+        assert!(matches!(harness.next(cx), Command::List));
+        cx.update_window(harness.handle, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).picker.is_none())
+        });
+
+        harness.open_sessions(cx);
+        assert!(matches!(harness.next(cx), Command::List));
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![SessionInfo::new(
+                    SessionId::new("stale-page"),
+                    std::path::PathBuf::from("/"),
+                )],
+                next_cursor: None,
+            })),
+            cx,
+        );
+        harness.wait(cx, |_| true);
+        assert!(
+            cx.update(|cx| harness.app.read(cx).stored.is_empty()),
+            "the closed picker's answer is dropped"
+        );
+
+        harness.send(
+            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
+                sessions: vec![SessionInfo::new(
+                    SessionId::new("current-page"),
+                    std::path::PathBuf::from("/"),
+                )],
+                next_cursor: None,
+            })),
+            cx,
+        );
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).stored.len() == 1)
+        });
+        let stored = cx.update(|cx| harness.app.read(cx).stored.clone());
+        assert_eq!(stored[0].session_id, SessionId::new("current-page"));
     }
 }
