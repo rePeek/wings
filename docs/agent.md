@@ -8,7 +8,7 @@ just agent-configure    # 这台机器从未跑过 Goose 时执行一次
 just run
 ```
 
-没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `crates/wings-agent/src/acp.rs` 里的 `agent_config()`。Goose 把状态存在平台数据目录里；已有的 checkout 如果存在 `.wings/goose` 就继续用它，`WINGS_DATA_DIR` 会改变数据目录，从而改变这个位置。
+没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `crates/wings-agent/src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json` 与 `model.json`。
 
 ## 第一条消息发生了什么
 

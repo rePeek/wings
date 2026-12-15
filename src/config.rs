@@ -133,21 +133,9 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Where Goose keeps its state.
-///
-/// Wings used to write beside the project, which is convenient while developing
-/// and wrong for an installed build. The new location is used unless the old one
-/// already exists, so a configured checkout keeps working.
-pub(crate) fn goose_root(legacy: Option<PathBuf>, data: PathBuf) -> PathBuf {
-    match legacy {
-        Some(legacy) if legacy.exists() => legacy,
-        _ => data,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, Config, Settings, goose_root};
+    use super::{Appearance, Config, Settings};
     use std::path::PathBuf;
 
     fn temp(name: &str) -> PathBuf {
@@ -180,19 +168,5 @@ mod tests {
 
         let config = Config::with_path(path);
         assert_eq!(config.dark(), Some(true));
-    }
-
-    #[test]
-    fn goose_keeps_an_existing_project_directory_but_moves_new_ones() {
-        let data = PathBuf::from("/data/goose");
-        assert_eq!(goose_root(None, data.clone()), data);
-        assert_eq!(
-            goose_root(Some(PathBuf::from("/nowhere/.wings/goose")), data.clone()),
-            data
-        );
-
-        let existing = std::env::temp_dir().join(format!("wings-goose-{}", std::process::id()));
-        std::fs::create_dir_all(&existing).unwrap();
-        assert_eq!(goose_root(Some(existing.clone()), data), existing);
     }
 }

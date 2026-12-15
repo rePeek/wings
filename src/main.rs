@@ -21,7 +21,7 @@ fn main() {
         // The agent service belongs to the application, not to a window: it runs
         // on its own thread and stops when the application quits.
         let client = AgentClient::start_with(Launch {
-            goose_root: Some(goose_root()),
+            goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
             working_dir: std::env::current_dir().ok(),
         })
         .expect("start the agent client");
@@ -62,15 +62,4 @@ fn main() {
         )
         .expect("Failed to open Wings window");
     });
-}
-
-/// Where Goose keeps its state for this application.
-///
-/// A checkout that already has `.wings/goose` keeps using it, so an existing
-/// development setup does not move; everything else uses the data directory.
-fn goose_root() -> std::path::PathBuf {
-    let legacy = std::env::current_dir()
-        .ok()
-        .map(|dir| dir.join(".wings/goose"));
-    config::goose_root(legacy, config::data_dir().join("goose"))
 }

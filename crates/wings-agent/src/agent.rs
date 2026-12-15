@@ -1396,6 +1396,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_default_model_config_leaves_every_choice_to_the_backend() {
+        let agents = TestClient::start();
+        let agent = agents.create_with(ModelConfig::default()).await;
+
+        agents.prompt(&agent, "hello").await;
+        let Command::New { provider, .. } = agents.next().await else {
+            panic!("expected a create request");
+        };
+        assert_eq!(provider, None, "no provider is forced on the backend");
+        assert_eq!(agent.status(), AgentStatus::Creating);
+
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("one"),
+                options: vec![
+                    select("provider", "reported-provider", &["reported-provider"]),
+                    select("model", "reported-model", &["reported-model"]),
+                ],
+            }))
+            .await;
+
+        let Command::Prompt { content, .. } = agents.next().await else {
+            panic!("the prompt goes out without a configuration step");
+        };
+        assert_eq!(crate::testing::prompt_text(&content), "hello");
+        assert_eq!(
+            agent.snapshot().model().provider(),
+            Some("reported-provider")
+        );
+        assert_eq!(agent.snapshot().model().model(), Some("reported-model"));
+        assert!(agents.commands().try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn the_first_prompt_creates_a_session_and_is_sent_when_it_exists() {
         let agents = TestClient::start();
         let agent = agents.create().await;

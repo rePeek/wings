@@ -36,6 +36,35 @@ fn the_public_api_needs_no_runtime() {
 }
 
 #[tokio::test]
+#[ignore = "spawns goose acp; needs a Goose that is already configured"]
+async fn an_agent_runs_on_the_configuration_goose_already_has() {
+    let client = AgentClient::start_with(Launch {
+        goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
+        working_dir: std::env::current_dir().ok(),
+    })
+    .expect("the client starts");
+    let agent = client
+        .create(ModelConfig::default())
+        .await
+        .expect("an agent that takes the backend defaults");
+    let turn: Turn = agent
+        .submit(Submission::text("Reply with the single word: pong"))
+        .await
+        .expect("the submission is accepted");
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
+        .await
+        .expect("the turn should finish")
+        .expect("the runtime delivered the outcome");
+    assert_eq!(outcome, TurnOutcome::Completed(StopReason::EndTurn));
+    assert!(
+        !agent.snapshot().model().is_empty(),
+        "the session reports the model Goose chose: {:?}",
+        agent.snapshot().model()
+    );
+    client.shutdown().await.expect("the runtime stops");
+}
+
+#[tokio::test]
 #[ignore = "spawns goose acp; requires GOOSE_PROVIDER and GOOSE_MODEL"]
 async fn an_agent_runs_a_turn_on_a_real_goose() {
     let (Some(provider), Some(model)) = (
