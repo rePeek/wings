@@ -12,7 +12,7 @@ just run
 
 ## 第一条消息发生了什么
 
-还没有会话时，第一次 `Enter` 会向 agent 申请一个会话，并保留草稿。`session/new` 成功后，agent 应用它的模型——`ModelConfig` 里点名的 provider 随会话请求一起发出，模型和思考强度则通过 Goose 报告的配置项来选择——这之后草稿才作为第一条 prompt 发出。如果 agent 起不来、没有 provider，或者拒绝该模型，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。稍后再启动 Goose 或配置 provider，只需要再按一次 `Enter`，Wings 会自己重连。
+还没有会话时，第一次 `Enter` 会向 agent 申请一个会话，并保留草稿。`session/new` 成功后，agent 应用它的模型——`ModelConfig` 里非空的 provider、model、thinking_effort 依次通过标准的 `session/set_config_option` 生效——这之后草稿才作为第一条 prompt 发出。如果 agent 起不来、没有 provider，或者拒绝该模型，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。稍后再启动 Goose 或配置 provider，只需要再按一次 `Enter`，Wings 会自己重连。
 
 ## 选择模型
 
@@ -52,7 +52,7 @@ cargo test -- --ignored --nocapture
 
 agent 做的事情都在 `crates/wings-agent` 里，它不依赖 GPUI：ACP 连接、client actor、各个 agent、权限队列和 transcript。Wings 依赖它，反过来不成立，这由 Cargo 强制。
 
-v1 的公共 API 有两个服务句柄：`AgentClient` 负责运行时、会话查询和命令发现；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 与凭据由 Goose 管理，Wings 既不读取也不修改它们。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为一个带 revision 的 `AgentUpdate`（`agent.watch()`），它同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
+v1 的公共 API 只讲 ACP V1，没有任何后端专有 RPC。它有两个服务句柄：`AgentClient` 负责运行时与会话查询；`Agent` 负责 turn、快照、会话配置和权限决策。应用使用领域类型，比如 `Content`、`Capabilities`、`ConfigOption`、`SessionPage`，而不是 ACP schema。provider 与凭据由 Goose 管理，Wings 既不读取也不修改它们。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为一个带 revision 的 `AgentUpdate`（`agent.watch()`），它同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
 
 同一个 crate 可以脱离窗口使用：
 

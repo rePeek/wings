@@ -4,7 +4,7 @@ Wings 的 agent 能力层：一个不依赖 GPUI、不依赖应用数据目录�
 与本机的 `goose acp` 进程对话，并把结果整理成应用程序可以直接使用的领域模型。
 
 - 唯一的外部协议依赖是 `agent-client-protocol`（ACP SDK）。
-- 公共 API 只有两个服务句柄：`AgentClient`（运行时、会话查询、命令发现）和
+- 公共 API 只有两个服务句柄：`AgentClient`（运行时、会话查询）和
   `Agent`（turn、快照、会话配置、权限决策）。
 - ACP 类型不出现在公共签名里；领域类型与 ACP 的转换集中在各模块的
   `from_acp` / `to_acp`。
@@ -59,7 +59,7 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 | `Turn` | `id`、`outcome: oneshot::Receiver<TurnOutcome>`、`_lifetime: Arc<Lifetime>` | 单次消费。`result()` 只等结算，不读快照、不订阅事件。丢弃 `Turn` 不会取消 turn。 |
 
 `AgentClient` 的公开面：`start` / `start_with`、`block_on`、`create`、`open`、
-`list_sessions_page`、`capabilities`、`list_available_commands`、`shutdown`。
+`list_sessions_page`、`capabilities`、`shutdown`。
 
 `Agent` 的公开面：`id`、`current`、`snapshot`、`transcript`、`status`、`session_id`、
 `watch`、`submit`、`cancel`、`close`、`set_config_choice`、`show_error`、
@@ -298,7 +298,7 @@ AgentClient::create(model)
 ③ AgentRuntime::apply_transition（循环）
      ├─ publish(transition)        // snapshot → events → settlement
      ├─ dispatch_request(CreateSession)
-     │    ├─ NewSessionRequest::new(cwd).meta(session_meta(provider))
+     │    ├─ NewSessionRequest::new(cwd)
      │    ├─ register_response_callback(...) → on_receiving_result
      │    └─ creating += 1
      └─ record_prompt_handoff(..)  // 非 Prompt 请求 → 空 Transition，循环结束
@@ -475,7 +475,7 @@ loop {
 | `src/agent.rs` | 2900 | 前半：领域类型 + `AgentState` + `AgentEntry`；后半：测试模块 |
 | `src/update.rs` | 50 | `AgentUpdate` 与 `AgentChanges` |
 | `src/client.rs` | 1650 | `AgentClient`、`ClientCommand`、`AgentRuntime`；尾部：测试 |
-| `src/acp.rs` | 520 | `Connection`、权限请求、slash 命令扩展、initialize 处理函数 |
+| `src/acp.rs` | 460 | `Connection`、权限请求、initialize 处理函数 |
 | `src/transcript.rs` | 580 | transcript 合并逻辑 + `TranscriptSnapshot` |
 | `src/session.rs` | 300 | 会话/能力/配置/命令的领域类型与转换 |
 | `src/content.rs` | 150 | 内容类型与转换 |

@@ -23,7 +23,7 @@ wings/
 | `src/chat/` | 显示哪个 agent、新会话的起始模型、草稿 | ACP 调用、布局 |
 | `src/screen/` | 绘制、用户输入 | 连接、agent 生命周期 |
 
-- `crates/wings-agent/src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置、Goose 的 `_goose/unstable/slash-commands/list` 扩展，以及权限请求类型。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
+- `crates/wings-agent/src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置，以及权限与初始化处理。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
 - `crates/wings-agent/src/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。第一次有东西需要 agent 时打开连接，断开后重新打开；请求由 actor 发出，结果回来时带着它所属的 agent 或会话标记，所以协议自己的 request id 从不离开连接。
 - `crates/wings-agent/src/agent.rs`：`Agent`，一个可克隆、自身不持有状态的句柄，以及由运行时拥有的 `AgentState`。agent 在 Goose 还没有为它创建会话时就已经存在（`Ready`），持有创建它时的 `ModelConfig`，保存已接受但尚未投递的 prompt，并在需要发 prompt 时创建或恢复自己的会话。它会在第一条 prompt 之前把模型应用到新会话，并报告无法应用的模型，而不是换一个模型继续跑。调用方读 `snapshot()` / `transcript()` / `current()`，或跟随 `watch()`。
 - `crates/wings-agent/src/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
@@ -72,7 +72,7 @@ GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
 
 ### 模型是一次事务
 
-新会话在请求时把 `ModelConfig` 里指定的 provider 放进 `session/new` 的 `_meta`（未指定就不放），随后通过 Goose 报告的配置项依次选择 `provider`、`model`、`thinking_effort`，之后第一条 prompt 才发出。一步算作已应用，是当 agent *报告*了它，而不是当请求被接受：每次 `set_config_option` 之后，都要把报告出来的配置项与要求的值核对。无法应用的模型会被报告，prompt 被退回；之后的 prompt 会被拒绝，而不是跑在一个没人要求的模型上。agent 不提供的思考强度会被跳过并报告，不算致命错误。
+新会话就是标准的 `session/new`（只有工作目录），随后通过后端报告的配置项依次选择 `provider`、`model`、`thinking_effort`，之后第一条 prompt 才发出。一步算作已应用，是当 agent *报告*了它，而不是当请求被接受：每次 `set_config_option` 之后，都要把报告出来的配置项与要求的值核对。无法应用的模型会被报告，prompt 被退回；之后的 prompt 会被拒绝，而不是跑在一个没人要求的模型上。agent 不提供的思考强度会被跳过并报告，不算致命错误。
 
 断线的 agent 恢复会话时会重跑同一套事务；而被恢复的*已存*会话完全不套用模型：它跑在 Goose 保存的配置上。调用方在输入区做的选择从此成为该 agent 要求的状态，因此同样要经过核对。
 
@@ -139,7 +139,7 @@ pub struct AgentUpdate {
 
 prompt 有自己的生命周期。agent 保存它已接受但尚未投递的 prompt，在会话和模型就绪时投递它。创建、加载或配置失败会把 prompt 放回快照的 `rejection()`，于是调用方恢复文本，而不是把它发到别处。连接断开时已经投递出去的 prompt 不会重试：agent 把结果标记为未知，因为 Goose 可能已经执行了该轮的一部分。
 
-模型是在第一条 prompt 之前应用的一次事务。`ModelConfig` 的非空字段会被应用：provider 放进 `session/new` 的 `_meta`，模型和思考强度走标准配置项；三个字段都为空时一步都不做，直接按后端的默认配置发 prompt。每个配置步骤都必须在下一个步骤和 prompt 之前结算——并且被*报告为已应用*。无法应用的模型会被报告，之后的 prompt 会被拒绝，所以不会有东西跑在没人要求的模型上；agent 不提供的思考强度会被跳过并报告。被恢复的会话保留 Goose 随它保存的模型和目录；丢失连接的 agent 会重新应用它创建时的模型，而已存会话会在列表为它报告的目录里恢复，而不是应用恰好所处的那个目录。
+模型是在第一条 prompt 之前应用的一次事务。`ModelConfig` 的非空字段全部通过标准的 `session/set_config_option` 应用（provider、model、thinking_effort 各一项）；三个字段都为空时一步都不做，直接按后端的默认配置发 prompt。每个配置步骤都必须在下一个步骤和 prompt 之前结算——并且被*报告为已应用*。无法应用的模型会被报告，之后的 prompt 会被拒绝，所以不会有东西跑在没人要求的模型上；agent 不提供的思考强度会被跳过并报告。被恢复的会话保留 Goose 随它保存的模型和目录；丢失连接的 agent 会重新应用它创建时的模型，而已存会话会在列表为它报告的目录里恢复，而不是应用恰好所处的那个目录。
 
 断开连接会保留会话 id：下一条 prompt 会重新加载那个会话，而不是另起一个，因为 agent 可能已经执行了丢失那轮的一部分。如果加载失败，prompt 会退回，而 `Ctrl+N` 用于刻意开启一个全新的 agent。
 
@@ -183,9 +183,30 @@ Provider 与认证管理也是刻意不在的：凭据、provider 列表和全�
 
 **历史回放仍然是我们自己的。** `RestoreSessionBuilder` 安装路由并在失败时清理，但它没有暴露“历史结束”的边界，也没有 drain。只在加载成功时提交 transcript、并把历史排除在下一条 prompt 的输出之外，需要我们自己的缓冲区；协议路由是 SDK 做得好的部分，而在这边它就是一条通知通道。
 
-这个 crate 不再是自己的一套协议客户端。第二套命令系统已经消失：没有 `Backend`，没有 `Command` 枚举，没有 `dispatch`，没有为挂起的创建和加载维护的 `RequestId` 表，也没有针对 SDK 回复的 `SessionEvent` 词汇。一个连接就是 `ConnectionTo<Agent>` 加上拥有它的任务；运行时自己发送 `NewSessionRequest`、`LoadSessionRequest`、`PromptRequest`、`SetSessionConfigOptionRequest`、`CancelNotification` 和 `CloseSessionRequest`，并读取带类型的响应。它无法等待的结果会打上所属 agent 或会话的标记，这是 crate 需要的唯一关联方式。slash 命令扩展和权限队列保留了下来，因为两者都不是协议管道；provider 与默认模型那几个专有 request 已被删除，它们的配置入口只在 `goose configure`。
+这个 crate 不再是自己的一套协议客户端。第二套命令系统已经消失：没有 `Backend`，没有 `Command` 枚举，没有 `dispatch`，没有为挂起的创建和加载维护的 `RequestId` 表，也没有针对 SDK 回复的 `SessionEvent` 词汇。一个连接就是 `ConnectionTo<Agent>` 加上拥有它的任务；运行时自己发送 `NewSessionRequest`、`LoadSessionRequest`、`PromptRequest`、`SetSessionConfigOptionRequest`、`CancelNotification` 和 `CloseSessionRequest`，并读取带类型的响应。它无法等待的结果会打上所属 agent 或会话的标记，这是 crate 需要的唯一关联方式。权限队列保留了下来，因为它不是协议管道；provider、默认模型和 slash 命令查询那几个专有 request 都已删除，凭证与默认模型只在 `goose configure` 里配置，命令列表只走后端的标准 `session/update` 通知。
 
 一个 transition 携带事件、一个 rejection，以及**至多一个** ACP 请求。正是这条不变式让 actor 的循环是一个循环而不是一个队列：发布状态、发出那一个请求，而该请求引发的东西就是下一个 transition。旧的 `Vec<Action>` 及其合并能表达出任何 transition 都产生不了的序列。
+
+### 只使用 ACP V1
+
+Wings 只实现当前需要的 ACP V1 能力，不覆盖整个规范，也不提前实现 V2。全部协议面是这十个方法：
+
+| 方向 | 方法 | 职责 |
+| --- | --- | --- |
+| Client → Agent | `initialize` | 初始化连接 |
+| Client → Agent | `session/new` | 创建会话 |
+| Client → Agent | `session/load` | 恢复会话 |
+| Client → Agent | `session/list` | 分页查询会话 |
+| Client → Agent | `session/close` | 关闭会话 |
+| Client → Agent | `session/prompt` | 提交输入 |
+| Client → Agent | `session/cancel` | 取消执行 |
+| Client → Agent | `session/set_config_option` | 会话配置 |
+| Agent → Client | `session/update` | 对话、命令与配置更新 |
+| Agent → Client | `session/request_permission` | 权限确认 |
+
+没有任何后端专有 RPC 或协议字段：`initialize` 不带自定义 client meta，`session/new` 不带 `_meta`，命令列表只来自 `session/update`。`Capabilities` 检查仍然保留——SDK 里可选的能力既不代表每个后端都支持，也不代表它们都已经稳定。
+
+不在本次范围内、也不预留抽象：`authenticate`、文件系统与 Terminal RPC、Session Modes、ACP V2、Provider 扩展、Fork/Rewind 扩展、自定义 JSON-RPC。
 
 ### 消息顺序与连接代际
 
@@ -225,6 +246,6 @@ transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Su
 
 ### 可用命令
 
-对于活着的会话，应用从 `AgentSnapshot::available_commands()` 读取领域类型 `Command`，并通过 `Agent::watch()` 观察变化。更新会整体替换列表；早到的更新被限定在各自的 create 或 load 范围内，断开连接会清空活列表。
+命令只走标准的 ACP 通知。应用从 `AgentSnapshot::available_commands()` 读取领域类型 `Command`，并通过 `Agent::watch()` 观察变化。更新会整体替换列表；`session/new` 或 `session/load` 的响应到达之前收到的通知按会话暂存，随后随会话一起发布；断开连接会清空活列表。
 
-会话尚不存在时，`AgentClient::list_available_commands()` 会在 client 的工作目录里向 Goose 询问命令。这会按需打开连接，但不创建会话。不支持的扩展返回空列表；其他发现错误独立于聊天返回给调用方。
+会话创建之前没有命令列表：Wings 不会为了拿一份命令而提前创建会话。执行斜杠命令就是普通的 `session/prompt`。
