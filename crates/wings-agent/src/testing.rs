@@ -4,6 +4,7 @@ use crate::client::Mail;
 use crate::client::{AgentClient, AgentRuntime, ClientCommand};
 use crate::content::Content;
 use crate::model::ModelConfig;
+use crate::options::{AgentOptions, McpServerConfig};
 use crate::permission::PermissionQueue;
 use crate::session::{
     ConfigOption, SessionId as DomainSessionId, SessionInfo as DomainSessionInfo,
@@ -63,12 +64,14 @@ type Answers = Arc<Mutex<HashMap<Kind, VecDeque<oneshot::Sender<Reply>>>>>;
 pub enum Command {
     New {
         working_dir: PathBuf,
+        mcp_servers: Vec<McpServerConfig>,
     },
     List,
     ListPage(DomainSessionQuery),
     Load {
         id: DomainSessionId,
         working_dir: PathBuf,
+        mcp_servers: Vec<McpServerConfig>,
     },
     Prompt {
         session: DomainSessionId,
@@ -260,8 +263,8 @@ impl TestClient {
         self.create_with(ModelConfig::default()).await
     }
 
-    pub async fn create_with(&self, model: ModelConfig) -> Agent {
-        self.client.create_with(model).await.expect("an agent")
+    pub async fn create_with(&self, options: impl Into<AgentOptions>) -> Agent {
+        self.client.create_with(options).await.expect("an agent")
     }
 
     pub async fn open_session(&self, id: &str) -> Agent {
@@ -580,6 +583,11 @@ async fn serve(
                 let reply = slot(&new_answers, Kind::New);
                 let _ = new_calls.try_send(Command::New {
                     working_dir: request.cwd,
+                    mcp_servers: request
+                        .mcp_servers
+                        .into_iter()
+                        .filter_map(McpServerConfig::from_acp)
+                        .collect(),
                 });
                 cx.spawn(async move {
                     match reply.await {
@@ -602,6 +610,11 @@ async fn serve(
                 let _ = load_calls.try_send(Command::Load {
                     id: DomainSessionId::from_acp(&request.session_id),
                     working_dir: request.cwd,
+                    mcp_servers: request
+                        .mcp_servers
+                        .into_iter()
+                        .filter_map(McpServerConfig::from_acp)
+                        .collect(),
                 });
                 #[cfg(test)]
                 let (connection, session) = (cx.clone(), request.session_id);

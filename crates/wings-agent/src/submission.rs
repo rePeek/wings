@@ -28,6 +28,11 @@ impl Submission {
         }
     }
 
+    pub fn with_attachment(mut self, content: impl Into<Content>) -> Self {
+        self.attachments.push(content.into());
+        self
+    }
+
     pub fn input_text(&self) -> String {
         self.input
             .iter()

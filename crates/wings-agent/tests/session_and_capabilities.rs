@@ -7,8 +7,9 @@ use agent_client_protocol::schema::v1::{
 use std::{path::PathBuf, time::Duration};
 use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
 use wings_agent::{
-    AgentStatus, Audio, Content, Image, Resource, ResourceKind, ResourceLink, SessionId,
-    SessionInfo, SessionQuery, StopReason, Submission, Turn, TurnOutcome,
+    AgentOptions, AgentStatus, Audio, Content, Image, McpServerConfig, ModelConfig, Resource,
+    ResourceKind, ResourceLink, SessionId, SessionInfo, SessionQuery, StopReason, Submission, Turn,
+    TurnOutcome,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -18,6 +19,7 @@ async fn result(turn: Turn) -> TurnOutcome {
         .await
         .unwrap()
         .unwrap()
+        .outcome
 }
 
 #[tokio::test]
@@ -237,7 +239,8 @@ async fn filtered_listing_preserves_cursors_and_the_directory_used_to_resume() {
         backend.next().await,
         Command::Load {
             id,
-            working_dir: directory
+            working_dir: directory,
+            mcp_servers: Vec::new(),
         }
     );
     assert!(
@@ -392,4 +395,128 @@ async fn turn_results_and_observers_preserve_protocol_stop_reasons() {
         .unwrap();
         assert_eq!(observed, expected);
     }
+}
+
+#[tokio::test]
+async fn execute_runs_one_turn_and_releases_the_agent() {
+    let backend = TestClient::start();
+    let execution = backend
+        .client()
+        .execute(Submission::text("ping").with_attachment("context"));
+    let driver = async {
+        match backend.next().await {
+            Command::New { mcp_servers, .. } => assert!(mcp_servers.is_empty()),
+            other => panic!("expected a new session, got {other:?}"),
+        }
+        backend
+            .feed(BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("once"),
+                options: Vec::new(),
+            }))
+            .await;
+        let Command::Prompt { session, content } = backend.next().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(session, SessionId::new("once"));
+        assert_eq!(
+            content,
+            vec![
+                Content::Text("ping".into()),
+                Content::Text("context".into())
+            ]
+        );
+        backend.stream_then_finish(&["pong"], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+        match backend.next().await {
+            Command::Close(id) => assert_eq!(id, SessionId::new("once")),
+            other => panic!("expected the one-shot agent to be released, got {other:?}"),
+        }
+    };
+    let (result, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(execution, driver) })
+        .await
+        .unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
+    assert_eq!(result.answer(), "pong");
+}
+
+#[tokio::test]
+async fn agent_options_supply_working_dir_and_mcp_when_creating_and_reloading() {
+    let backend = TestClient::start();
+    let options = AgentOptions {
+        model: ModelConfig::default(),
+        working_dir: Some(PathBuf::from("/tmp/research-workspace")),
+        mcp_servers: vec![McpServerConfig::Stdio {
+            name: "tools".into(),
+            command: PathBuf::from("/bin/tools"),
+            args: vec!["--workspace".into()],
+            env: vec![("TOKEN".into(), "secret".into())],
+        }],
+    };
+    let agent = backend.create_with(options.clone()).await;
+    let first = agent
+        .submit(Submission::text("start in the workspace"))
+        .await
+        .unwrap();
+    match backend.next().await {
+        Command::New {
+            working_dir,
+            mcp_servers,
+        } => {
+            assert_eq!(working_dir, options.working_dir.clone().unwrap());
+            assert_eq!(mcp_servers, options.mcp_servers);
+        }
+        other => panic!("expected a new session, got {other:?}"),
+    }
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Created {
+            id: SessionId::new("workspace"),
+            options: Vec::new(),
+        }))
+        .await;
+    assert!(matches!(backend.next().await, Command::Prompt { .. }));
+    backend.stream_then_finish(
+        &["started"],
+        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
+    );
+    assert_eq!(
+        result(first).await,
+        TurnOutcome::Completed(StopReason::EndTurn)
+    );
+    backend.wait_status(&agent, AgentStatus::Idle).await;
+
+    backend
+        .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+        .await;
+    backend.wait_status(&agent, AgentStatus::Disconnected).await;
+    let turn = agent
+        .submit(Submission::text("resume in the workspace"))
+        .await
+        .unwrap();
+    match backend.next().await {
+        Command::Load {
+            id,
+            working_dir,
+            mcp_servers,
+        } => {
+            assert_eq!(id, SessionId::new("workspace"));
+            assert_eq!(working_dir, options.working_dir.clone().unwrap());
+            assert_eq!(mcp_servers, options.mcp_servers);
+        }
+        other => panic!("expected a load request, got {other:?}"),
+    }
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Loaded {
+            id: SessionId::new("workspace"),
+            options: Vec::new(),
+        }))
+        .await;
+    assert!(matches!(backend.next().await, Command::Prompt { .. }));
+    backend.stream_then_finish(
+        &["resumed"],
+        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
+    );
+    assert_eq!(
+        result(turn).await,
+        TurnOutcome::Completed(StopReason::EndTurn)
+    );
 }

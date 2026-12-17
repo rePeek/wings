@@ -81,6 +81,6 @@ ACP 启动有 15 秒上限，包含初始化。连接清理最多等 SDK 任务�
 
 模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的 agent 恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求留在快照里，即便经历 `Resync` 之后也能用来恢复草稿。
 
-用 `agent.submit(submission).await?.result().await?` 等待某个 turn，而不必订阅。这个等待给出的是结果，不是逐 turn 的输出。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。丢弃一个 `Turn` 不会发送取消请求。
+用 `agent.submit(submission).await?.result().await?` 等待某个 turn，而不必订阅。返回的 `TurnResult` 包含本轮的 `outcome` 与 `messages`，`answer()` 提取本轮 Assistant 正文（过滤 Thinking 和 Tool）。一次性任务用 `client.execute(submission).await?`。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。丢弃一个 `Turn` 不会发送取消请求。
 
 transcript 是共享的，不是复制的：`AgentSnapshot::messages()` 交出的就是 agent 发布的那个 `Arc`，所以流式到达的一个 chunk 只让屏幕上的一条消息视图更新，而不是复制整段历史。

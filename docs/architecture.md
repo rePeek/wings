@@ -49,11 +49,17 @@ wings/
 let client = AgentClient::start_with(Launch::default())?;
 let agent = client.create().await?;          // 跟随后端自己的配置
 
-let outcome = agent.submit("hello").await?.result().await?;
+let result = agent.submit("hello").await?.result().await?;
+let answer = result.answer();                     // 本轮 Assistant 正文
 client.shutdown().await?;
 ```
 
-需要指定模型时用 `client.create_with(ModelConfig::new("openai", "gpt-5"))`；`submit` 接受 `&str`、`String` 或带附件的 `Submission`。
+`TurnResult` 带有本轮的 `id`、`outcome` 和 `messages`，其中 `messages` 在结算时按本轮固定切片。
+需要指定模型、独立工作目录或 MCP 时用 `client.create_with(options)`，`options` 可以是
+`AgentOptions`（也可直接传 `ModelConfig`，它会转成 `AgentOptions`）；
+`submit` 接受 `&str`、`String` 或带附件的 `Submission`，附件用
+`Submission::text("...").with_attachment(...)` 追加。一次性执行用
+`client.execute("hello").await?`，它在句柄释放时会照常关闭后端会话。
 
 `crates/wings-agent/examples/chat.rs` 就是这个程序，并且能对着真实的 Goose 跑：
 

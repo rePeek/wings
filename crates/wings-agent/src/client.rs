@@ -1,8 +1,11 @@
 use crate::acp::Connection;
 use crate::agent::{
     Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnId, TurnReceipt,
+    TurnResult,
 };
+#[cfg(test)]
 use crate::model::ModelConfig;
+use crate::options::{AgentOptions, McpServerConfig};
 use crate::permission::{PermissionId, PermissionQueue};
 use crate::session::{Capabilities, SessionPage, SessionQuery};
 use crate::submission::Submission;
@@ -31,7 +34,7 @@ type SessionPageReply = oneshot::Sender<Result<SessionPage, AgentError>>;
 
 pub(crate) enum ClientCommand {
     Create {
-        model: ModelConfig,
+        options: AgentOptions,
         reply: oneshot::Sender<Result<Agent, AgentError>>,
     },
     Open {
@@ -222,15 +225,24 @@ impl AgentClient {
     }
 
     pub async fn create(&self) -> Result<Agent, AgentError> {
-        self.create_with(ModelConfig::default()).await
+        self.create_with(AgentOptions::default()).await
     }
 
-    pub async fn create_with(&self, model: ModelConfig) -> Result<Agent, AgentError> {
+    pub async fn create_with(&self, options: impl Into<AgentOptions>) -> Result<Agent, AgentError> {
+        let options = options.into();
         ask(&self.inner.commands, move |reply| ClientCommand::Create {
-            model,
+            options,
             reply,
         })
         .await
+    }
+
+    pub async fn execute(
+        &self,
+        submission: impl Into<Submission>,
+    ) -> Result<TurnResult, AgentError> {
+        let agent = self.create().await?;
+        agent.submit(submission).await?.result().await
     }
 
     pub async fn open(&self, session: impl Into<String>) -> Result<Agent, AgentError> {
@@ -420,9 +432,10 @@ impl AgentRuntime {
                 let _ = reply.send(());
                 return ControlFlow::Break(());
             }
-            ClientCommand::Create { model, reply } => {
+            ClientCommand::Create { options, reply } => {
                 let id = self.next_agent();
-                let (mut entry, handle) = AgentEntry::new(id, model, self.commands.clone());
+                let options = options.resolved(&self.working_dir);
+                let (mut entry, handle) = AgentEntry::new(id, options, self.commands.clone());
                 if let Some(connection) = &self.connection {
                     entry
                         .state
@@ -653,7 +666,19 @@ impl AgentRuntime {
             }
         }
         let id = self.next_agent();
-        let (mut entry, handle) = AgentEntry::loading(id, self.commands.clone());
+        let working_dir = self
+            .dirs
+            .get(&session)
+            .cloned()
+            .unwrap_or_else(|| self.working_dir.clone());
+        let (mut entry, handle) = AgentEntry::loading(
+            id,
+            AgentOptions {
+                working_dir: Some(working_dir),
+                ..AgentOptions::default()
+            },
+            self.commands.clone(),
+        );
         entry.state.set_session_id(session.clone());
         entry
             .state
@@ -802,7 +827,12 @@ impl AgentRuntime {
                     Ok(response) => {
                         let session = response.session_id;
                         self.sessions.insert(session.clone(), agent);
-                        self.dirs.insert(session.clone(), self.working_dir.clone());
+                        let working_dir = self
+                            .agents
+                            .get(&agent)
+                            .map(|entry| entry.state.working_dir().to_path_buf())
+                            .unwrap_or_else(|| self.working_dir.clone());
+                        self.dirs.insert(session.clone(), working_dir);
                         let transition = self.agents.get_mut(&agent).map(|entry| {
                             entry
                                 .state
@@ -1064,7 +1094,22 @@ impl AgentRuntime {
                 {
                     return Err(AgentError::new("the agent is starting a session").into());
                 }
-                let request = NewSessionRequest::new(self.working_dir.clone());
+                let (working_dir, mcp_servers) = self
+                    .agents
+                    .get(&agent)
+                    .map(|entry| {
+                        (
+                            entry.state.working_dir().to_path_buf(),
+                            entry
+                                .state
+                                .mcp_servers()
+                                .iter()
+                                .map(McpServerConfig::to_acp)
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or_else(|| (self.working_dir.clone(), Vec::new()));
+                let request = NewSessionRequest::new(working_dir).mcp_servers(mcp_servers);
                 Self::register_response_callback::<NewSessionResponse>(
                     Some(to.send_request(request)),
                     mail.clone(),
@@ -1075,11 +1120,22 @@ impl AgentRuntime {
             }
             Request::LoadSession { session } => {
                 let supported = live.supports_load();
-                let dir = self
-                    .dirs
-                    .get(session)
-                    .cloned()
-                    .unwrap_or_else(|| self.working_dir.clone());
+                let (agent_dir, mcp_servers) = self
+                    .agents
+                    .get(&agent)
+                    .map(|entry| {
+                        (
+                            entry.state.working_dir().to_path_buf(),
+                            entry
+                                .state
+                                .mcp_servers()
+                                .iter()
+                                .map(McpServerConfig::to_acp)
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or_else(|| (self.working_dir.clone(), Vec::new()));
+                let dir = self.dirs.get(session).cloned().unwrap_or(agent_dir);
                 let session = session.clone();
                 let loading = self
                     .loading
@@ -1093,8 +1149,11 @@ impl AgentRuntime {
                 loading.agent = Some(agent);
                 loading.transcript = Transcript::new();
                 loading.available_commands.clear();
-                let sent = supported
-                    .then(|| to.send_request(LoadSessionRequest::new(session.clone(), dir)));
+                let sent = supported.then(|| {
+                    to.send_request(
+                        LoadSessionRequest::new(session.clone(), dir).mcp_servers(mcp_servers),
+                    )
+                });
                 let response_session = session.clone();
                 let registered =
                     Self::register_response_callback(sent, mail, move |result| Outcome::Loaded {
@@ -1266,11 +1325,18 @@ mod shutdown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            timeout(DEADLINE, sent.result()).await.unwrap().unwrap(),
+            timeout(DEADLINE, sent.result())
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
             TurnOutcome::Interrupted
         );
-        let TurnOutcome::Rejected(rejection) =
-            timeout(DEADLINE, held.result()).await.unwrap().unwrap()
+        let TurnOutcome::Rejected(rejection) = timeout(DEADLINE, held.result())
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome
         else {
             panic!("an unsent submission must be returned");
         };
@@ -1291,7 +1357,7 @@ mod shutdown_tests {
         );
         let ready_id = runtime.next_agent();
         let (mut ready, ready_handle) =
-            AgentEntry::new(ready_id, ModelConfig::default(), commands.clone());
+            AgentEntry::new(ready_id, ModelConfig::default().into(), commands.clone());
         let session = AcpSessionId::new("ready");
         let bound = ready.state.bind(session.clone(), Vec::new());
         ready.publish(bound);
@@ -1306,7 +1372,7 @@ mod shutdown_tests {
 
         let pending_id = runtime.next_agent();
         let (mut pending, pending_handle) =
-            AgentEntry::new(pending_id, ModelConfig::default(), commands);
+            AgentEntry::new(pending_id, ModelConfig::default().into(), commands);
         let (mut pending_receipt, _) = pending
             .state
             .submit(Submission::text("held for creation"))
@@ -1337,10 +1403,11 @@ mod shutdown_tests {
         );
         stopped.try_recv().unwrap();
         assert_eq!(
-            receipt.outcome.try_recv().unwrap(),
+            receipt.outcome.try_recv().unwrap().outcome,
             TurnOutcome::Completed(StopReason::EndTurn)
         );
-        let TurnOutcome::Rejected(rejection) = pending_receipt.outcome.try_recv().unwrap() else {
+        let TurnOutcome::Rejected(rejection) = pending_receipt.outcome.try_recv().unwrap().outcome
+        else {
             panic!("session creation must not dispatch the held prompt during shutdown");
         };
         assert_eq!(rejection.submission.input_text(), "held for creation");
@@ -1386,7 +1453,11 @@ mod shutdown_tests {
             .await
             .unwrap();
         assert_eq!(
-            timeout(DEADLINE, turn.result()).await.unwrap().unwrap(),
+            timeout(DEADLINE, turn.result())
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
             TurnOutcome::Interrupted
         );
         let snapshot = agent.snapshot();
@@ -1411,7 +1482,8 @@ mod shutdown_tests {
             timeout(DEADLINE, other_turn.result())
                 .await
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .outcome,
             other_outcome
         );
         assert_eq!(other.snapshot().outcome(), Some(&other_outcome));
@@ -1450,7 +1522,11 @@ mod shutdown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            timeout(DEADLINE, retry.result()).await.unwrap().unwrap(),
+            timeout(DEADLINE, retry.result())
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
             TurnOutcome::Interrupted
         );
         assert_eq!(agent.snapshot().completed_turns(), 2);

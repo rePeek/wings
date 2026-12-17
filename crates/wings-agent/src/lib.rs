@@ -3,6 +3,7 @@ mod agent;
 mod client;
 mod content;
 mod model;
+mod options;
 mod permission;
 mod session;
 mod submission;
@@ -11,11 +12,12 @@ mod update;
 
 pub use agent::{
     Agent, AgentError, AgentId, AgentSnapshot, AgentStatus, StopReason, SubmissionRejection, Turn,
-    TurnId, TurnOutcome,
+    TurnId, TurnOutcome, TurnResult,
 };
 pub use client::{AgentClient, Launch};
 pub use content::{Audio, Content, Image, Resource, ResourceKind, ResourceLink};
 pub use model::ModelConfig;
+pub use options::{AgentOptions, McpServerConfig};
 pub use permission::{PermissionId, PermissionView};
 pub use session::{
     Capabilities, Command, ConfigChoice, ConfigOption, ConfigOptionKind, PromptCapabilities,

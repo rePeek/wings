@@ -1,14 +1,16 @@
 use crate::client::ClientCommand;
 use crate::content::Content;
 use crate::model::ModelConfig;
+use crate::options::{AgentOptions, McpServerConfig};
 use crate::permission::PermissionView;
 use crate::session::{Capabilities, Command, ConfigOption, SessionId};
 use crate::submission::Submission;
-use crate::transcript::{Role, Transcript, TranscriptChange, TranscriptSnapshot};
+use crate::transcript::{Message, Role, Transcript, TranscriptChange, TranscriptSnapshot};
 use crate::update::{AgentChanges, AgentUpdate};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1 as acp;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tokio::sync::{oneshot, watch};
 
@@ -139,6 +141,25 @@ impl TurnOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct TurnResult {
+    pub id: TurnId,
+    pub outcome: TurnOutcome,
+    pub messages: Vec<Message>,
+}
+
+impl TurnResult {
+    pub fn answer(&self) -> String {
+        self.messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .map(Message::text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentSnapshot {
     model: ModelConfig,
     status: AgentStatus,
@@ -229,7 +250,7 @@ impl AgentSnapshot {
 
 pub struct Turn {
     id: TurnId,
-    outcome: oneshot::Receiver<TurnOutcome>,
+    outcome: oneshot::Receiver<TurnResult>,
     _lifetime: Arc<Lifetime>,
 }
 
@@ -238,7 +259,7 @@ impl Turn {
         self.id
     }
 
-    pub async fn result(self) -> Result<TurnOutcome, AgentError> {
+    pub async fn result(self) -> Result<TurnResult, AgentError> {
         let Self {
             outcome, _lifetime, ..
         } = self;
@@ -434,7 +455,7 @@ pub(crate) enum Request {
 pub(crate) struct Transition {
     pub(crate) changes: AgentChanges,
     pub(crate) request: Option<Request>,
-    settlement: Option<(oneshot::Sender<TurnOutcome>, TurnOutcome)>,
+    settlement: Option<(oneshot::Sender<TurnResult>, TurnResult)>,
 }
 
 impl Transition {
@@ -500,13 +521,14 @@ fn model_configuration_steps(model: &ModelConfig) -> Vec<Step> {
 
 pub(crate) struct TurnReceipt {
     pub(crate) id: TurnId,
-    pub(crate) outcome: oneshot::Receiver<TurnOutcome>,
+    pub(crate) outcome: oneshot::Receiver<TurnResult>,
 }
 
 struct ActiveTurn {
     id: TurnId,
-    result: oneshot::Sender<TurnOutcome>,
+    result: oneshot::Sender<TurnResult>,
     unsent: Option<Submission>,
+    start: Option<usize>,
 }
 
 struct PendingConfigChoice {
@@ -534,10 +556,13 @@ pub(crate) struct AgentState {
     rejections: u64,
     completed_turns: u64,
     outcome: Option<TurnOutcome>,
+    working_dir: PathBuf,
+    mcp_servers: Vec<McpServerConfig>,
 }
 
 impl AgentState {
-    pub(crate) fn new(id: AgentId, model: ModelConfig) -> Self {
+    pub(crate) fn new(id: AgentId, options: AgentOptions) -> Self {
+        let model = options.model;
         Self {
             id,
             model: model.clone(),
@@ -558,13 +583,23 @@ impl AgentState {
             rejections: 0,
             completed_turns: 0,
             outcome: None,
+            working_dir: options.working_dir.unwrap_or_default(),
+            mcp_servers: options.mcp_servers,
         }
     }
 
-    pub(crate) fn loading(id: AgentId) -> Self {
-        let mut state = Self::new(id, ModelConfig::default());
+    pub(crate) fn loading(id: AgentId, options: AgentOptions) -> Self {
+        let mut state = Self::new(id, options);
         state.status = AgentStatus::Loading;
         state
+    }
+
+    pub(crate) fn working_dir(&self) -> &std::path::Path {
+        &self.working_dir
+    }
+
+    pub(crate) fn mcp_servers(&self) -> &[McpServerConfig] {
+        &self.mcp_servers
     }
 
     pub(crate) fn id(&self) -> AgentId {
@@ -679,6 +714,7 @@ impl AgentState {
             id,
             result,
             unsent: Some(submission),
+            start: None,
         });
         if let Some(kind) = unsupported {
             let error = AgentError::new(format!(
@@ -1087,6 +1123,9 @@ impl AgentState {
             return Transition::default();
         };
         let change = self.transcript.push_submission(submission, content);
+        if let TranscriptChange::Appended { index } = change {
+            active.start = Some(index);
+        }
         Transition::default().transcript_change(change)
     }
 
@@ -1170,10 +1209,19 @@ impl AgentState {
             self.rejections += 1;
             self.rejection = Some(rejection.clone());
         }
+        let messages = active
+            .start
+            .map(|start| self.transcript.shared()[start..].to_vec())
+            .unwrap_or_default();
         self.completed_turns += 1;
         self.outcome = Some(outcome.clone());
+        let result = TurnResult {
+            id: active.id,
+            outcome,
+            messages,
+        };
         let mut transition = Transition::default().state_changed();
-        transition.settlement = Some((active.result, outcome));
+        transition.settlement = Some((active.result, result));
         transition
     }
 
@@ -1205,17 +1253,18 @@ pub(crate) struct AgentEntry {
 impl AgentEntry {
     pub(crate) fn new(
         id: AgentId,
-        model: ModelConfig,
+        options: AgentOptions,
         commands: async_channel::Sender<ClientCommand>,
     ) -> (Self, Agent) {
-        Self::with_state(AgentState::new(id, model), commands)
+        Self::with_state(AgentState::new(id, options), commands)
     }
 
     pub(crate) fn loading(
         id: AgentId,
+        options: AgentOptions,
         commands: async_channel::Sender<ClientCommand>,
     ) -> (Self, Agent) {
-        Self::with_state(AgentState::loading(id), commands)
+        Self::with_state(AgentState::loading(id, options), commands)
     }
 
     fn with_state(
@@ -1270,8 +1319,8 @@ impl AgentEntry {
         );
 
         if !state_changed && !transcript_changed {
-            if let Some((result, outcome)) = transition.settlement {
-                let _ = result.send(outcome);
+            if let Some((result, settlement)) = transition.settlement {
+                let _ = result.send(settlement);
             }
             return;
         }
@@ -1295,8 +1344,8 @@ impl AgentEntry {
             transcript,
             changes: transition.changes,
         }));
-        if let Some((result, outcome)) = transition.settlement {
-            let _ = result.send(outcome);
+        if let Some((result, settlement)) = transition.settlement {
+            let _ = result.send(settlement);
         }
     }
 }
@@ -1337,6 +1386,10 @@ mod tests {
     }
 
     pub(super) async fn turn_result(turn: Turn) -> TurnOutcome {
+        turn_result_full(turn).await.outcome
+    }
+
+    pub(super) async fn turn_result_full(turn: Turn) -> crate::TurnResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), turn.result())
             .await
             .expect("the turn settled")
@@ -1972,7 +2025,10 @@ mod tests {
     fn a_manual_provider_choice_uses_reported_values_and_clears_unavailable_effort() {
         use super::{AgentId, AgentState};
 
-        let mut state = AgentState::new(AgentId::new(1), model("first", "model-a", Some("high")));
+        let mut state = AgentState::new(
+            AgentId::new(1),
+            model("first", "model-a", Some("high")).into(),
+        );
         state.bind(
             AcpSessionId::new("one"),
             vec![
@@ -2690,7 +2746,8 @@ mod tests {
         use super::{AgentEntry, AgentError, AgentId};
 
         let (commands, _) = async_channel::unbounded();
-        let (mut entry, agent) = AgentEntry::new(AgentId::new(1), ModelConfig::default(), commands);
+        let (mut entry, agent) =
+            AgentEntry::new(AgentId::new(1), ModelConfig::default().into(), commands);
         let transition = entry.state.bind(AcpSessionId::new("one"), Vec::new());
         entry.publish(transition);
         let submission = Submission::text("keep me");
@@ -2707,7 +2764,7 @@ mod tests {
             .finish(receipt.id, Ok(PromptResponse::new(AcpStopReason::EndTurn)));
         entry.publish(transition);
 
-        let TurnOutcome::Rejected(rejection) = receipt.outcome.try_recv().unwrap() else {
+        let TurnOutcome::Rejected(rejection) = receipt.outcome.try_recv().unwrap().outcome else {
             panic!("the original submission should be recovered");
         };
         assert_eq!(rejection.submission, submission);
@@ -2723,11 +2780,19 @@ mod tests {
 mod closing_tests {
     use crate::agent::{AgentStatus, StopReason, TurnOutcome};
     use crate::session::SessionId;
+    use crate::submission::Submission;
     use crate::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
     use agent_client_protocol::schema::v1::{
         ContentChunk, PromptResponse, SessionId as AcpSessionId, SessionNotification,
-        SessionUpdate, StopReason as AcpStopReason,
+        SessionUpdate, StopReason as AcpStopReason, ToolCall,
     };
+
+    async fn turn_result_full(turn: crate::agent::Turn) -> crate::TurnResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), turn.result())
+            .await
+            .expect("the turn settled")
+            .expect("the runtime delivered the outcome")
+    }
 
     #[tokio::test]
     async fn a_session_made_for_a_released_agent_is_closed() {
@@ -2823,6 +2888,92 @@ mod closing_tests {
             ["new"],
             "the released agent's history is not mixed into the new transcript"
         );
+    }
+
+    #[tokio::test]
+    async fn a_turn_result_carries_only_its_own_messages() {
+        fn update(session: &str, update: SessionUpdate) -> BackendEvent {
+            BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                AcpSessionId::new(session),
+                update,
+            ))))
+        }
+
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+
+        let first = agent.submit(Submission::text("first")).await.unwrap();
+        let first_id = first.id();
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        agents
+            .feed(update(
+                "one",
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new("thinking".into())),
+            ))
+            .await;
+        agents
+            .feed(update(
+                "one",
+                SessionUpdate::ToolCall(ToolCall::new("read-1", "Read")),
+            ))
+            .await;
+        agents.stream_then_finish(
+            &["first ", "answer"],
+            Ok(PromptResponse::new(AcpStopReason::EndTurn)),
+        );
+        let first = turn_result_full(first).await;
+        assert_eq!(first.id, first_id);
+        assert_eq!(first.outcome, TurnOutcome::Completed(StopReason::EndTurn));
+        assert_eq!(first.messages.len(), 2);
+        assert_eq!(first.messages[0].text(), "first");
+        assert_eq!(first.messages[1].role, crate::Role::Assistant);
+        assert_eq!(first.answer(), "first answer");
+
+        let second = agent.submit(Submission::text("second")).await.unwrap();
+        let second_id = second.id();
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        agents.stream_then_finish(
+            &["second answer"],
+            Ok(PromptResponse::new(AcpStopReason::EndTurn)),
+        );
+        let second = turn_result_full(second).await;
+        assert_ne!(second.id, first_id);
+        assert_eq!(second.id, second_id);
+        assert_eq!(second.messages.len(), 2);
+        assert_eq!(second.messages[0].text(), "second");
+        assert_eq!(second.messages[1].text(), "second answer");
+        assert_eq!(second.answer(), "second answer");
+        assert_eq!(agent.transcript().messages().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_reports_only_the_new_turn_messages() {
+        let agents = TestClient::start();
+        let agent = agents.open_session("one").await;
+        agents
+            .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+            .await;
+        agents.wait_status(&agent, AgentStatus::Disconnected).await;
+
+        let turn = agent.submit(Submission::text("again")).await.unwrap();
+        assert!(matches!(agents.next().await, Command::Load { .. }));
+        agents
+            .feed(BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new("one"),
+                options: Vec::new(),
+            }))
+            .await;
+        assert!(matches!(agents.next().await, Command::Prompt { .. }));
+        agents.stream_then_finish(
+            &["fresh answer"],
+            Ok(PromptResponse::new(AcpStopReason::EndTurn)),
+        );
+
+        let result = turn_result_full(turn).await;
+        assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.messages[0].text(), "again");
+        assert_eq!(result.answer(), "fresh answer");
     }
 
     fn chunk(session: &str, text: &str) -> BackendEvent {

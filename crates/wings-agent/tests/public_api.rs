@@ -53,11 +53,11 @@ async fn an_agent_runs_on_the_configuration_goose_already_has() {
         .submit("Reply with the single word: pong")
         .await
         .expect("the submission is accepted");
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
         .await
         .expect("the turn should finish")
         .expect("the runtime delivered the outcome");
-    assert_eq!(outcome, TurnOutcome::Completed(StopReason::EndTurn));
+    assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
     let snapshot = agent.snapshot();
     assert!(
         snapshot.model().provider().is_some(),
@@ -70,13 +70,7 @@ async fn an_agent_runs_on_the_configuration_goose_already_has() {
         snapshot.model()
     );
     assert_eq!(snapshot.status(), AgentStatus::Idle);
-    let reply = agent
-        .transcript()
-        .messages()
-        .iter()
-        .filter(|message| message.role == wings_agent::Role::Assistant)
-        .map(|message| message.text())
-        .collect::<String>();
+    let reply = result.answer();
     assert!(!reply.trim().is_empty(), "the agent answered: {reply:?}");
     client.shutdown().await.expect("the runtime stops");
 }
@@ -106,11 +100,11 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
         .await
         .expect("the submission is accepted");
     let _id: TurnId = turn.id();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
         .await
         .expect("the turn should finish")
         .expect("the runtime delivered the outcome");
-    assert_eq!(outcome, TurnOutcome::Completed(StopReason::EndTurn));
+    assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
 
     let snapshot = agent.snapshot();
     assert_eq!(snapshot.status(), AgentStatus::Idle);

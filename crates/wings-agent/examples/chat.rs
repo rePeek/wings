@@ -48,10 +48,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => agent.submit(text).await?,
     };
-    let outcome = turn.result().await?;
+    let result = turn.result().await?;
 
-    let messages = agent.transcript().messages();
-    for message in messages.iter() {
+    for message in result.messages.iter() {
         let role = match message.role {
             wings_agent::Role::User => "you",
             wings_agent::Role::Assistant => "agent",
@@ -59,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{role}: {}", message.text());
     }
     client.shutdown().await?;
-    match outcome {
+    match result.outcome {
         TurnOutcome::Rejected(rejection) => Err(rejection.error.into()),
         TurnOutcome::Failed(error) => Err(error.into()),
         TurnOutcome::Interrupted => {

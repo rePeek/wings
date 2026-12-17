@@ -56,10 +56,12 @@ wings-agent 线程（一个 OS 线程 + 一个多线程 Tokio runtime）
 | --- | --- | --- |
 | `AgentClient` | `inner: Arc<ClientInner>` | 可克隆。`ClientInner` 持 `commands`、`closed`、runtime handle、线程句柄。`Drop` 时发一次 `Shutdown`。 |
 | `Agent` | `id`、`updates: watch::Receiver<Arc<AgentUpdate>>`、`_lifetime: Arc<Lifetime>` | 可克隆。`current()` 返回最新一次发布的完整更新，`snapshot()` / `transcript()` 各取一半；写操作转成 `ClientCommand`。最后一个句柄被丢弃时 `Lifetime::drop` 发 `Release`。 |
-| `Turn` | `id`、`outcome: oneshot::Receiver<TurnOutcome>`、`_lifetime: Arc<Lifetime>` | 单次消费。`result()` 只等结算，不读快照、不订阅事件。丢弃 `Turn` 不会取消 turn。 |
+| `Turn` | `id`、`outcome: oneshot::Receiver<TurnResult>`、`_lifetime: Arc<Lifetime>` | 单次消费。`result()` 返回本轮的 `TurnResult`（`id`、`outcome`、`messages`），不读快照、不订阅事件。丢弃 `Turn` 不会取消 turn。 |
 
-`AgentClient` 的公开面：`start` / `start_with`、`block_on`、`create`、`create_with`、`open`、
-`list_sessions_page`、`capabilities`、`shutdown`。
+`AgentClient` 的公开面：`start` / `start_with`、`block_on`、`create`、`create_with`、`execute`、`open`、
+`list_sessions_page`、`capabilities`、`shutdown`。`create_with` 接受 `impl Into<AgentOptions>`，
+所以 `ModelConfig` 仍然可用；`AgentOptions` 另外带独立的 `working_dir` 和 `mcp_servers`。
+`execute` 创建临时 agent、跑一轮并返回 `TurnResult`，句柄释放时照常释放 agent。
 
 `Agent` 的公开面：`id`、`current`、`snapshot`、`transcript`、`status`、`session_id`、
 `watch`、`submit`（接受 `impl Into<Submission>`）、`cancel`、`close`、`set_config_choice`、
@@ -87,8 +89,17 @@ pub enum TurnOutcome {
     Interrupted,                 // 已发出但结果未知
 }
 
+pub struct TurnResult { pub id: TurnId, pub outcome: TurnOutcome, pub messages: Vec<Message> }
+
+impl TurnResult {
+    // 只取本轮 Assistant 的 Text，过滤掉 Thinking、Tool 和 User 消息
+    pub fn answer(&self) -> String { .. }
+}
+
 pub struct SubmissionRejection { pub submission: Submission, pub error: AgentError }
 ```
+
+`TurnResult.messages` 在 Runtime 结算时按本轮起点固定切片，之后的历史加载或下一轮提交不会改变它。
 
 `StopReason` 是后端 stop reason 的领域映射：`EndTurn`、`MaxTokens`、
 `MaxTurnRequests`、`Refusal`、`Cancelled`。`Completed(_)` 只表示协议正常结束，
@@ -146,7 +157,10 @@ pub struct AgentChanges {
 ```rust
 pub struct Submission { pub input: Vec<Content>, pub attachments: Vec<Content> }
 // From<&str> 与 From<String> 走 Submission::text，所以 submit("...") 可用
+// Submission::with_attachment(content) 往 attachments 追加一条
 pub struct ModelConfig { provider_id, model_id, thinking_effort: Option<String> }
+pub struct AgentOptions { model: ModelConfig, working_dir: Option<PathBuf>, mcp_servers: Vec<McpServerConfig> }
+pub enum McpServerConfig { Stdio { name, command, args, env }, Http { name, url, headers }, Sse { name, url, headers } }
 ```
 
 `Content` 是唯一的内容表示：
@@ -163,6 +177,8 @@ pub struct ResourceLink { pub name, pub uri, pub description, pub mime_type, pub
 `Submission::assemble()` 在构造 `Request::Prompt` 时把 `input` 与 `attachments` 拼成
 `Vec<acp::ContentBlock>`，这是内容跨到 ACP 的唯一位置。`ModelConfig` 是对后端默认
 配置的可选覆盖：空字段表示跟随后端，非空则由标准 `session/set_config_option` 应用。
+`AgentOptions.working_dir` 未指定时沿用 `Launch.working_dir`；创建或恢复会话时都使用
+该 agent 自己的 cwd 和 MCP 配置。
 
 ### 2.5 会话、能力与配置
 
@@ -213,12 +229,12 @@ pub struct PermissionView { pub id: PermissionId, pub session: SessionId, pub de
 
 | 类型 | 结构 / 形态 | 由谁持有 |
 | --- | --- | --- |
-| `AgentState` | `id`、`requested`/`model`、`session_id`、`transcript`、`status`、`active_turn`、`pending_config`、`pending_config_choice`、`config_options`、`available_commands`、`capabilities`、`permission`、`error`、`model_refused`、`rejection`、`rejections`、`completed_turns`、`outcome` | `AgentEntry` |
+| `AgentState` | `id`、`requested`/`model`、`working_dir`、`mcp_servers`、`session_id`、`transcript`、`status`、`active_turn`、`pending_config`、`pending_config_choice`、`config_options`、`available_commands`、`capabilities`、`permission`、`error`、`model_refused`、`rejection`、`rejections`、`completed_turns`、`outcome` | `AgentEntry` |
 | `AgentEntry` | `state` + `updates: watch::Sender<Arc<AgentUpdate>>` + `lifetime: Weak<Lifetime>` | `AgentRuntime::agents` |
-| `ActiveTurn` | `id`、`result: oneshot::Sender<TurnOutcome>`、`unsent: Option<Submission>` | `AgentState` |
-| `TurnReceipt` | `id`、`outcome: oneshot::Receiver` | 返回给调用方后变成 `Turn` |
-| `Request` | `CreateSession{provider}` / `LoadSession{session}` / `Prompt{session,turn,content}` / `SetConfigOption{session,config_id,value}` / `Cancel{session}` | `Transition` |
-| `Transition` | `changes: AgentChanges`、`request: Option<Request>`（至多一个）、`settlement: Option<(oneshot::Sender, TurnOutcome)>` | `AgentState` 产出，`AgentRuntime` 消费 |
+| `ActiveTurn` | `id`、`result: oneshot::Sender<TurnResult>`、`unsent: Option<Submission>`、`start: Option<usize>` | `AgentState` |
+| `TurnReceipt` | `id`、`outcome: oneshot::Receiver<TurnResult>` | 返回给调用方后变成 `Turn` |
+| `Request` | `CreateSession` / `LoadSession{session}` / `Prompt{session,turn,content}` / `SetConfigOption{session,config_id,value}` / `Cancel{session}` | `Transition` |
+| `Transition` | `changes: AgentChanges`、`request: Option<Request>`（至多一个）、`settlement: Option<(oneshot::Sender<TurnResult>, TurnResult)>` | `AgentState` 产出，`AgentRuntime` 消费 |
 | `Step` | `id`、`value`、`required` | 配置事务的一步 |
 | `Lifetime` | `id`、`commands` | `Agent` / `Turn` 共享；`Drop` 发 `Release` |
 | `AgentRuntime` | 连接与身份：`connect`、`working_dir`、`commands`、`next_agent`、`mail`、`inbox`、`connection`、`isolated_connection`；索引：`agents`、`sessions`、`loading`、`dirs`、`early_commands`、`creating`；发布：`queue` | 线程内独占 |
@@ -267,14 +283,17 @@ AgentClient::start_with(Launch)
 ### 3.2 创建 agent
 
 ```
-AgentClient::create()            // create_with(model)
-  └─ ask(commands, |reply| ClientCommand::Create{model, reply})
+AgentClient::create()            // create_with(options: impl Into<AgentOptions>)
+  └─ ask(commands, |reply| ClientCommand::Create{options, reply})
        ├─ commands.send(..).await
        ├─ AgentRuntime::handle_command
+       │    ├─ options.resolved(working_dir)
        │    ├─ next_agent()
-       │    ├─ AgentEntry::new(id, model, commands)   // status = Ready，revision = 0
+       │    ├─ AgentEntry::new(id, options, commands)   // status = Ready，revision = 0
        │    └─ reply.send(Ok(handle))
        └─ answer.await → Agent
+
+AgentClient::execute(submission)  // create() → submit → result() → 句柄释放
 ```
 
 不碰 ACP，不建会话。同样的形状覆盖 `open`、`capabilities`、`list_sessions_page`、
@@ -291,15 +310,15 @@ AgentClient::create()            // create_with(model)
      ├─ AgentState::submit
      │    ├─ 拒绝条件检查（model_refused / status / 能力不支持）
      │    ├─ TurnId::next() + oneshot::channel() → TurnReceipt
-     │    ├─ active_turn = Some(ActiveTurn{ id, result, unsent: Some(submission) })
-     │    └─ 无 session → status(Creating) + request(CreateSession{provider})
+     │    ├─ active_turn = Some(ActiveTurn{ id, result, unsent: Some(submission), start: None })
+     │    └─ 无 session → status(Creating) + request(CreateSession)
      ├─ reply.send(Ok(receipt))    // 调用方此刻拿到 Turn
      └─ apply_transition(agent, transition, Dispatch)
 
 ③ AgentRuntime::apply_transition（循环）
      ├─ publish(transition)        // snapshot → events → settlement
      ├─ dispatch_request(CreateSession)
-     │    ├─ NewSessionRequest::new(cwd)
+     │    ├─ NewSessionRequest::new(working_dir).mcp_servers(mcp)
      │    ├─ register_response_callback(...) → on_receiving_result
      │    └─ creating += 1
      └─ record_prompt_handoff(..)  // 非 Prompt 请求 → 空 Transition，循环结束
@@ -330,6 +349,7 @@ AgentClient::create()            // create_with(model)
 ```
 PromptResponse → Outcome::TurnFinished → AgentState::finish
   ├─ 分类：Err → Failed；Cancelled → push_stopped + TurnOutcome::Cancelled；其余 → Completed(StopReason)
+  ├─ 结算：按 active.start 从 transcript 切片 → TurnResult{ id, outcome, messages }
   ├─ status(Idle)
   └─ settle(outcome)
        ├─ completed_turns += 1；outcome = Some(..)
