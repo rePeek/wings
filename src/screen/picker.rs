@@ -8,7 +8,7 @@ use gpui_kit::{
     },
     *,
 };
-use wings_agent::SessionInfo;
+use wings_agent::schema::SessionInfo;
 
 /// Reports which stored session to open, or that a new one is wanted.
 pub(crate) struct SessionPicker {

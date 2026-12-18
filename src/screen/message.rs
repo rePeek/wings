@@ -10,9 +10,8 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashMap;
-use wings_agent::{
-    Content, Message, MessageContent, Role as MessageRole, Submission, ToolCall, ToolCallStatus,
-};
+use wings_agent::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
+use wings_agent::{Message, MessageContent, Role as MessageRole, Submission};
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
@@ -67,7 +66,7 @@ impl MessageView {
         for (ix, block) in submission.input.iter().enumerate() {
             let block_id = SharedString::from(format!("{id}-input-{ix}"));
             let element = match block {
-                Content::Text(text) => TextView::markdown(block_id, text.clone())
+                Content::Text(text) => TextView::markdown(block_id, text.text.clone())
                     .selectable(true)
                     .w_full()
                     .min_w_0()
@@ -102,7 +101,7 @@ impl MessageView {
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(match block {
-                                    Content::Text(text) => text.clone(),
+                                    Content::Text(text) => text.text.clone(),
                                     other => block_label(other),
                                 })
                         }),
@@ -193,6 +192,7 @@ fn block_label(block: &Content) -> String {
             false => format!("Resource · {}", link.name),
         },
         Content::Resource(_) => "Resource · embedded".into(),
+        _ => "Content".into(),
     }
 }
 
@@ -215,7 +215,7 @@ fn markdown(content: &MessageContent) -> String {
 /// Content Wings does not render inline still says what it is.
 fn content_markdown(block: &Content) -> String {
     match block {
-        Content::Text(text) => text.clone(),
+        Content::Text(text) => text.text.clone(),
         other => format!("_{}_", block_label(other)),
     }
 }

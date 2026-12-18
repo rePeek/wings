@@ -1,5 +1,5 @@
 use crate::acp::PendingPermission;
-use crate::session::SessionId;
+
 use agent_client_protocol::schema::v1 as acp;
 use std::collections::VecDeque;
 
@@ -16,7 +16,7 @@ impl PermissionId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionView {
     pub id: PermissionId,
-    pub session: SessionId,
+    pub session: acp::SessionId,
     pub description: String,
     pub options: Vec<(String, String)>,
 }
@@ -30,7 +30,7 @@ impl PermissionQueue {
     fn view(permission: &PendingPermission) -> PermissionView {
         PermissionView {
             id: permission.id(),
-            session: SessionId::from_acp(permission.session()),
+            session: permission.session().clone(),
             description: permission.description(),
             options: permission.options(),
         }

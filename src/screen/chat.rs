@@ -74,7 +74,7 @@ impl ChatScreen {
             messages: Rc::new(Vec::new()),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             state: ChatState {
-                state: AgentStatus::Ready,
+                state: AgentStatus::Idle,
                 has_session: false,
                 error: None,
                 config: Rc::default(),
@@ -101,7 +101,7 @@ impl ChatScreen {
             let chat = self.chat.read(cx);
             ChatState {
                 state: chat.state(),
-                has_session: chat.id().is_some(),
+                has_session: true,
                 error: chat.error().map(|error| error.message().to_owned().into()),
                 config: chat.config_options(),
                 configuring: chat.configuring(),
@@ -162,14 +162,11 @@ impl ChatScreen {
 
     fn hint(&self) -> Option<&'static str> {
         match self.state.state {
-            AgentStatus::Ready => Some("Ask anything to start a session"),
-            AgentStatus::Creating => Some("Starting the agent…"),
             AgentStatus::Loading => Some("Loading the session…"),
             AgentStatus::Executing => Some("Generating…"),
             AgentStatus::Cancelling => Some("Stopping…"),
             AgentStatus::Disconnected => Some("Disconnected · press Enter to reconnect"),
-            AgentStatus::Configuring => None,
-            AgentStatus::Idle if !self.state.has_session => Some("Ask anything to start a session"),
+            AgentStatus::Configuring | AgentStatus::Closed => None,
             AgentStatus::Idle => None,
         }
     }
@@ -433,7 +430,8 @@ mod tests {
     use crate::chat::Chat;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
-    use wings_agent::testing::{Command, TestClient};
+    use wings_agent::schema::SessionId;
+    use wings_agent::testing::{Command, SessionEvent, TestClient};
     use wings_agent::{Message, MessageContent, MessageId, ModelConfig, Role};
 
     /// A screen showing one empty conversation, and the agent behind it.
@@ -447,8 +445,7 @@ mod tests {
         });
         let agents = TestClient::start();
         let client = agents.client().clone();
-        let agent = client.block_on(client.create()).expect("an agent");
-        let chat = cx.new(|cx| Chat::new(client, agent, ModelConfig::default(), cx));
+        let chat = cx.new(|cx| Chat::new(client, ModelConfig::default(), cx));
         let (handle, screen) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
@@ -560,7 +557,6 @@ mod tests {
     #[gpui_kit::test]
     fn a_streamed_chunk_touches_one_message(cx: &mut TestAppContext) {
         let (handle, screen, agents) = screen(cx);
-        let session = wings_agent::SessionId::new("session");
 
         // Send through the chat, the way the composer does.
         cx.update(|cx| {
@@ -568,17 +564,27 @@ mod tests {
                 chat.send("hello".to_owned(), cx);
             });
         });
-        // The prompt goes out from a task; let the window run it.
-        cx.run_until_parked();
-        agents.create_request_blocking();
-        feed(
-            &agents,
-            wings_agent::testing::SessionEvent::Created {
-                id: session.clone(),
+        // A blank conversation creates its agent first, then sends the prompt.
+        let next = |cx: &mut TestAppContext| -> Command {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if let Ok(command) = agents.commands().try_recv() {
+                    return command;
+                }
+                assert!(std::time::Instant::now() < deadline, "no command");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        assert!(matches!(next(cx), Command::New { .. }));
+        agents.feed_blocking(wings_agent::testing::BackendEvent::Session(
+            SessionEvent::Created {
+                id: SessionId::new("stream-session"),
                 options: Vec::new(),
             },
-        );
-        assert!(matches!(agents.next_blocking(), Command::Prompt { .. }));
+        ));
+        let session = SessionId::new("stream-session");
+        assert!(matches!(next(cx), Command::Prompt { .. }));
 
         // The answer streams in two chunks; both extend the one message.
         for text in ["first", " answer"] {
@@ -595,7 +601,7 @@ mod tests {
         agents.feed_blocking(wings_agent::testing::BackendEvent::Session(event));
     }
 
-    fn chunk(session: &wings_agent::SessionId, text: &str) -> wings_agent::testing::SessionEvent {
+    fn chunk(session: &SessionId, text: &str) -> wings_agent::testing::SessionEvent {
         wings_agent::testing::SessionEvent::Update(Box::new(
             agent_client_protocol::schema::v1::SessionNotification::new(
                 agent_client_protocol::schema::v1::SessionId::new(session.to_string()),

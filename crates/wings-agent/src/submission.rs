@@ -1,10 +1,9 @@
-use crate::content::Content;
 use agent_client_protocol::schema::v1 as acp;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Submission {
-    pub input: Vec<Content>,
-    pub attachments: Vec<Content>,
+    pub input: Vec<acp::ContentBlock>,
+    pub attachments: Vec<acp::ContentBlock>,
 }
 
 impl From<&str> for Submission {
@@ -23,12 +22,12 @@ impl Submission {
     pub fn text(text: impl Into<String>) -> Self {
         let text: String = text.into();
         Self {
-            input: vec![text.into()],
+            input: vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
             ..Self::default()
         }
     }
 
-    pub fn with_attachment(mut self, content: impl Into<Content>) -> Self {
+    pub fn with_attachment(mut self, content: impl Into<acp::ContentBlock>) -> Self {
         self.attachments.push(content.into());
         self
     }
@@ -37,7 +36,7 @@ impl Submission {
         self.input
             .iter()
             .filter_map(|block| match block {
-                Content::Text(text) => Some(text.as_str()),
+                acp::ContentBlock::Text(text) => Some(text.text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -48,7 +47,7 @@ impl Submission {
         self.input
             .iter()
             .chain(self.attachments.iter())
-            .map(Content::to_acp)
+            .cloned()
             .collect()
     }
 }
@@ -56,6 +55,7 @@ impl Submission {
 #[cfg(test)]
 mod tests {
     use super::Submission;
+    use crate::schema as acp;
 
     #[test]
     fn a_text_submission_is_all_input() {
@@ -65,7 +65,7 @@ mod tests {
         assert_eq!(submission.input_text(), "keep me");
         assert_eq!(
             submission.assemble(),
-            vec![crate::Content::Text("keep me".into()).to_acp()]
+            vec![acp::ContentBlock::Text(acp::TextContent::new("keep me"))]
         );
     }
 }

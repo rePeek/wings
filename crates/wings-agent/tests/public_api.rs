@@ -1,8 +1,9 @@
+use wings_agent::schema::{ContentBlock, StopReason};
 use wings_agent::{
-    Agent, AgentClient, AgentSnapshot, AgentStatus, AgentUpdate, Launch, Message, ModelConfig,
-    SessionQuery, StopReason, Submission, TranscriptChange, TranscriptSnapshot, Turn, TurnId,
-    TurnOutcome,
+    Agent, AgentClient, AgentOptions, AgentSnapshot, AgentStatus, AgentUpdate, Launch, Message,
+    ModelConfig, Submission, TranscriptChange, TranscriptSnapshot, TurnId, TurnOutcome, TurnResult,
 };
+
 #[test]
 fn the_public_api_needs_no_runtime() {
     let model = ModelConfig::new("openai", "gpt-5");
@@ -11,18 +12,23 @@ fn the_public_api_needs_no_runtime() {
     assert!(!model.is_empty());
     assert!(ModelConfig::default().is_empty());
 
-    let submission = Submission::text("hello");
+    let submission =
+        Submission::text("hello").with_attachment(ContentBlock::from("context".to_owned()));
     assert_eq!(submission.input_text(), "hello");
-    assert_eq!(Submission::from("hello"), submission);
-    assert_eq!(Submission::from("hello".to_owned()), submission);
+    assert_eq!(submission.attachments.len(), 1);
+    assert_eq!(Submission::from("hello").input_text(), "hello");
+    assert_eq!(Submission::from("hello".to_owned()).input_text(), "hello");
 
     let status = AgentStatus::default();
-    assert_eq!(status, AgentStatus::Ready);
+    assert_eq!(status, AgentStatus::Idle);
     assert!(status.is_ready());
     assert!(!status.is_busy());
 
     let launch = Launch::default();
     assert!(launch.goose_root.is_none());
+    let options = AgentOptions::default();
+    assert!(options.working_dir.is_none());
+    assert!(options.mcp_servers.is_empty());
 
     fn send<T: Send>() {}
     send::<Agent>();
@@ -32,9 +38,9 @@ fn the_public_api_needs_no_runtime() {
     send::<AgentSnapshot>();
     send::<TranscriptChange>();
     send::<Message>();
-    send::<Turn>();
     send::<TurnId>();
     send::<TurnOutcome>();
+    send::<TurnResult>();
 }
 
 #[tokio::test]
@@ -45,33 +51,20 @@ async fn an_agent_runs_on_the_configuration_goose_already_has() {
         working_dir: std::env::current_dir().ok(),
     })
     .expect("the client starts");
-    let agent = client
-        .create()
-        .await
-        .expect("an agent that takes the backend defaults");
-    let turn: Turn = agent
-        .submit("Reply with the single word: pong")
-        .await
-        .expect("the submission is accepted");
-    let result = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
-        .await
-        .expect("the turn should finish")
-        .expect("the runtime delivered the outcome");
+    let agent = client.create().await.expect("an agent");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        agent.submit("Reply with the single word: pong"),
+    )
+    .await
+    .expect("the turn should finish")
+    .expect("the turn completed");
     assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
     let snapshot = agent.snapshot();
-    assert!(
-        snapshot.model().provider().is_some(),
-        "the session reports the provider Goose chose: {:?}",
-        snapshot.model()
-    );
-    assert!(
-        snapshot.model().model().is_some(),
-        "the session reports the model Goose chose: {:?}",
-        snapshot.model()
-    );
+    assert!(snapshot.model().provider().is_some());
+    assert!(snapshot.model().model().is_some());
     assert_eq!(snapshot.status(), AgentStatus::Idle);
-    let reply = result.answer();
-    assert!(!reply.trim().is_empty(), "the agent answered: {reply:?}");
+    assert!(!result.answer().trim().is_empty());
     client.shutdown().await.expect("the runtime stops");
 }
 
@@ -82,10 +75,8 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
         std::env::var("GOOSE_PROVIDER").ok(),
         std::env::var("GOOSE_MODEL").ok(),
     ) else {
-        println!("skipped: GOOSE_PROVIDER and GOOSE_MODEL name no model");
         return;
     };
-
     let client = AgentClient::start_with(Launch {
         goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
         working_dir: std::env::current_dir().ok(),
@@ -95,38 +86,25 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
         .create_with(ModelConfig::new(provider, model))
         .await
         .expect("an agent");
-    let turn: Turn = agent
-        .submit("Reply with the single word: pong".to_owned())
-        .await
-        .expect("the submission is accepted");
-    let _id: TurnId = turn.id();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(120), turn.result())
-        .await
-        .expect("the turn should finish")
-        .expect("the runtime delivered the outcome");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        agent.submit("Reply with the single word: pong".to_owned()),
+    )
+    .await
+    .expect("the turn should finish")
+    .expect("the turn completed");
+    let _id: TurnId = result.id;
     assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
-
-    let snapshot = agent.snapshot();
-    assert_eq!(snapshot.status(), AgentStatus::Idle);
-    assert!(
-        snapshot.rejection().is_none(),
-        "the submission was delivered"
-    );
-    let reply = agent
-        .transcript()
-        .messages()
-        .iter()
-        .filter(|message| message.role == wings_agent::Role::Assistant)
-        .map(|message| message.text())
-        .collect::<String>();
-    assert!(!reply.trim().is_empty(), "the agent answered: {reply:?}");
-
+    assert_eq!(agent.snapshot().status(), AgentStatus::Idle);
+    assert!(agent.snapshot().rejection().is_none());
+    assert!(!result.answer().trim().is_empty());
     client.shutdown().await.expect("the runtime stops");
 }
 
 #[tokio::test]
 #[ignore = "spawns goose acp; lists and resumes stored sessions"]
 async fn the_client_lists_and_resumes_stored_sessions() {
+    use wings_agent::schema::ListSessionsRequest;
     let client = AgentClient::start_with(Launch {
         goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
         working_dir: std::env::current_dir().ok(),
@@ -136,51 +114,27 @@ async fn the_client_lists_and_resumes_stored_sessions() {
         .capabilities()
         .await
         .expect("the backend initializes");
-    if !capabilities.sessions.list {
-        assert!(
-            client
-                .list_sessions_page(SessionQuery::new())
-                .await
-                .is_err()
-        );
+    let listed = client.list_sessions(ListSessionsRequest::new());
+    if capabilities.session_capabilities.list.is_none() {
+        assert!(listed.await.is_err());
         client.shutdown().await.expect("the runtime stops");
         return;
     }
-    let page = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        client.list_sessions_page(SessionQuery::new()),
-    )
-    .await
-    .expect("a listing answer")
-    .expect("the backend lists sessions");
-    println!("sessions: {}", page.sessions.len());
-
+    let page = tokio::time::timeout(std::time::Duration::from_secs(60), listed)
+        .await
+        .expect("a listing answer")
+        .expect("the backend lists sessions");
     for session in page
         .sessions
-        .iter()
+        .into_iter()
         .take(usize::from(capabilities.load_session))
     {
         let agent = client
-            .open(session.session_id.to_string())
+            .open(session.session_id.clone())
             .await
-            .expect("an agent for a stored session");
-        let mut watch = agent.watch();
-        while watch.borrow().agent.status() != AgentStatus::Idle {
-            if tokio::time::timeout(std::time::Duration::from_secs(60), watch.changed())
-                .await
-                .is_err()
-            {
-                panic!("the session never loaded");
-            }
-        }
-        assert_eq!(
-            agent.snapshot().session_id(),
-            Some(&session.session_id),
-            "the loaded session is the one that was asked for"
-        );
+            .expect("stored session");
+        assert_eq!(agent.session_id(), &session.session_id);
         agent.close().await.expect("the local session is released");
-        assert!(agent.session_id().is_none());
     }
-
     client.shutdown().await.expect("the runtime stops");
 }

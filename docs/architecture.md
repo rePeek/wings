@@ -24,10 +24,10 @@ wings/
 | `src/screen/` | 绘制、用户输入 | 连接、agent 生命周期 |
 
 - `crates/wings-agent/src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置，以及权限与初始化处理。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
-- `crates/wings-agent/src/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。第一次有东西需要 agent 时打开连接，断开后重新打开；请求由 actor 发出，结果回来时带着它所属的 agent 或会话标记，所以协议自己的 request id 从不离开连接。
-- `crates/wings-agent/src/agent.rs`：`Agent`，一个可克隆、自身不持有状态的句柄，以及由运行时拥有的 `AgentState`。agent 在 Goose 还没有为它创建会话时就已经存在（`Ready`），持有创建它时的 `ModelConfig`，保存已接受但尚未投递的 prompt，并在需要发 prompt 时创建或恢复自己的会话。它会在第一条 prompt 之前把模型应用到新会话，并报告无法应用的模型，而不是换一个模型继续跑。调用方读 `snapshot()` / `transcript()` / `current()`，或跟随 `watch()`。
+- `crates/wings-agent/src/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。启动时不连接后端；第一次创建或打开会话时才打开连接，断开后下一次操作重新打开；请求由 actor 发出，结果回来时带着它所属的会话标记，所以协议自己的 request id 从不离开连接。
+- `crates/wings-agent/src/agent.rs`：`Agent`，一个绑定固定 `SessionId` 的可克隆句柄，以及由运行时拥有的 `SessionState` / `SessionEntry`。会话创建成功后才返回 `Agent`；每个会话最多一个 agent，状态从 `Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected` 到 `Closed`。`submit()` 在内部确定本轮消息起点并在结算时返回 `TurnResult`。调用方读 `snapshot()` / `transcript()` / `current()`，或跟随 `watch()`。
 - `crates/wings-agent/src/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
-- `crates/wings-agent/src/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`。两者都用领域类型 `Content`，所以调用方可以发送摘录、图片或资源，而不需要第二套多模态格式。
+- `crates/wings-agent/src/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；运行时组装时输入在前。
 - `crates/wings-agent/src/transcript.rs`：transcript，以及它对外公开的唯一类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc` 交出，所以一段回答无论正文、推理和工具调用如何交错，都是一条消息，读取只需一次引用计数。它本身保持私有：调用方读消息，永远不碰写入端。
 - `crates/wings-agent/src/permission.rs`：内部审批队列。同一时刻只有一个请求是活动的；拥有它的 agent 在快照里发布它。
 - `src/model.rs`：从 Wings 的数据目录读 `model.json`，转成 crate 的 `ModelConfig`；文件不存在表示让 Goose 决定。
@@ -37,19 +37,19 @@ wings/
 - `src/chat/mod.rs`：`Chat`，聊天的业务对象。它持有一个 `Agent`、该 agent 快照的一份副本、新会话的起始模型，以及屏幕要应用的草稿效果。它不拥有 transcript，也不拥有会话生命周期。
 - `src/screen/`：`main.rs`（`MainScreen`：窗口与浮层）、`chat.rs`（`ChatScreen`：虚拟化 transcript 加输入区）、`message.rs`（`MessageView`，逐块折叠）、`permission.rs`、`picker.rs`（`SessionPicker`：分页的已存会话与 New session），以及 `settings/`（`SettingsScreen`，含 Models 与 Appearance 页）。
 
-`screen` 不说 ACP，`wings-agent` 既不导入 Wings 也不导入 GPUI；`chat` 持有 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent 或权限，并在应用退出时停掉运行时。
+`screen` 不说 ACP，`wings-agent` 既不导入 Wings 也不导入 GPUI；`chat` 持有可选的 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent 或权限，并在应用退出时停掉运行时。
 
 `wings-agent` 内部每个类型的结构与调用关系见 [`crates/wings-agent/README.md`](../crates/wings-agent/README.md)。
 
 ## 使用 agent
 
-这一节完全不涉及 GPUI。最短的用法只需要三个对象：`AgentClient`、`Agent`、`Turn`：
+这一节完全不涉及 GPUI。最短的用法只需要三个对象：`AgentClient`、`Agent`、`TurnResult`：
 
 ```rust
 let client = AgentClient::start_with(Launch::default())?;
 let agent = client.create().await?;          // 跟随后端自己的配置
 
-let result = agent.submit("hello").await?.result().await?;
+let result = agent.submit("hello").await?;
 let answer = result.answer();                     // 本轮 Assistant 正文
 client.shutdown().await?;
 ```
@@ -106,11 +106,11 @@ pub struct AgentUpdate {
 `rejection()` 与 `rejections()` 支持草稿恢复，`completed_turns()` 与 `outcome()`
 描述最近一次结算。
 
-`submit()` 接受提交时返回 `Turn`。它的 `result()` 不依赖快照，也不依赖更新流。
+`submit()` 返回 `TurnResult`；它在结算时已经固定本轮的 `id`、`outcome` 与 `messages`，不依赖快照，也不依赖更新流。忙碌时再次提交会被拒绝；历史加载或后续提交不会改变已返回的切片。
 
 ### 释放、关闭、删除
 
-这三件事分开处理。**释放（release）** 发生在没有任何 `Agent` 或 `Turn` 句柄让 agent 存活时。运行时释放它、丢弃它的权限弹窗、忘掉它的会话绑定。**关闭（close）** 即 `Agent::close()`，在一个不忙碌的会话上解绑并重置本地 transcript，但不释放 agent。这两条路径都可以向支持该能力的活跃后端尽力发送 `session/close`。**删除（delete）** 移除已存历史，那是 Goose 的文件，不是我们的——crate 永远不做。
+这三件事分开处理。**释放（release）** 发生在没有任何 `Agent` 句柄让会话存活时。运行时释放它、丢弃它的权限弹窗、忘掉它的会话绑定，并在后端支持时尽力发送 `session/close`。**关闭（close）** 即 `Agent::close()`，要求 agent 空闲；它释放本地状态并把句柄置为 `Closed`（不可重用），后端支持时发送 `session/close`。**删除（delete）** 移除已存历史，那是 Goose 的文件，不是我们的——crate 永远不做。
 
 运行时活到 `shutdown()` 或最后一个 `AgentClient` 被丢弃。ACP 初始化有上限；关闭时会排空已经投递的响应而不发后续请求，结算剩余的 turn，并清空权限。在缺少执行超时的前提下，只要传输仍然响应、而 prompt 没有终态响应，就仍需要后端确认的取消、断开或关闭才能了结。
 ## GPUI 之上
@@ -129,7 +129,7 @@ pub struct AgentUpdate {
 
 输入框上方是 agent 报告的会话选项——模型、思考强度，以及其他任何东西——每项一个控件，agent 不提供时就不显示。选择永远不会被乐观地应用：agent 的回答或它的更新通知会替换列表。这些选项来自 `session/new`、`session/load` 的响应以及之后的更新，所以会话不会在 agent 开口之前一片空白。过渡状态显示在旁边——turn 运行时是 `Generating…`，失败则是输入框上方的一行短文字，而不是全局横幅。一旦读者向上滚动，尾部跟随立即暂停，所以流式输出不会把正在读的段落拽走；回到底部则恢复跟随。
 
-有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器通过 `list_sessions_page()` 逐页取会话，按标题或 id 过滤，并在后端给出 cursor 时提供 Load more。
+有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器通过 `client.list_sessions(ListSessionsRequest)` 逐页取会话，按标题或 id 过滤，并在后端给出 cursor 时提供 Load more。
 
 按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。agent 忙碌时选择会话会被拒绝并说明原因，不会打断正在运行的 turn。
 
@@ -137,7 +137,7 @@ pub struct AgentUpdate {
 
 ## 状态
 
-`AgentStatus` 是单个 agent 的连接/turn 状态：`Ready`、`Creating`、`Loading`、`Idle`、`Configuring`、`Prompting`、`Cancelling`、`Disconnected`。`Ready` 是更早版本没有的状态：agent 对象已存在，Goose 还没有为它创建会话，而第一条 prompt 才是去要会话的那件事。Wings 打开时有一个 `Ready` 的 agent，也没有任何 agent 进程。
+`AgentStatus` 是单个 agent 的连接/turn 状态：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。每个 `Agent` 创建成功即拥有会话，默认处于 `Idle`；`Closed` 是终态。
 
 取消是一种状态，不是一条通知：`Cancelling` 会挡住第二次 Cancel 和第二个 prompt，只有当 agent 用 `Finished` 确认该 turn 之后，agent 才回到 `Idle`。取消失败会报告错误并把 agent 当作已断开，而不是假定它停了。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
 
@@ -153,7 +153,7 @@ prompt 有自己的生命周期。agent 保存它已接受但尚未投递的 pro
 
 ## 传输与生命周期
 
-Wings 按需启动 agent：第一条消息（或会话操作）让运行时打开一个 `Connection`，它会拉起 `goose acp`，在子进程的 stdin/stdout 管道上讲 ACP。在此之前不存在任何进程。启动、管道、stderr 捕获和退出清理都归 SDK，所以 Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。
+Wings 启动时只创建客户端和空白聊天，不连接后端，也不拉起 `goose acp`；第一次发送消息创建会话时，运行时才建立连接并拉起 `goose acp`；之后连接断开时，下一次需要后端的操作会重新建立连接。启动、管道、stderr 捕获和退出清理都归 SDK，所以 Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。
 
 分页失败显示在选择器里并保留 cursor，可以重试：历史查询失败说明不了连接的状态。
 
@@ -180,8 +180,8 @@ Provider 与认证管理也是刻意不在的：凭据、provider 列表和全�
 这个 crate 是官方 SDK 之上的业务层，不是第二个协议客户端。凡是 ACP 已有类型的地方，crate 就使用它：
 
 - `SessionId` 与 `SessionInfo` 在应用里标识会话。列表保留标题、工作目录和附加目录。
-- `ConfigOption` 暴露报告出来的值和候选项。`src/chat` 把它们适配成输入区需要的形态。
-- `ToolCall` 与 `Content` 保留结构化取值，同时不让 ACP schema 渗进 transcript。
+- `SessionConfigOption` 暴露报告出来的值和候选项。`src/chat` 把它们适配成输入区需要的形态。
+- `ToolCall` 与 `ContentBlock` 保留结构化取值；transcript 的消息层保存自己的 `MessageContent` 包裹，但对外发送与接收仍使用 ACP schema 类型。
 
 有两个 SDK 决策记录在此，因为它们会被反复问到：
 
@@ -244,7 +244,7 @@ Wings 只实现当前需要的 ACP V1 能力，不覆盖整个规范，也不提
 
 ### 提交：输入与附件
 
-`Submission` 把用户 `input` 与支持性 `attachments` 分开。两者都使用领域类型 `Content`。运行时只组装一次，输入在前，在派发时转换成 ACP 的 `PromptRequest`。命令与 skill 的解释属于 Goose，不属于 Wings。
+`Submission` 把用户 `input` 与支持性 `attachments` 分开。两者都使用 ACP schema 的 `ContentBlock`。运行时只组装一次，输入在前，转换成 ACP 的 `PromptRequest`。命令与 skill 的解释属于 Goose，不属于 Wings。
 
 延迟的拒绝会在 `SubmissionRejection` 里退回整个提交，但输入区只恢复 `input_text()`，从不恢复附件文本。
 
@@ -252,6 +252,6 @@ transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Su
 
 ### 可用命令
 
-命令只走标准的 ACP 通知。应用从 `AgentSnapshot::available_commands()` 读取领域类型 `Command`，并通过 `Agent::watch()` 观察变化。更新会整体替换列表；`session/new` 或 `session/load` 的响应到达之前收到的通知按会话暂存，随后随会话一起发布；断开连接会清空活列表。
+命令只走标准的 ACP 通知。应用从 `AgentSnapshot::available_commands()` 读取 `schema::AvailableCommand`，并通过 `Agent::watch()` 观察变化。更新会整体替换列表；`session/new` 或 `session/load` 的响应到达之前收到的通知按会话暂存，随后随会话一起发布；断开连接会清空活列表。
 
 会话创建之前没有命令列表：Wings 不会为了拿一份命令而提前创建会话。执行斜杠命令就是普通的 `session/prompt`。

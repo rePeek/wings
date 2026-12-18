@@ -1,4 +1,3 @@
-use crate::content::Content;
 use crate::submission::Submission;
 use agent_client_protocol::schema::v1 as acp;
 use std::sync::Arc;
@@ -55,81 +54,9 @@ impl Message {
 pub enum MessageContent {
     Text(String),
     Thinking(String),
-    Tool(Box<ToolCall>),
-    Content(Box<Content>),
+    Tool(Box<acp::ToolCall>),
+    Content(Box<acp::ContentBlock>),
     Stopped { replied: bool },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ToolKind {
-    Read,
-    Edit,
-    Delete,
-    Move,
-    Search,
-    Execute,
-    Think,
-    Fetch,
-    SwitchMode,
-    #[default]
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ToolCallStatus {
-    #[default]
-    Pending,
-    InProgress,
-    Completed,
-    Failed,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCall {
-    pub tool_call_id: String,
-    pub title: String,
-    pub name: Option<String>,
-    pub kind: ToolKind,
-    pub status: ToolCallStatus,
-    pub raw_input: Option<serde_json::Value>,
-    pub raw_output: Option<serde_json::Value>,
-}
-
-fn tool_kind_from_acp(kind: acp::ToolKind) -> ToolKind {
-    match kind {
-        acp::ToolKind::Read => ToolKind::Read,
-        acp::ToolKind::Edit => ToolKind::Edit,
-        acp::ToolKind::Delete => ToolKind::Delete,
-        acp::ToolKind::Move => ToolKind::Move,
-        acp::ToolKind::Search => ToolKind::Search,
-        acp::ToolKind::Execute => ToolKind::Execute,
-        acp::ToolKind::Think => ToolKind::Think,
-        acp::ToolKind::Fetch => ToolKind::Fetch,
-        acp::ToolKind::SwitchMode => ToolKind::SwitchMode,
-        _ => ToolKind::Other,
-    }
-}
-
-fn tool_status_from_acp(status: acp::ToolCallStatus) -> ToolCallStatus {
-    match status {
-        acp::ToolCallStatus::Pending => ToolCallStatus::Pending,
-        acp::ToolCallStatus::InProgress => ToolCallStatus::InProgress,
-        acp::ToolCallStatus::Completed => ToolCallStatus::Completed,
-        acp::ToolCallStatus::Failed => ToolCallStatus::Failed,
-        _ => ToolCallStatus::Pending,
-    }
-}
-
-fn tool_call_from_acp(call: acp::ToolCall) -> ToolCall {
-    ToolCall {
-        tool_call_id: call.tool_call_id.0.to_string(),
-        title: call.title,
-        name: call.name,
-        kind: tool_kind_from_acp(call.kind),
-        status: tool_status_from_acp(call.status),
-        raw_input: call.raw_input,
-        raw_output: call.raw_output,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +125,7 @@ impl Transcript {
             acp::SessionUpdate::ToolCall(call) => {
                 let (index, opened) = self.blocks(Role::Assistant);
                 self.last_blocks()
-                    .push(MessageContent::Tool(Box::new(tool_call_from_acp(call))));
+                    .push(MessageContent::Tool(Box::new(call)));
                 vec![if opened {
                     TranscriptChange::Appended { index }
                 } else {
@@ -206,31 +133,16 @@ impl Transcript {
                 }]
             }
             acp::SessionUpdate::ToolCallUpdate(call) => {
-                let call_id = call.tool_call_id.0.to_string();
                 let messages = Arc::make_mut(&mut self.messages);
                 for (index, message) in messages.iter_mut().enumerate() {
                     let Some(MessageContent::Tool(tool)) =
                         message.content.iter_mut().find(|content| {
-                            matches!(content, MessageContent::Tool(tool) if tool.tool_call_id == call_id)
+                            matches!(content, MessageContent::Tool(tool) if tool.tool_call_id == call.tool_call_id)
                         })
                     else {
                         continue;
                     };
-                    if let Some(title) = call.fields.title.clone() {
-                        tool.title = title;
-                    }
-                    if let Some(input) = call.fields.raw_input.clone() {
-                        tool.raw_input = Some(input);
-                    }
-                    if let Some(output) = call.fields.raw_output.clone() {
-                        tool.raw_output = Some(output);
-                    }
-                    if let Some(status) = call.fields.status {
-                        tool.status = tool_status_from_acp(status);
-                    }
-                    if let Some(kind) = call.fields.kind {
-                        tool.kind = tool_kind_from_acp(kind);
-                    }
+                    tool.update(call.fields);
                     return vec![TranscriptChange::Updated { index }];
                 }
                 Vec::new()
@@ -321,13 +233,7 @@ impl Transcript {
 fn display(content: acp::ContentBlock) -> Option<MessageContent> {
     match content {
         acp::ContentBlock::Text(text) => Some(MessageContent::Text(text.text)),
-        acp::ContentBlock::Image(_)
-        | acp::ContentBlock::Audio(_)
-        | acp::ContentBlock::Resource(_)
-        | acp::ContentBlock::ResourceLink(_) => {
-            Content::from_acp(content).map(|content| MessageContent::Content(Box::new(content)))
-        }
-        _ => None,
+        other => Some(MessageContent::Content(Box::new(other))),
     }
 }
 
@@ -466,12 +372,12 @@ mod tool_identity_tests {
         let MessageContent::Tool(tool) = &second[0].content[0] else {
             panic!("expected a tool call");
         };
-        assert_eq!(tool.status, ToolCallStatus::Failed);
+        assert_eq!(tool.status, acp::ToolCallStatus::Failed);
         assert_eq!(tool.title, "Read failed");
         let MessageContent::Tool(first) = &first.shared()[0].content[0] else {
             panic!("expected a tool call");
         };
-        assert_ne!(first.status, ToolCallStatus::Failed);
+        assert_ne!(first.status, acp::ToolCallStatus::Failed);
     }
 }
 
@@ -533,8 +439,8 @@ mod structured_tests {
         let MessageContent::Tool(tool) = &messages[0].content[0] else {
             panic!("expected a tool call");
         };
-        assert_eq!(tool.status, super::ToolCallStatus::Failed);
-        assert_eq!(tool.kind, super::ToolKind::Read);
+        assert_eq!(tool.status, acp::ToolCallStatus::Failed);
+        assert_eq!(tool.kind, acp::ToolKind::Read);
         assert_eq!(tool.raw_input.as_ref().unwrap()["path"], "src/main.rs");
         assert_eq!(tool.raw_output.as_ref().unwrap()["error"], "no such file");
     }

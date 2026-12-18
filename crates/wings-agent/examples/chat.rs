@@ -1,9 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::path::Path;
-use wings_agent::{
-    AgentClient, AgentError, Content, Image, Launch, ModelConfig, StopReason, Submission,
-    TurnOutcome,
-};
+use wings_agent::schema::{ContentBlock, ImageContent, StopReason};
+use wings_agent::{AgentClient, AgentError, Launch, ModelConfig, Submission, TurnOutcome};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,16 +38,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         client.create_with(model).await?
     };
-    let turn = match image {
-        Some(attachment) => {
-            let mut submission = Submission::from(text);
-            submission.attachments.push(attachment);
-            agent.submit(submission).await?
-        }
-        None => agent.submit(text).await?,
+    let submission = match image {
+        Some(attachment) => Submission::from(text).with_attachment(attachment),
+        None => Submission::from(text),
     };
-    let result = turn.result().await?;
+    let result = agent.submit(submission).await?;
 
+    println!("answer: {}", result.answer());
     for message in result.messages.iter() {
         let role = match message.role {
             wings_agent::Role::User => "you",
@@ -71,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn image_attachment(path: &Path) -> Result<Content, Box<dyn std::error::Error>> {
+fn image_attachment(path: &Path) -> Result<ContentBlock, Box<dyn std::error::Error>> {
     let mime = match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -85,9 +80,8 @@ fn image_attachment(path: &Path) -> Result<Content, Box<dyn std::error::Error>> 
         _ => return Err("expected a PNG, JPEG, WebP, or GIF image".into()),
     };
     let bytes = std::fs::read(path)?;
-    Ok(Content::Image(Image {
-        data: STANDARD.encode(bytes),
-        mime_type: mime.to_owned(),
-        uri: None,
-    }))
+    Ok(ContentBlock::Image(ImageContent::new(
+        STANDARD.encode(bytes),
+        mime,
+    )))
 }

@@ -6,9 +6,8 @@ use crate::chat::Chat;
 use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
-use wings_agent::{
-    AgentClient, ModelConfig, PermissionId, PermissionView, SessionInfo, SessionQuery,
-};
+use wings_agent::schema::{ListSessionsRequest, PermissionOptionId, SessionInfo};
+use wings_agent::{AgentClient, ModelConfig, PermissionId, PermissionView};
 
 /// Root of the application: assembles the chat and owns the overlay lifecycles.
 ///
@@ -40,7 +39,6 @@ pub(crate) struct MainScreen {
 impl MainScreen {
     pub(crate) fn new(
         client: AgentClient,
-        agent: wings_agent::Agent,
         quit: Subscription,
         config: Entity<Config>,
         model: ModelConfig,
@@ -50,7 +48,7 @@ impl MainScreen {
         // Appearance is applied before anything draws, then remembered.
         config.update(cx, |config, cx| config.apply(window, cx));
 
-        let chat = cx.new(|cx| Chat::new(client.clone(), agent, model, cx));
+        let chat = cx.new(|cx| Chat::new(client.clone(), model, cx));
         let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
 
         let permission_listener = cx.observe_in(&chat, window, |screen, _, window, cx| {
@@ -81,7 +79,11 @@ impl MainScreen {
     /// Keeps the permission dialog showing the request that is actually active:
     /// a promoted request replaces the old dialog instead of reusing it.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let permission = self.chat.read(cx).agent().snapshot().permission().cloned();
+        let permission = self
+            .chat
+            .read(cx)
+            .agent()
+            .and_then(|agent| agent.snapshot().permission().cloned());
         if permission.as_ref().map(|request| request.id) == self.permission_id {
             return;
         }
@@ -106,7 +108,7 @@ impl MainScreen {
             Some(
                 cx.subscribe_in(&dialog, window, move |this, _, event, _, cx| {
                     let selection = match event {
-                        PermissionEvent::Select(id) => Some(id.clone()),
+                        PermissionEvent::Select(id) => Some(PermissionOptionId::new(id.clone())),
                         PermissionEvent::Cancel => None,
                     };
                     this.resolve_permission(request_id, selection, cx);
@@ -136,14 +138,17 @@ impl MainScreen {
     fn resolve_permission(
         &mut self,
         request: PermissionId,
-        selection: Option<String>,
+        selection: Option<PermissionOptionId>,
         cx: &mut Context<Self>,
     ) {
         if self.permission_id != Some(request) || self.permission_resolving {
             return;
         }
         self.permission_resolving = true;
-        let agent = self.chat.read(cx).agent();
+        let Some(agent) = self.chat.read(cx).agent() else {
+            self.permission_resolving = false;
+            return;
+        };
         cx.spawn(async move |screen, cx| {
             let result = cx
                 .background_spawn(async move { agent.resolve_permission(request, selection).await })
@@ -217,10 +222,12 @@ impl MainScreen {
             });
         }
         let client = self.client.clone();
-        let request = SessionQuery::new().cursor(cursor.clone());
+        let request = ListSessionsRequest::new()
+            .cwd(std::env::current_dir().ok())
+            .cursor(cursor.clone());
         let spawned = cx.spawn_in(window, async move |screen, cx| {
             let page = cx
-                .background_spawn(async move { client.list_sessions_page(request).await })
+                .background_spawn(async move { client.list_sessions(request).await })
                 .await;
             let _ = screen.update_in(cx, |screen, _, cx| {
                 if screen.listing_generation != generation {
@@ -234,7 +241,7 @@ impl MainScreen {
 
     fn apply_listing(
         &mut self,
-        page: Result<wings_agent::SessionPage, wings_agent::AgentError>,
+        page: Result<wings_agent::schema::ListSessionsResponse, wings_agent::AgentError>,
         first_page: bool,
         cx: &mut Context<Self>,
     ) {
@@ -378,8 +385,9 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
     use std::time::{Duration, Instant};
+    use wings_agent::schema::{ListSessionsResponse, SessionId, SessionInfo};
     use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use wings_agent::{AgentStatus, Message, ModelConfig, SessionId, SessionInfo};
+    use wings_agent::{AgentStatus, Message, ModelConfig};
 
     const SESSION: &str = "session";
 
@@ -405,19 +413,8 @@ mod tests {
                         Config::with_path(std::env::temp_dir().join("wings-main-test.json"))
                     });
                     let quit = cx.on_app_quit(|_| async {});
-                    // The application creates its first agent before the window,
-                    // so the test does the same.
-                    let agent = client.block_on(client.create()).expect("an agent");
                     cx.new(|cx| {
-                        MainScreen::new(
-                            client,
-                            agent,
-                            quit,
-                            config,
-                            ModelConfig::default(),
-                            window,
-                            cx,
-                        )
+                        MainScreen::new(client, quit, config, ModelConfig::default(), window, cx)
                     })
                 })
             })
@@ -496,8 +493,27 @@ mod tests {
 
         /// The next command the runtime sent, pumping the window until it is there.
         fn next(&self, cx: &mut TestAppContext) -> Command {
+            loop {
+                let command = self.next_raw(cx);
+                if !matches!(command, Command::Close(_)) {
+                    return command;
+                }
+            }
+        }
+
+        fn next_raw(&self, cx: &mut TestAppContext) -> Command {
             self.wait(cx, |_| !self.agents.commands().is_empty());
             self.agents.next_blocking()
+        }
+
+        fn no_commands(&self) -> bool {
+            loop {
+                match self.agents.commands().try_recv() {
+                    Ok(Command::Close(_)) => continue,
+                    Ok(_) => return false,
+                    Err(_) => return true,
+                }
+            }
         }
 
         fn wait_for_status(&self, cx: &mut TestAppContext, status: AgentStatus) {
@@ -512,7 +528,7 @@ mod tests {
             self.wait(cx, |cx| {
                 cx.update(|cx| self.app.read(cx).chat.read(cx).state()) == AgentStatus::Loading
             });
-            let Command::Load { .. } = self.agents.next_blocking() else {
+            let Command::Load { .. } = self.next(cx) else {
                 panic!("expected a load request");
             };
         }
@@ -550,7 +566,7 @@ mod tests {
         )))
     }
 
-    fn prompt_text(content: &[wings_agent::Content]) -> String {
+    fn prompt_text(content: &[wings_agent::schema::ContentBlock]) -> String {
         wings_agent::testing::prompt_text(content)
     }
 
@@ -559,23 +575,61 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_eq!(harness.state(cx), AgentStatus::Ready);
-        assert!(harness.agents.commands().try_recv().is_err());
-        assert!(harness.session_id(cx).is_none());
+        assert_eq!(harness.state(cx), AgentStatus::Idle);
+        assert!(harness.no_commands());
+        assert_eq!(harness.session_id(cx), None);
     }
 
     #[gpui_kit::test]
-    fn the_first_message_starts_the_agent_and_then_prompts(cx: &mut TestAppContext) {
+    fn a_new_conversation_stays_blank_until_the_first_prompt(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Creating);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::keys::NewSession), cx);
+        })
+        .unwrap();
+        assert_eq!(harness.state(cx), AgentStatus::Idle);
+        assert!(harness.no_commands());
+        assert_eq!(harness.session_id(cx), None);
 
+        harness.type_and_send(cx, "fresh topic");
         let Command::New { .. } = harness.next(cx) else {
-            panic!("expected a create request");
+            panic!("the new conversation creates its agent on the first prompt");
         };
         harness.send(
             BackendEvent::Session(SessionEvent::Created {
-                id: SessionId::new(SESSION),
+                id: SessionId::new("fresh-session"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        let Command::Prompt { session, content } = harness.next(cx) else {
+            panic!("expected a prompt after creating the session");
+        };
+        assert_eq!(session, SessionId::new("fresh-session"));
+        assert_eq!(prompt_text(&content), "fresh topic");
+        harness.send(
+            BackendEvent::Session(SessionEvent::Finished {
+                id: session,
+                result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
+                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                )),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, AgentStatus::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn the_initial_session_answers_the_first_message(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "hello");
+        let Command::New { .. } = harness.next(cx) else {
+            panic!("the first prompt creates the agent");
+        };
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("session-1"),
                 options: Vec::new(),
             }),
             cx,
@@ -584,27 +638,19 @@ mod tests {
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
-        assert_eq!(session, SessionId::new(SESSION));
+        assert_eq!(session, SessionId::new("session-1"));
         assert_eq!(prompt_text(&content), "hello");
         assert_eq!(harness.draft(cx), "");
-    }
-
-    #[gpui_kit::test]
-    fn a_failed_session_start_returns_the_draft(cx: &mut TestAppContext) {
-        let harness = open(cx);
-        harness.type_and_send(cx, "keep me");
-        harness.wait_for_status(cx, AgentStatus::Creating);
-        let Command::New { .. } = harness.next(cx) else {
-            panic!("expected a create request");
-        };
         harness.send(
-            BackendEvent::Session(SessionEvent::CreateFailed {
-                message: "no provider".into(),
+            BackendEvent::Session(SessionEvent::Finished {
+                id: session,
+                result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
+                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                )),
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Ready);
-        harness.wait_for_draft(cx, "keep me");
+        harness.wait_for_status(cx, AgentStatus::Idle);
     }
 
     #[gpui_kit::test]
@@ -617,7 +663,7 @@ mod tests {
 
         harness.type_and_send(cx, "again");
         harness.wait_for_status(cx, AgentStatus::Loading);
-        let Command::Load { id, .. } = harness.next(cx) else {
+        let Command::Load { session: id, .. } = harness.next(cx) else {
             panic!("expected a load request");
         };
         assert_eq!(id, SessionId::new(SESSION));
@@ -644,7 +690,7 @@ mod tests {
         harness.wait_for_status(cx, AgentStatus::Disconnected);
         harness.type_and_send(cx, "keep me");
 
-        let Command::Load { id, .. } = harness.next(cx) else {
+        let Command::Load { session: id, .. } = harness.next(cx) else {
             panic!("expected a load request");
         };
         assert_eq!(id, SessionId::new(SESSION));
@@ -657,17 +703,14 @@ mod tests {
         );
         harness.wait_for_draft(cx, "keep me");
 
-        // A new conversation starts empty and does not carry the draft over.
+        // A new conversation starts empty without touching the agent.
         cx.update_window(harness.handle, |_, window, cx| {
             window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
         .unwrap();
-        harness.wait_for_status(cx, AgentStatus::Ready);
-        // Dropping the agent that lost its connection closes the session it held,
-        // and nothing else is sent.
-        assert_eq!(harness.next(cx), Command::Close(SESSION.into()));
-        assert!(harness.agents.commands().try_recv().is_err());
-        assert!(harness.session_id(cx).is_none());
+        assert!(harness.no_commands());
+        harness.wait_for_status(cx, AgentStatus::Idle);
+        assert_eq!(harness.session_id(cx), None);
         assert_eq!(harness.draft(cx), "keep me");
     }
 
@@ -686,7 +729,7 @@ mod tests {
             window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
         .unwrap();
-        assert!(harness.agents.commands().try_recv().is_err());
+        assert!(harness.no_commands());
 
         harness.send(
             BackendEvent::Session(SessionEvent::Finished {
@@ -744,7 +787,7 @@ mod tests {
             cx.update(|cx| harness.app.read(cx).permission.is_none())
         });
         reply.assert_selected("allow");
-        assert!(harness.agents.commands().try_recv().is_err());
+        assert!(harness.no_commands());
     }
 
     #[gpui_kit::test]
@@ -754,7 +797,7 @@ mod tests {
         let (permission, mut reply) = wings_agent::testing::fixtures::permission("other-session");
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
-        assert!(harness.agents.commands().try_recv().is_err());
+        assert!(harness.no_commands());
         assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
     }
 
@@ -778,7 +821,7 @@ mod tests {
         let messages = harness.messages(cx);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "current answer");
-        assert_eq!(harness.session_id(cx).as_deref(), Some(SESSION));
+        assert_eq!(harness.session_id(cx), Some(SESSION.to_owned()));
     }
 
     #[gpui_kit::test]
@@ -804,7 +847,7 @@ mod tests {
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).chat_screen.read(cx).views() == 1)
         });
-        assert_eq!(harness.session_id(cx).as_deref(), Some("session-b"));
+        assert_eq!(harness.session_id(cx), Some("session-b".to_owned()));
     }
 
     #[gpui_kit::test]
@@ -824,7 +867,7 @@ mod tests {
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).picker.is_some())
         });
-        assert!(matches!(harness.next(cx), Command::List));
+        assert!(matches!(harness.next(cx), Command::List(_)));
 
         cx.update_window(harness.handle, |_, window, cx| {
             window.press("escape", cx);
@@ -834,23 +877,23 @@ mod tests {
             cx.update(|cx| harness.app.read(cx).picker.is_none())
         });
         assert_eq!(harness.state(cx), AgentStatus::Executing);
-        assert!(harness.agents.commands().try_recv().is_err());
+        assert!(harness.no_commands());
     }
 
     #[gpui_kit::test]
     fn the_picker_lists_one_page_and_can_ask_for_more(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_sessions(cx);
-        assert!(matches!(harness.next(cx), Command::List));
+        assert!(matches!(harness.next(cx), Command::List(_)));
 
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![SessionInfo::new(
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![SessionInfo::new(
                     SessionId::new("first-page"),
                     std::path::PathBuf::from("/"),
-                )],
-                next_cursor: Some("page-2".into()),
-            })),
+                )])
+                .next_cursor(Some("page-2".into())),
+            )),
             cx,
         );
         harness.wait(cx, |cx| {
@@ -866,18 +909,18 @@ mod tests {
         })
         .unwrap();
 
-        let Command::ListPage(query) = harness.next(cx) else {
+        let Command::List(query) = harness.next(cx) else {
             panic!("expected a filtered page request");
         };
         assert_eq!(query.cursor.as_deref(), Some("page-2"));
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![SessionInfo::new(
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![SessionInfo::new(
                     SessionId::new("second-page"),
                     std::path::PathBuf::from("/"),
-                )],
-                next_cursor: None,
-            })),
+                )])
+                .next_cursor(None),
+            )),
             cx,
         );
         harness.wait(cx, |cx| {
@@ -899,15 +942,15 @@ mod tests {
     fn a_failed_page_is_shown_and_can_be_asked_for_again(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_sessions(cx);
-        assert!(matches!(harness.next(cx), Command::List));
+        assert!(matches!(harness.next(cx), Command::List(_)));
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![SessionInfo::new(
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![SessionInfo::new(
                     SessionId::new("first-page"),
                     std::path::PathBuf::from("/"),
-                )],
-                next_cursor: Some("page-2".into()),
-            })),
+                )])
+                .next_cursor(Some("page-2".into())),
+            )),
             cx,
         );
         harness.wait(cx, |cx| {
@@ -919,7 +962,7 @@ mod tests {
             window.click("session-more", cx);
         })
         .unwrap();
-        let Command::ListPage(query) = harness.next(cx) else {
+        let Command::List(query) = harness.next(cx) else {
             panic!("expected a second page request");
         };
         assert_eq!(query.cursor.as_deref(), Some("page-2"));
@@ -970,18 +1013,18 @@ mod tests {
         })
         .unwrap();
 
-        let Command::ListPage(query) = harness.next(cx) else {
+        let Command::List(query) = harness.next(cx) else {
             panic!("the failed page can be asked for again");
         };
         assert_eq!(query.cursor.as_deref(), Some("page-2"));
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![
                     SessionInfo::new(SessionId::new("first-page"), std::path::PathBuf::from("/")),
                     SessionInfo::new(SessionId::new("second-page"), std::path::PathBuf::from("/")),
-                ],
-                next_cursor: None,
-            })),
+                ])
+                .next_cursor(None),
+            )),
             cx,
         );
         harness.wait(cx, |cx| {
@@ -995,7 +1038,7 @@ mod tests {
     fn a_page_answered_after_the_picker_closed_is_dropped(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_sessions(cx);
-        assert!(matches!(harness.next(cx), Command::List));
+        assert!(matches!(harness.next(cx), Command::List(_)));
         cx.update_window(harness.handle, |_, window, cx| window.press("escape", cx))
             .unwrap();
         harness.wait(cx, |cx| {
@@ -1003,15 +1046,15 @@ mod tests {
         });
 
         harness.open_sessions(cx);
-        assert!(matches!(harness.next(cx), Command::List));
+        assert!(matches!(harness.next(cx), Command::List(_)));
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![SessionInfo::new(
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![SessionInfo::new(
                     SessionId::new("stale-page"),
                     std::path::PathBuf::from("/"),
-                )],
-                next_cursor: None,
-            })),
+                )])
+                .next_cursor(None),
+            )),
             cx,
         );
         harness.wait(cx, |_| true);
@@ -1021,13 +1064,13 @@ mod tests {
         );
 
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![SessionInfo::new(
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![SessionInfo::new(
                     SessionId::new("current-page"),
                     std::path::PathBuf::from("/"),
-                )],
-                next_cursor: None,
-            })),
+                )])
+                .next_cursor(None),
+            )),
             cx,
         );
         harness.wait(cx, |cx| {
@@ -1046,15 +1089,15 @@ mod tests {
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
 
         harness.open_sessions(cx);
-        assert!(matches!(harness.next(cx), Command::List));
+        assert!(matches!(harness.next(cx), Command::List(_)));
         harness.send(
-            BackendEvent::Session(SessionEvent::ListedPage(wings_agent::SessionPage {
-                sessions: vec![SessionInfo::new(
+            BackendEvent::Session(SessionEvent::Listed(
+                ListSessionsResponse::new(vec![SessionInfo::new(
                     SessionId::new("other-session"),
                     std::path::PathBuf::from("/"),
-                )],
-                next_cursor: None,
-            })),
+                )])
+                .next_cursor(None),
+            )),
             cx,
         );
         harness.wait(cx, |cx| {
@@ -1069,7 +1112,7 @@ mod tests {
 
         assert_eq!(harness.state(cx), AgentStatus::Executing);
         assert!(
-            harness.agents.commands().try_recv().is_err(),
+            harness.no_commands(),
             "no load was requested while the turn runs"
         );
         assert!(
@@ -1090,6 +1133,6 @@ mod tests {
                 .is_some_and(|message| message.contains("Finish the running turn")),
             "{shown:?}"
         );
-        assert_eq!(harness.session_id(cx).as_deref(), Some(SESSION));
+        assert_eq!(harness.session_id(cx), Some(SESSION.to_owned()));
     }
 }

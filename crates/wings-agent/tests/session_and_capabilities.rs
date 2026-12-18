@@ -1,34 +1,31 @@
 #![cfg(feature = "testing")]
 
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, PromptResponse, SessionCapabilities as AcpSessionCapabilities,
-    StopReason as AcpStopReason,
+    AgentCapabilities, PromptResponse, StopReason as AcpStopReason,
 };
-use std::{path::PathBuf, time::Duration};
+use serde_json::json;
+use std::path::PathBuf;
+use wings_agent::schema::{
+    ContentBlock, ListSessionsRequest, McpServer, SessionConfigId, SessionConfigOptionValue,
+    SessionId, SessionInfo, StopReason,
+};
 use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-use wings_agent::{
-    AgentOptions, AgentStatus, Audio, Content, Image, McpServerConfig, ModelConfig, Resource,
-    ResourceKind, ResourceLink, SessionId, SessionInfo, SessionQuery, StopReason, Submission, Turn,
-    TurnOutcome,
-};
+use wings_agent::{AgentOptions, AgentStatus, Submission, TurnOutcome};
 
-const DEADLINE: Duration = Duration::from_secs(5);
+fn block(value: serde_json::Value) -> ContentBlock {
+    serde_json::from_value(value).expect("valid content block")
+}
 
-async fn result(turn: Turn) -> TurnOutcome {
-    tokio::time::timeout(DEADLINE, turn.result())
-        .await
-        .unwrap()
-        .unwrap()
-        .outcome
+fn option(value: serde_json::Value) -> wings_agent::schema::SessionConfigOption {
+    serde_json::from_value(value).expect("valid config option")
 }
 
 #[tokio::test]
 async fn capabilities_are_published_without_a_session_and_cleared_on_disconnect() {
     let backend = TestClient::start();
     let first = backend.create().await;
-    assert!(first.snapshot().capabilities().is_none());
     let caps = backend.client().capabilities().await.unwrap();
-    assert!(caps.prompt.image);
+    assert!(caps.prompt_capabilities.image);
     assert_eq!(first.snapshot().capabilities(), Some(&caps));
     let second = backend.create().await;
     assert_eq!(second.snapshot().capabilities(), Some(&caps));
@@ -47,476 +44,345 @@ async fn capabilities_are_published_without_a_session_and_cleared_on_disconnect(
 }
 
 #[tokio::test]
-async fn unsupported_prompt_blocks_are_returned_intact_without_creating_a_session() {
+async fn unsupported_prompt_blocks_are_rejected_without_reaching_the_backend() {
     let backend = TestClient::with_capabilities(AgentCapabilities::new());
     let agent = backend.create().await;
-    let cases = [
-        (
-            "image",
-            Content::Image(Image {
-                data: "aW1hZ2U=".into(),
-                mime_type: "image/png".into(),
-                uri: None,
-            }),
-        ),
-        (
-            "audio",
-            Content::Audio(Audio {
-                data: "YXVkaW8=".into(),
-                mime_type: "audio/wav".into(),
-            }),
-        ),
-        (
-            "embedded resource",
-            Content::Resource(Resource {
-                resource: ResourceKind::Text {
-                    text: "note".into(),
-                    uri: "file:///note".into(),
-                    mime_type: None,
-                },
-            }),
-        ),
-    ];
-    for (kind, block) in cases {
-        let submission = Submission {
-            input: vec!["look at this".into()],
-            attachments: vec![block],
-        };
-        let outcome = result(agent.submit(submission.clone()).await.unwrap()).await;
-        let TurnOutcome::Rejected(rejection) = outcome else {
+    let image = block(json!({
+        "type": "image", "data": "aW1hZ2U=", "mimeType": "image/png"
+    }));
+    let audio = block(json!({
+        "type": "audio", "data": "YXVkaW8=", "mimeType": "audio/wav"
+    }));
+    let resource = block(json!({
+        "type": "resource", "resource": {
+            "uri": "file:///note", "text": "note", "mimeType": "text/plain"
+        }
+    }));
+    for (kind, block) in [
+        ("image", image),
+        ("audio", audio),
+        ("embedded resource", resource),
+    ] {
+        let submission = Submission::from("look at this").with_attachment(block);
+        let result = agent.submit(submission.clone()).await.unwrap();
+        assert!(result.messages.is_empty());
+        assert!(result.answer().is_empty());
+        let TurnOutcome::Rejected(rejection) = result.outcome else {
             panic!("{kind} should be rejected")
         };
         assert_eq!(rejection.submission, submission);
         assert!(rejection.error.message().contains(kind));
         assert_eq!(agent.snapshot().rejection(), Some(&rejection));
-        assert_eq!(agent.status(), AgentStatus::Ready);
+        assert_eq!(agent.status(), AgentStatus::Idle);
         assert!(backend.commands().is_empty());
     }
-
-    let link = Content::ResourceLink(ResourceLink {
-        name: "note".into(),
-        uri: "file:///note".into(),
-        description: None,
-        mime_type: None,
-        size: None,
-        title: None,
-    });
-    let turn = agent
-        .submit(Submission {
-            input: vec![link.clone()],
-            attachments: vec![],
-        })
-        .await
-        .unwrap();
-    backend.create_request().await;
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Created {
-            id: SessionId::new("linked"),
-            options: vec![],
-        }))
-        .await;
-    let Command::Prompt { content, .. } = backend.next().await else {
-        panic!("expected the link prompt")
-    };
-    assert_eq!(content, vec![link]);
-    backend.stream_then_finish(&["done"], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
-    assert_eq!(
-        result(turn).await,
-        TurnOutcome::Completed(StopReason::EndTurn)
-    );
-    assert!(
-        backend
-            .client()
-            .list_sessions_page(SessionQuery::new())
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]
-async fn independent_agents_accept_multimodal_turns_and_return_independent_results() {
+async fn turn_result_carries_only_its_own_answer_and_filters_tool_and_thinking() {
     let backend = TestClient::start();
-    let image_agent = backend.open_session("image").await;
-    let text_agent = backend.open_session("text").await;
-    let image = Content::Image(Image {
-        data: "iVBORw0KGgo=".into(),
-        mime_type: "image/png".into(),
-        uri: None,
-    });
-    let resource = Content::Resource(Resource {
-        resource: ResourceKind::Text {
-            text: "image context".into(),
-            uri: "file:///context.txt".into(),
-            mime_type: None,
-        },
-    });
-    let image_turn = image_agent
-        .submit(Submission {
-            input: vec!["describe".into()],
-            attachments: vec![image.clone(), resource.clone()],
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        backend.next().await,
-        Command::Prompt {
-            session: SessionId::new("image"),
-            content: vec!["describe".into(), image, resource],
-        }
-    );
-    let text_turn = text_agent.submit(Submission::text("hello")).await.unwrap();
-    assert_ne!(image_turn.id(), text_turn.id());
-    assert!(
-        matches!(backend.next().await, Command::Prompt { session, .. } if session == SessionId::new("text"))
-    );
+    let agent = backend.open_session("one").await;
+    let submit = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("first").await })
+    };
+    let Command::Prompt { session, content } = backend.next().await else {
+        panic!("expected prompt")
+    };
+    assert_eq!(session, SessionId::new("one"));
+    assert_eq!(content, vec![ContentBlock::from("first".to_owned())]);
+    let update = |update: wings_agent::schema::SessionUpdate| {
+        BackendEvent::Session(SessionEvent::Update(Box::new(
+            wings_agent::schema::SessionNotification::new(session.clone(), update),
+        )))
+    };
+    backend
+        .feed(update(
+            wings_agent::schema::SessionUpdate::AgentThoughtChunk(
+                wings_agent::schema::ContentChunk::new("hidden".into()),
+            ),
+        ))
+        .await;
+    backend
+        .feed(update(
+            wings_agent::schema::SessionUpdate::AgentMessageChunk(
+                wings_agent::schema::ContentChunk::new("visible".into()),
+            ),
+        ))
+        .await;
     backend.stream_then_finish(
-        &["image answer"],
+        &[" answer"],
         Ok(PromptResponse::new(AcpStopReason::EndTurn)),
     );
-    assert_eq!(
-        result(image_turn).await,
-        TurnOutcome::Completed(StopReason::EndTurn)
-    );
-    assert_eq!(
-        image_agent.transcript().messages()[1].text(),
-        "image answer"
-    );
-    assert_eq!(text_agent.status(), AgentStatus::Executing);
-    backend.stream_then_finish(
-        &["text answer"],
-        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
-    );
-    assert_eq!(
-        result(text_turn).await,
-        TurnOutcome::Completed(StopReason::EndTurn)
-    );
-    assert_eq!(text_agent.transcript().messages()[1].text(), "text answer");
-}
-
-#[tokio::test]
-async fn filtered_listing_preserves_cursors_and_the_directory_used_to_resume() {
-    let backend = TestClient::start();
-    let directory = std::env::temp_dir().join("wings-stored-project");
-    let request = SessionQuery::new().cwd(directory.clone());
-    let first = {
-        let fetch = backend.client().list_sessions_page(request.clone());
-        let answer = async {
-            assert_eq!(backend.next().await, Command::ListPage(request.clone()));
-            backend
-                .feed(BackendEvent::Session(SessionEvent::ListedPage(
-                    wings_agent::SessionPage {
-                        sessions: vec![],
-                        next_cursor: Some("opaque:page-2".to_owned()),
-                    },
-                )))
-                .await;
-        };
-        let (page, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(fetch, answer) })
-            .await
-            .unwrap();
-        page.unwrap()
-    };
-    assert_eq!(first.next_cursor.as_deref(), Some("opaque:page-2"));
-    let request = request.cursor(first.next_cursor);
-    let id = SessionId::new("stored-2");
-    let info = SessionInfo::new(id.clone(), directory.clone());
-    let fetch = backend.client().list_sessions_page(request.clone());
-    let answer = async {
-        assert_eq!(backend.next().await, Command::ListPage(request));
-        backend
-            .feed(BackendEvent::Session(SessionEvent::Listed {
-                sessions: vec![info.clone()],
-            }))
-            .await;
-    };
-    let (page, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(fetch, answer) })
-        .await
-        .unwrap();
-    assert_eq!(page.unwrap().sessions, vec![info]);
-
-    let agent = backend.request_session("stored-2").await;
-    assert_eq!(
-        backend.next().await,
-        Command::Load {
-            id,
-            working_dir: directory,
-            mcp_servers: Vec::new(),
-        }
-    );
-    assert!(
-        agent.close().await.is_err(),
-        "loading sessions may not be closed"
-    );
-    assert!(
-        backend
-            .client()
-            .list_sessions_page(SessionQuery::new().cwd(PathBuf::from("relative")))
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
-async fn close_releases_a_binding_without_deleting_the_session() {
-    let backend = TestClient::start();
-    let agent = backend.open_session("stored").await;
-    let clone = agent.clone();
-    let session = SessionId::new("stored");
-    let turn = agent.submit(Submission::text("hello")).await.unwrap();
-    assert!(matches!(backend.next().await, Command::Prompt { .. }));
-    assert!(agent.close().await.is_err());
-    backend.stream_then_finish(&["answer"], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
-    assert_eq!(
-        result(turn).await,
-        TurnOutcome::Completed(StopReason::EndTurn)
-    );
-    agent.close().await.unwrap();
-    assert_eq!(backend.next().await, Command::Close(session));
-    assert_eq!(clone.status(), AgentStatus::Ready);
-    assert!(clone.session_id().is_none());
-    assert!(clone.transcript().messages().is_empty());
-    clone.close().await.unwrap();
-    assert!(backend.commands().is_empty());
-
-    let reopened = backend.open_session("stored").await;
-    assert_ne!(reopened.id(), agent.id());
-    let _new_turn = agent.submit(Submission::text("new session")).await.unwrap();
-    assert!(matches!(backend.next().await, Command::New { .. }));
-}
-
-#[tokio::test]
-async fn close_is_local_when_the_backend_cannot_close_sessions() {
-    let backend = TestClient::with_capabilities(
-        AgentCapabilities::new()
-            .load_session(true)
-            .session_capabilities(AcpSessionCapabilities::new()),
-    );
-    let agent = backend.open_session("stored").await;
-    agent.close().await.unwrap();
-    assert_eq!(agent.status(), AgentStatus::Ready);
-    assert!(backend.commands().is_empty());
-}
-
-#[tokio::test]
-async fn a_load_abandoned_by_its_last_handle_closes_the_backend_session() {
-    let backend = TestClient::start();
-    let agent = backend.request_session("abandoned").await;
-    let id = SessionId::new("abandoned");
-    assert!(matches!(backend.next().await, Command::Load { .. }));
-    let (permission, mut reply) = wings_agent::testing::fixtures::permission("abandoned");
-    backend
-        .feed(BackendEvent::Permission(Box::new(permission)))
-        .await;
-    reply.assert_cancelled();
-    assert!(agent.snapshot().permission().is_none());
-    drop(agent);
-    backend.create().await;
-    let (permission, mut reply) = wings_agent::testing::fixtures::permission("abandoned");
-    backend
-        .feed(BackendEvent::Permission(Box::new(permission)))
-        .await;
-    reply.assert_cancelled();
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Loaded {
-            id: id.clone(),
-            options: vec![],
-        }))
-        .await;
-    assert_eq!(backend.next().await, Command::Close(id));
-
-    let reopened = backend.open_session("abandoned").await;
-    assert!(reopened.snapshot().permission().is_none());
-    let (permission, mut reply) = wings_agent::testing::fixtures::permission("abandoned");
-    backend
-        .feed(BackendEvent::Permission(Box::new(permission)))
-        .await;
-    let active = reopened.snapshot().permission().cloned().unwrap();
-    reopened
-        .resolve_permission(active.id, Some("allow".into()))
-        .await
-        .unwrap();
-    reply.assert_selected("allow");
-}
-
-#[tokio::test]
-async fn shutdown_ends_a_pending_listing() {
-    let backend = TestClient::start();
-    let fetch = backend.client().list_sessions_page(SessionQuery::new());
-    let shutdown = async {
-        assert_eq!(backend.next().await, Command::List);
-        backend.client().shutdown().await.unwrap();
-    };
-    let (page, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(fetch, shutdown) })
-        .await
-        .unwrap();
-    assert!(page.is_err());
-}
-
-#[tokio::test]
-async fn turn_results_and_observers_preserve_protocol_stop_reasons() {
-    let backend = TestClient::start();
-    let agent = backend.open_session("stop-reasons").await;
-    for reason in [
-        StopReason::EndTurn,
-        StopReason::MaxTokens,
-        StopReason::MaxTurnRequests,
-        StopReason::Refusal,
-        StopReason::Cancelled,
-    ] {
-        let turn = agent.submit(Submission::text("answer")).await.unwrap();
-        assert!(matches!(backend.next().await, Command::Prompt { .. }));
-        let acp_reason = match reason {
-            StopReason::EndTurn => AcpStopReason::EndTurn,
-            StopReason::MaxTokens => AcpStopReason::MaxTokens,
-            StopReason::MaxTurnRequests => AcpStopReason::MaxTurnRequests,
-            StopReason::Refusal => AcpStopReason::Refusal,
-            StopReason::Cancelled => AcpStopReason::Cancelled,
-        };
-        backend.stream_then_finish(&[], Ok(PromptResponse::new(acp_reason)));
-        let expected = if reason == StopReason::Cancelled {
-            TurnOutcome::Cancelled
-        } else {
-            TurnOutcome::Completed(reason)
-        };
-        assert_eq!(result(turn).await, expected);
-        assert_eq!(agent.snapshot().outcome(), Some(&expected));
-        let mut watch = agent.watch();
-        let observed = tokio::time::timeout(DEADLINE, async {
-            loop {
-                if let Some(outcome) = watch.borrow_and_update().agent.outcome().cloned()
-                    && outcome == expected
-                {
-                    return outcome;
-                }
-                watch.changed().await.expect("the agent is alive");
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(observed, expected);
-    }
-}
-
-#[tokio::test]
-async fn execute_runs_one_turn_and_releases_the_agent() {
-    let backend = TestClient::start();
-    let execution = backend
-        .client()
-        .execute(Submission::text("ping").with_attachment("context"));
-    let driver = async {
-        match backend.next().await {
-            Command::New { mcp_servers, .. } => assert!(mcp_servers.is_empty()),
-            other => panic!("expected a new session, got {other:?}"),
-        }
-        backend
-            .feed(BackendEvent::Session(SessionEvent::Created {
-                id: SessionId::new("once"),
-                options: Vec::new(),
-            }))
-            .await;
-        let Command::Prompt { session, content } = backend.next().await else {
-            panic!("expected a prompt");
-        };
-        assert_eq!(session, SessionId::new("once"));
-        assert_eq!(
-            content,
-            vec![
-                Content::Text("ping".into()),
-                Content::Text("context".into())
-            ]
-        );
-        backend.stream_then_finish(&["pong"], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
-        match backend.next().await {
-            Command::Close(id) => assert_eq!(id, SessionId::new("once")),
-            other => panic!("expected the one-shot agent to be released, got {other:?}"),
-        }
-    };
-    let (result, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(execution, driver) })
-        .await
-        .unwrap();
-    let result = result.unwrap();
+    let result = submit.await.unwrap().unwrap();
     assert_eq!(result.outcome, TurnOutcome::Completed(StopReason::EndTurn));
-    assert_eq!(result.answer(), "pong");
+    assert_eq!(result.answer(), "visible answer");
+    assert!(
+        result
+            .messages
+            .iter()
+            .any(|message| message.role == wings_agent::Role::Assistant)
+    );
+
+    let agent2 = backend.open_session("two").await;
+    assert_eq!(agent2.session_id(), &SessionId::new("two"));
+    assert_ne!(agent.session_id(), agent2.session_id());
 }
 
 #[tokio::test]
-async fn agent_options_supply_working_dir_and_mcp_when_creating_and_reloading() {
+async fn create_uses_options_and_independent_agents_return_independent_results() {
     let backend = TestClient::start();
+    let working_dir = PathBuf::from("/tmp/wings-project");
+    let server: McpServer = serde_json::from_value(json!({
+        "name": "tools", "command": "/bin/tools", "args": [], "env": []
+    }))
+    .unwrap();
+    let client = backend.client().clone();
     let options = AgentOptions {
-        model: ModelConfig::default(),
-        working_dir: Some(PathBuf::from("/tmp/research-workspace")),
-        mcp_servers: vec![McpServerConfig::Stdio {
-            name: "tools".into(),
-            command: PathBuf::from("/bin/tools"),
-            args: vec!["--workspace".into()],
-            env: vec![("TOKEN".into(), "secret".into())],
-        }],
+        working_dir: Some(working_dir.clone()),
+        mcp_servers: vec![server.clone()],
+        ..Default::default()
     };
-    let agent = backend.create_with(options.clone()).await;
-    let first = agent
-        .submit(Submission::text("start in the workspace"))
-        .await
-        .unwrap();
-    match backend.next().await {
-        Command::New {
-            working_dir,
-            mcp_servers,
-        } => {
-            assert_eq!(working_dir, options.working_dir.clone().unwrap());
-            assert_eq!(mcp_servers, options.mcp_servers);
-        }
-        other => panic!("expected a new session, got {other:?}"),
-    }
+    let created = tokio::spawn(async move { client.create_with(options).await });
+    let Command::New {
+        working_dir: dir,
+        mcp_servers,
+    } = backend.next().await
+    else {
+        panic!("expected new session")
+    };
+    assert_eq!(dir, working_dir);
+    assert_eq!(mcp_servers, vec![server]);
     backend
         .feed(BackendEvent::Session(SessionEvent::Created {
-            id: SessionId::new("workspace"),
-            options: Vec::new(),
+            id: SessionId::new("created"),
+            options: vec![],
         }))
         .await;
-    assert!(matches!(backend.next().await, Command::Prompt { .. }));
-    backend.stream_then_finish(
-        &["started"],
-        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
-    );
-    assert_eq!(
-        result(first).await,
-        TurnOutcome::Completed(StopReason::EndTurn)
-    );
-    backend.wait_status(&agent, AgentStatus::Idle).await;
+    let created = created.await.unwrap().unwrap();
+    assert_eq!(created.session_id(), &SessionId::new("created"));
 
-    backend
-        .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
-        .await;
-    backend.wait_status(&agent, AgentStatus::Disconnected).await;
-    let turn = agent
-        .submit(Submission::text("resume in the workspace"))
-        .await
-        .unwrap();
-    match backend.next().await {
-        Command::Load {
-            id,
-            working_dir,
-            mcp_servers,
-        } => {
-            assert_eq!(id, SessionId::new("workspace"));
-            assert_eq!(working_dir, options.working_dir.clone().unwrap());
-            assert_eq!(mcp_servers, options.mcp_servers);
-        }
-        other => panic!("expected a load request, got {other:?}"),
-    }
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Loaded {
-            id: SessionId::new("workspace"),
-            options: Vec::new(),
-        }))
-        .await;
-    assert!(matches!(backend.next().await, Command::Prompt { .. }));
+    let image = block(json!({
+        "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"
+    }));
+    let first = backend.open_session("first").await;
+    let second = backend.open_session("second").await;
+    let first_submit = {
+        let first = first.clone();
+        let attachment = image.clone();
+        tokio::spawn(async move {
+            first
+                .submit(Submission::from("describe").with_attachment(attachment))
+                .await
+        })
+    };
+    let Command::Prompt { session, content } = backend.next().await else {
+        panic!("prompt")
+    };
+    assert_eq!(session, SessionId::new("first"));
+    assert_eq!(
+        content,
+        vec![ContentBlock::from("describe".to_owned()), image]
+    );
+    let second_submit = {
+        let second = second.clone();
+        tokio::spawn(async move { second.submit("hello").await })
+    };
+    assert!(
+        matches!(backend.next().await, Command::Prompt { session, .. } if session == SessionId::new("second"))
+    );
     backend.stream_then_finish(
-        &["resumed"],
+        &["first answer"],
         Ok(PromptResponse::new(AcpStopReason::EndTurn)),
     );
-    assert_eq!(
-        result(turn).await,
-        TurnOutcome::Completed(StopReason::EndTurn)
+    let first_result = first_submit.await.unwrap().unwrap();
+    assert_eq!(first_result.answer(), "first answer");
+    assert_eq!(second.status(), AgentStatus::Executing);
+    backend.stream_then_finish(
+        &["second answer"],
+        Ok(PromptResponse::new(AcpStopReason::EndTurn)),
     );
+    let second_result = second_submit.await.unwrap().unwrap();
+    assert_eq!(second_result.answer(), "second answer");
+    assert_ne!(first_result.id, second_result.id);
+}
+
+#[tokio::test]
+async fn config_options_are_typed_and_reported_in_snapshots() {
+    let backend = TestClient::start();
+    let agent = backend
+        .open_session_with(
+            "cfg",
+            vec![option(json!({
+                "id": "model", "name": "Model", "type": "select", "currentValue": "a",
+                "options": [
+                    {"value": "a", "name": "A"},
+                    {"value": "b", "name": "B"}
+                ]
+            }))],
+        )
+        .await;
+    assert_eq!(
+        agent.snapshot().config_options()[0].id,
+        SessionConfigId::new("model")
+    );
+    let apply = {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            agent
+                .set_config_option(
+                    SessionConfigId::new("model"),
+                    SessionConfigOptionValue::value_id("b"),
+                )
+                .await
+        })
+    };
+    let Command::SetConfigOption { session, id, value } = backend.next().await else {
+        panic!("expected config option")
+    };
+    assert_eq!(session, SessionId::new("cfg"));
+    assert_eq!(id, SessionConfigId::new("model"));
+    assert_eq!(value, SessionConfigOptionValue::value_id("b"));
+    backend
+        .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
+            id: SessionId::new("cfg"),
+            options: vec![option(json!({
+                "id": "model", "name": "Model", "type": "select", "currentValue": "b",
+                "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]
+            }))],
+        }))
+        .await;
+    apply.await.unwrap().unwrap();
+    backend
+        .wait(&agent, |update| {
+            matches!(
+                update.agent.config_options()[0].kind,
+                wings_agent::schema::SessionConfigKind::Select(_)
+            )
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn listing_preserves_cursor_directory_and_failures() {
+    let backend = TestClient::start();
+    let directory = PathBuf::from("/tmp/wings-stored-project");
+    let request = ListSessionsRequest::new().cwd(directory.clone());
+    let client = backend.client().clone();
+    let fetch_request = request.clone();
+    let fetch = tokio::spawn(async move { client.list_sessions(fetch_request).await });
+    assert_eq!(backend.next().await, Command::List(request.clone()));
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Listed(
+            wings_agent::schema::ListSessionsResponse::new(vec![SessionInfo::new(
+                SessionId::new("one"),
+                directory.clone(),
+            )])
+            .next_cursor(Some("page-2".to_owned())),
+        )))
+        .await;
+    let page = fetch.await.unwrap().unwrap();
+    assert_eq!(page.sessions.len(), 1);
+    assert_eq!(page.next_cursor.as_deref(), Some("page-2"));
+
+    let client = backend.client().clone();
+    let request = request.cursor(page.next_cursor.clone());
+    let fetch_request = request.clone();
+    let fetch = tokio::spawn(async move { client.list_sessions(fetch_request).await });
+    assert_eq!(backend.next().await, Command::List(request));
+    backend
+        .feed(BackendEvent::Session(SessionEvent::ListFailed {
+            message: "listing down".into(),
+        }))
+        .await;
+    assert!(fetch.await.unwrap().is_err());
+
+    let caps = AgentCapabilities::new();
+    let backend = TestClient::with_capabilities(caps);
+    let request = ListSessionsRequest::new();
+    assert!(backend.client().list_sessions(request).await.is_err());
+    assert!(backend.commands().is_empty());
+}
+
+#[tokio::test]
+async fn open_loads_with_directory_and_failure_reports_to_open() {
+    let backend = TestClient::start();
+    let client = backend.client().clone();
+    let open = tokio::spawn(async move { client.open(SessionId::new("broken")).await });
+    let Command::Load { session, .. } = backend.next().await else {
+        panic!("expected load")
+    };
+    assert_eq!(session, SessionId::new("broken"));
+    backend
+        .feed(BackendEvent::Session(SessionEvent::LoadFailed {
+            id: SessionId::new("broken"),
+            message: "gone".into(),
+        }))
+        .await;
+    let error = open.await.unwrap().expect_err("load failed");
+    assert!(error.message().contains("gone"));
+
+    let backend = TestClient::start();
+    let agent = backend.open_session("loaded").await;
+    assert_eq!(agent.session_id(), &SessionId::new("loaded"));
+    assert_eq!(agent.status(), AgentStatus::Idle);
+}
+
+#[tokio::test]
+async fn close_detaches_local_agent_and_reopen_starts_a_fresh_lifetime() {
+    let backend = TestClient::start();
+    let first = backend.open_session("shared").await;
+    assert_eq!(first.session_id(), &SessionId::new("shared"));
+    first.close().await.unwrap();
+    assert_eq!(
+        backend.next().await,
+        Command::Close(SessionId::new("shared"))
+    );
+    assert_eq!(first.status(), AgentStatus::Closed);
+
+    drop(first);
+    let reopened = backend.open_session("shared").await;
+    assert_eq!(reopened.session_id(), &SessionId::new("shared"));
+    assert_eq!(reopened.status(), AgentStatus::Idle);
+}
+
+#[tokio::test]
+async fn cancellation_and_backend_failure_settle_the_turn() {
+    let backend = TestClient::start();
+    let agent = backend.open_session("cancel").await;
+    let submit = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("work").await })
+    };
+    assert!(matches!(backend.next().await, Command::Prompt { .. }));
+    agent.cancel().await.unwrap();
+    assert_eq!(
+        backend.next().await,
+        Command::Cancel(SessionId::new("cancel"))
+    );
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Finished {
+            id: SessionId::new("cancel"),
+            result: Ok(PromptResponse::new(AcpStopReason::Cancelled)),
+        }))
+        .await;
+    let result = submit.await.unwrap().unwrap();
+    assert_eq!(result.outcome, TurnOutcome::Cancelled);
+    assert_eq!(agent.status(), AgentStatus::Idle);
+
+    let agent = backend.open_session("failure").await;
+    let submit = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("work").await })
+    };
+    assert!(matches!(backend.next().await, Command::Prompt { .. }));
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Finished {
+            id: SessionId::new("failure"),
+            result: Err(agent_client_protocol::Error::internal_error()),
+        }))
+        .await;
+    let result = submit.await.unwrap().unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Failed(_)));
+    assert_eq!(agent.status(), AgentStatus::Idle);
 }

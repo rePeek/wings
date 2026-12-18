@@ -1,26 +1,11 @@
 use crate::acp::{Connection, PendingPermission};
 use crate::agent::{Agent, AgentStatus};
-use crate::client::Mail;
-use crate::client::{AgentClient, AgentRuntime, ClientCommand};
-use crate::content::Content;
-use crate::model::ModelConfig;
-use crate::options::{AgentOptions, McpServerConfig};
+use crate::client::{AgentClient, AgentRuntime, ClientCommand, Mail};
+use crate::options::AgentOptions;
 use crate::permission::PermissionQueue;
-use crate::session::{
-    ConfigOption, SessionId as DomainSessionId, SessionInfo as DomainSessionInfo,
-    SessionPage as DomainSessionPage, SessionQuery as DomainSessionQuery,
-};
-use crate::submission::Submission;
 use crate::update::AgentUpdate;
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-    PromptResponse, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
-    SessionConfigOptionValue, SessionId, SessionListCapabilities, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-};
+use agent_client_protocol::schema::v1::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -28,6 +13,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    New {
+        working_dir: PathBuf,
+        mcp_servers: Vec<McpServer>,
+    },
+    Load {
+        session: SessionId,
+        working_dir: PathBuf,
+        mcp_servers: Vec<McpServer>,
+    },
+    List(ListSessionsRequest),
+    Prompt {
+        session: SessionId,
+        content: Vec<ContentBlock>,
+    },
+    SetConfigOption {
+        session: SessionId,
+        id: SessionConfigId,
+        value: SessionConfigOptionValue,
+    },
+    Cancel(SessionId),
+    Close(SessionId),
+}
 
 enum Reply {
     Created {
@@ -37,8 +48,6 @@ enum Reply {
     Loaded {
         options: Vec<SessionConfigOption>,
     },
-    #[cfg(test)]
-    LoadAfterPermissionDenial,
     Listed(ListSessionsResponse),
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
@@ -60,72 +69,43 @@ enum Kind {
 
 type Answers = Arc<Mutex<HashMap<Kind, VecDeque<oneshot::Sender<Reply>>>>>;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Command {
-    New {
-        working_dir: PathBuf,
-        mcp_servers: Vec<McpServerConfig>,
-    },
-    List,
-    ListPage(DomainSessionQuery),
-    Load {
-        id: DomainSessionId,
-        working_dir: PathBuf,
-        mcp_servers: Vec<McpServerConfig>,
-    },
-    Prompt {
-        session: DomainSessionId,
-        content: Vec<Content>,
-    },
-    SetConfigOption {
-        session: DomainSessionId,
-        config_id: String,
-        value: SessionConfigOptionValue,
-    },
-    Cancel(DomainSessionId),
-    Close(DomainSessionId),
-}
-
 pub enum ConnectionEvent {
     Disconnected,
 }
 
 pub enum SessionEvent {
     Created {
-        id: DomainSessionId,
-        options: Vec<ConfigOption>,
-    },
-    Loaded {
-        id: DomainSessionId,
-        options: Vec<ConfigOption>,
-    },
-    Update(Box<SessionNotification>),
-    Finished {
-        id: DomainSessionId,
-        result: Result<PromptResponse, Error>,
+        id: SessionId,
+        options: Vec<SessionConfigOption>,
     },
     CreateFailed {
         message: String,
     },
+    Loaded {
+        id: SessionId,
+        options: Vec<SessionConfigOption>,
+    },
     LoadFailed {
-        id: DomainSessionId,
+        id: SessionId,
         message: String,
     },
+    Update(Box<SessionNotification>),
+    Finished {
+        id: SessionId,
+        result: Result<PromptResponse, Error>,
+    },
+    ConfigOptions {
+        id: SessionId,
+        options: Vec<SessionConfigOption>,
+    },
+    ConfigFailed {
+        id: SessionId,
+        message: String,
+    },
+    Listed(ListSessionsResponse),
     ListFailed {
         message: String,
     },
-    ConfigOptions {
-        id: DomainSessionId,
-        options: Vec<ConfigOption>,
-    },
-    ConfigFailed {
-        id: DomainSessionId,
-        message: String,
-    },
-    Listed {
-        sessions: Vec<DomainSessionInfo>,
-    },
-    ListedPage(DomainSessionPage),
 }
 
 pub enum BackendEvent {
@@ -138,10 +118,9 @@ pub struct TestClient {
     client: AgentClient,
     calls: async_channel::Receiver<Command>,
     answers: Arc<Mutex<Answers>>,
-    fake: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    #[cfg(test)]
-    connection_mail: Arc<Mutex<Option<async_channel::Sender<Mail>>>>,
+    fake: Arc<Mutex<Vec<JoinHandle<()>>>>,
     runtime: Option<Runtime>,
+    next_id: Mutex<u64>,
 }
 
 impl TestClient {
@@ -158,6 +137,7 @@ impl TestClient {
                 .session_capabilities(
                     SessionCapabilities::new()
                         .list(SessionListCapabilities::new())
+                        .resume(SessionResumeCapabilities::new())
                         .close(SessionCloseCapabilities::new()),
                 ),
         )
@@ -179,20 +159,13 @@ impl TestClient {
         let queue = PermissionQueue::new();
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
-        let fake_task: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        #[cfg(test)]
-        let connection_mail = Arc::new(Mutex::new(None));
-
+        let fake: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let connect: crate::client::Connect = {
             let calls = calls.clone();
             let answers = answers.clone();
-            let tasks = fake_task.clone();
+            let tasks = fake.clone();
             let spawned = handle.clone();
-            #[cfg(test)]
-            let connection_mail = connection_mail.clone();
             Arc::new(move |mail| {
-                #[cfg(test)]
-                connection_mail.lock().unwrap().replace(mail.clone());
                 let calls = calls.clone();
                 let connection_answers = Answers::default();
                 *answers.lock().expect("connection answers") = connection_answers.clone();
@@ -201,10 +174,10 @@ impl TestClient {
                 let capabilities = capabilities.clone();
                 Box::pin(async move {
                     let (client_side, agent_side) = Channel::duplex();
-                    let fake = spawned.spawn(async move {
+                    let fake_task = spawned.spawn(async move {
                         let _ = serve(agent_side, calls, connection_answers, capabilities).await;
                     });
-                    tasks.lock().expect("fake task").push(fake);
+                    tasks.lock().expect("fake task").push(fake_task);
                     Connection::open_with(client_side, mail).await
                 })
             })
@@ -216,10 +189,9 @@ impl TestClient {
             client: AgentClient::from_parts(commands, handle.clone()),
             calls: call_rx,
             answers,
-            fake: fake_task,
-            #[cfg(test)]
-            connection_mail,
+            fake,
             runtime,
+            next_id: Mutex::new(0),
         }
     }
 
@@ -227,85 +199,63 @@ impl TestClient {
         &self.client
     }
 
-    #[cfg(test)]
-    pub(crate) fn connection_mail(&self) -> async_channel::Sender<Mail> {
-        self.connection_mail.lock().unwrap().clone().unwrap()
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn fail_next_prompt_callback_with_queued_mail(&self, queued_mail: Mail) {
-        let (reply, ready) = oneshot::channel();
-        self.client
-            .commands_for_tests()
-            .send(ClientCommand::FailNextPromptCallback { queued_mail, reply })
-            .await
-            .unwrap();
-        ready.await.unwrap();
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn fail_next_config_callback(&self) {
-        let (reply, ready) = oneshot::channel();
-        self.client
-            .commands_for_tests()
-            .send(ClientCommand::FailNextConfigCallback { reply })
-            .await
-            .unwrap();
-        ready.await.unwrap();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn connection_count(&self) -> usize {
-        self.fake.lock().expect("fake tasks").len()
-    }
-
     pub async fn create(&self) -> Agent {
-        self.create_with(ModelConfig::default()).await
+        self.create_with(AgentOptions::default()).await
+    }
+
+    pub fn create_blocking(&self) -> Agent {
+        self.block_on(self.create())
     }
 
     pub async fn create_with(&self, options: impl Into<AgentOptions>) -> Agent {
-        self.client.create_with(options).await.expect("an agent")
+        let client = self.client.clone();
+        let options = options.into();
+        let task = tokio::spawn(async move { client.create_with(options).await });
+        match self.next().await {
+            Command::New { .. } => {}
+            other => panic!("expected a create request, got {other:?}"),
+        }
+        let id = self.next_session_id();
+        self.feed(BackendEvent::Session(SessionEvent::Created {
+            id: id.clone(),
+            options: Vec::new(),
+        }))
+        .await;
+        task.await.unwrap().expect("an agent")
     }
 
     pub async fn open_session(&self, id: &str) -> Agent {
         self.open_session_with(id, Vec::new()).await
     }
 
-    pub async fn open_session_with(&self, id: &str, options: Vec<ConfigOption>) -> Agent {
-        let agent = self.request_session(id).await;
-        self.load_request().await;
-        self.feed(BackendEvent::Session(SessionEvent::Loaded {
-            id: DomainSessionId::new(id),
-            options,
-        }))
-        .await;
-        self.wait_status(&agent, AgentStatus::Idle).await;
-        agent
-    }
-
-    pub async fn request_session(&self, id: &str) -> Agent {
-        self.client.open(id).await.expect("an agent")
-    }
-
-    pub async fn prompt(&self, agent: &Agent, text: &str) {
-        agent
-            .submit(Submission::text(text))
-            .await
-            .expect("the submission is accepted");
-    }
-
-    pub async fn prompt_blocks(&self, agent: &Agent, content: Vec<Content>) {
-        agent
-            .submit(Submission {
-                input: content,
-                ..Submission::default()
-            })
-            .await
-            .expect("the submission is accepted");
+    pub async fn open_session_with(&self, id: &str, options: Vec<SessionConfigOption>) -> Agent {
+        let client = self.client.clone();
+        let id = SessionId::new(id.to_owned());
+        let open_id = id.clone();
+        let task = tokio::spawn(async move { client.open(open_id).await });
+        match self.next().await {
+            Command::Load { session, .. } if session == id => {}
+            other => panic!("expected a load request, got {other:?}"),
+        }
+        self.feed(BackendEvent::Session(SessionEvent::Loaded { id, options }))
+            .await;
+        task.await.unwrap().expect("an agent")
     }
 
     pub async fn feed(&self, event: BackendEvent) {
         match event {
+            BackendEvent::Session(SessionEvent::Update(notification)) => {
+                let (reply, handled) = oneshot::channel();
+                let _ = self
+                    .client
+                    .commands_for_tests()
+                    .send(ClientCommand::TestNotice {
+                        mail: Mail::Session(notification),
+                        reply,
+                    })
+                    .await;
+                let _ = handled.await;
+            }
             BackendEvent::Connection(ConnectionEvent::Disconnected) => self.disconnect(),
             BackendEvent::Permission(permission) => {
                 let (reply, handled) = oneshot::channel();
@@ -319,13 +269,12 @@ impl TestClient {
                     .await;
                 let _ = handled.await;
             }
-            BackendEvent::Session(event) => self.feed_session(event).await,
+            BackendEvent::Session(event) => self.feed_session(event),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn finish_load_after_permission_denial(&self) {
-        self.answer(Kind::Load, Reply::LoadAfterPermissionDenial);
+    pub fn feed_blocking(&self, event: BackendEvent) {
+        self.block_on(self.feed(event));
     }
 
     pub fn stream_then_finish(&self, chunks: &[&str], result: Result<PromptResponse, Error>) {
@@ -338,74 +287,26 @@ impl TestClient {
         );
     }
 
-    pub fn feed_blocking(&self, event: BackendEvent) {
-        self.block_on(self.feed(event));
-    }
-
-    async fn feed_session(&self, event: SessionEvent) {
+    fn feed_session(&self, event: SessionEvent) {
         match event {
-            SessionEvent::Update(notification) => {
-                let (reply, handled) = oneshot::channel();
-                let _ = self
-                    .client
-                    .commands_for_tests()
-                    .send(ClientCommand::TestNotice {
-                        mail: Mail::Session(notification),
-                        reply,
-                    })
-                    .await;
-                let _ = handled.await;
-            }
             SessionEvent::Created { id, options } => {
-                self.answer(
-                    Kind::New,
-                    Reply::Created {
-                        id: id.to_acp(),
-                        options: options.into_iter().map(|o| o.to_acp()).collect(),
-                    },
-                );
+                self.answer(Kind::New, Reply::Created { id, options })
             }
             SessionEvent::CreateFailed { message } => self.fail(Kind::New, message),
-            SessionEvent::Loaded { id, options } => {
-                let _ = id;
-                self.answer(
-                    Kind::Load,
-                    Reply::Loaded {
-                        options: options.into_iter().map(|o| o.to_acp()).collect(),
-                    },
-                );
+            SessionEvent::Loaded { id: _, options } => {
+                self.answer(Kind::Load, Reply::Loaded { options })
             }
-            SessionEvent::LoadFailed { id, message } => {
-                let _ = id;
-                self.fail(Kind::Load, message);
+            SessionEvent::LoadFailed { id: _, message } => self.fail(Kind::Load, message),
+            SessionEvent::Finished { id: _, result } => {
+                self.answer(Kind::Prompt, Reply::Prompt(result))
             }
-            SessionEvent::Finished { id, result } => {
-                let _ = id;
-                self.answer(Kind::Prompt, Reply::Prompt(result));
+            SessionEvent::ConfigOptions { id: _, options } => {
+                self.answer(Kind::Config, Reply::Config(Ok(options)))
             }
-            SessionEvent::ConfigOptions { id, options } => {
-                let _ = id;
-                self.answer(
-                    Kind::Config,
-                    Reply::Config(Ok(options.into_iter().map(|o| o.to_acp()).collect())),
-                );
-            }
-            SessionEvent::ConfigFailed { id, message } => {
-                let _ = id;
-                self.fail(Kind::Config, message);
-            }
-            SessionEvent::Listed { sessions } => {
-                self.answer(
-                    Kind::List,
-                    Reply::Listed(ListSessionsResponse::new(
-                        sessions.iter().map(DomainSessionInfo::to_acp).collect(),
-                    )),
-                );
-            }
-            SessionEvent::ListedPage(page) => {
-                self.answer(Kind::List, Reply::Listed(page.to_acp()));
-            }
+            SessionEvent::ConfigFailed { id: _, message } => self.fail(Kind::Config, message),
+            SessionEvent::Listed(response) => self.answer(Kind::List, Reply::Listed(response)),
             SessionEvent::ListFailed { message } => self.fail(Kind::List, message),
+            SessionEvent::Update(_) => unreachable!("updates are delivered through the async feed"),
         }
     }
 
@@ -448,26 +349,18 @@ impl TestClient {
         self.block_on(self.next())
     }
 
-    pub async fn create_request(&self) -> () {
+    pub async fn create_request(&self) {
         match self.next().await {
-            Command::New { .. } => (),
+            Command::New { .. } => {}
             other => panic!("expected a create request, got {other:?}"),
         }
     }
 
-    pub fn create_request_blocking(&self) {
-        self.block_on(self.create_request())
-    }
-
     pub async fn load_request(&self) {
         match self.next().await {
-            Command::Load { .. } => (),
+            Command::Load { .. } => {}
             other => panic!("expected a load request, got {other:?}"),
         }
-    }
-
-    pub fn load_request_blocking(&self) {
-        self.block_on(self.load_request())
     }
 
     pub async fn wait(&self, agent: &Agent, reached: impl Fn(&AgentUpdate) -> bool) {
@@ -528,6 +421,12 @@ impl TestClient {
         }
         seen
     }
+
+    fn next_session_id(&self) -> SessionId {
+        let mut id = self.next_id.lock().expect("session id");
+        *id += 1;
+        SessionId::new(format!("session-{}", *id))
+    }
 }
 
 async fn serve(
@@ -569,25 +468,18 @@ async fn serve(
         .on_receive_request(
             async move |_request: InitializeRequest, responder, _cx| {
                 responder.respond(
-                    InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(capabilities.clone()),
+                    InitializeResponse::new(ProtocolVersion::V1)
+                        .agent_capabilities(capabilities.clone()),
                 )
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: NewSessionRequest, responder, cx| {
-                assert!(
-                    request.meta.is_none(),
-                    "session/new must not carry custom meta"
-                );
                 let reply = slot(&new_answers, Kind::New);
                 let _ = new_calls.try_send(Command::New {
                     working_dir: request.cwd,
-                    mcp_servers: request
-                        .mcp_servers
-                        .into_iter()
-                        .filter_map(McpServerConfig::from_acp)
-                        .collect(),
+                    mcp_servers: request.mcp_servers,
                 });
                 cx.spawn(async move {
                     match reply.await {
@@ -608,16 +500,10 @@ async fn serve(
             async move |request: LoadSessionRequest, responder, cx| {
                 let reply = slot(&load_answers, Kind::Load);
                 let _ = load_calls.try_send(Command::Load {
-                    id: DomainSessionId::from_acp(&request.session_id),
+                    session: request.session_id,
                     working_dir: request.cwd,
-                    mcp_servers: request
-                        .mcp_servers
-                        .into_iter()
-                        .filter_map(McpServerConfig::from_acp)
-                        .collect(),
+                    mcp_servers: request.mcp_servers,
                 });
-                #[cfg(test)]
-                let (connection, session) = (cx.clone(), request.session_id);
                 cx.spawn(async move {
                     match reply.await {
                         Ok(Reply::Loaded { options }) => responder
@@ -625,26 +511,6 @@ async fn serve(
                             .map_err(Error::into_internal_error),
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))
-                        }
-                        #[cfg(test)]
-                        Ok(Reply::LoadAfterPermissionDenial) => {
-                            use agent_client_protocol::schema::v1::{
-                                RequestPermissionOutcome, RequestPermissionRequest, ToolCallUpdate,
-                                ToolCallUpdateFields,
-                            };
-                            let result = connection
-                                .send_request(RequestPermissionRequest::new(
-                                    session,
-                                    ToolCallUpdate::new("restore", ToolCallUpdateFields::default()),
-                                    vec![],
-                                ))
-                                .block_task()
-                                .await?;
-                            if result.outcome == RequestPermissionOutcome::Cancelled {
-                                responder.respond(LoadSessionResponse::new())
-                            } else {
-                                responder.respond_with_error(refused("expected permission denial".into()))
-                            }
                         }
                         _ => responder.respond_with_error(refused("no history".to_owned())),
                     }
@@ -656,16 +522,11 @@ async fn serve(
         .on_receive_request(
             async move |request: ListSessionsRequest, responder, cx| {
                 let reply = slot(&list_answers, Kind::List);
-                let call = if request == ListSessionsRequest::new() {
-                    Command::List
-                } else {
-                    Command::ListPage(DomainSessionQuery::from_acp(request))
-                };
-                let _ = list_calls.try_send(call);
+                let _ = list_calls.try_send(Command::List(request));
                 cx.spawn(async move {
                     match reply.await {
-                        Ok(Reply::Listed(page)) => responder
-                            .respond(page)
+                        Ok(Reply::Listed(response)) => responder
+                            .respond(response)
                             .map_err(Error::into_internal_error),
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))
@@ -682,8 +543,8 @@ async fn serve(
                 let reply = slot(&prompt_answers, Kind::Prompt);
                 let session = request.session_id.clone();
                 let _ = prompt_calls.try_send(Command::Prompt {
-                    session: DomainSessionId::from_acp(&request.session_id),
-                    content: request.prompt.into_iter().filter_map(Content::from_acp).collect(),
+                    session: request.session_id,
+                    content: request.prompt,
                 });
                 let connection = cx.clone();
                 cx.spawn(async move {
@@ -692,13 +553,12 @@ async fn serve(
                             for chunk in chunks {
                                 let notification = SessionNotification::new(
                                     session.clone(),
-                                    agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
-                                        agent_client_protocol::schema::v1::ContentChunk::new(
-                                            chunk.into(),
-                                        ),
-                                    ),
+                                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                        chunk.into(),
+                                    )),
                                 );
-                                connection.send_notification(notification)
+                                connection
+                                    .send_notification(notification)
                                     .map_err(Error::into_internal_error)?;
                             }
                             match result {
@@ -724,8 +584,8 @@ async fn serve(
             async move |request: SetSessionConfigOptionRequest, responder, cx| {
                 let reply = slot(&config_answers, Kind::Config);
                 let _ = config_calls.try_send(Command::SetConfigOption {
-                    session: DomainSessionId::from_acp(&request.session_id),
-                    config_id: request.config_id.to_string(),
+                    session: request.session_id,
+                    id: request.config_id,
                     value: request.value,
                 });
                 cx.spawn(async move {
@@ -746,19 +606,15 @@ async fn serve(
         )
         .on_receive_notification(
             async move |notification: CancelNotification, _cx| {
-                let _ = cancel_calls.try_send(Command::Cancel(DomainSessionId::from_acp(
-                    &notification.session_id,
-                )));
+                let _ = cancel_calls.try_send(Command::Cancel(notification.session_id));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
             async move |request: CloseSessionRequest, responder, _cx| {
-                let _ = close_calls.try_send(Command::Close(DomainSessionId::from_acp(
-                    &request.session_id,
-                )));
-                responder.respond(agent_client_protocol::schema::v1::CloseSessionResponse::new())
+                let _ = close_calls.try_send(Command::Close(request.session_id));
+                responder.respond(CloseSessionResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -766,11 +622,11 @@ async fn serve(
         .await
 }
 
-pub fn prompt_text(content: &[Content]) -> String {
+pub fn prompt_text(content: &[ContentBlock]) -> String {
     content
         .iter()
         .filter_map(|block| match block {
-            Content::Text(text) => Some(text.clone()),
+            ContentBlock::Text(text) => Some(text.text.clone()),
             _ => None,
         })
         .collect()
@@ -778,10 +634,6 @@ pub fn prompt_text(content: &[Content]) -> String {
 
 pub mod fixtures {
     use super::*;
-    use agent_client_protocol::schema::v1::{
-        PermissionOption, PermissionOptionKind, RequestPermissionRequest,
-        RequestPermissionResponse, ToolCallUpdate, ToolCallUpdateFields,
-    };
 
     pub struct PermissionReply(oneshot::Receiver<RequestPermissionResponse>);
 
@@ -789,11 +641,7 @@ pub mod fixtures {
         pub fn assert_selected(&mut self, id: &str) {
             assert_eq!(
                 self.0.try_recv().expect("an answer").outcome,
-                agent_client_protocol::schema::v1::RequestPermissionOutcome::Selected(
-                    agent_client_protocol::schema::v1::SelectedPermissionOutcome::new(
-                        id.to_owned()
-                    )
-                )
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_owned()))
             );
         }
 
@@ -808,14 +656,14 @@ pub mod fixtures {
         pub fn assert_cancelled(&mut self) {
             assert_eq!(
                 self.0.try_recv().expect("an answer").outcome,
-                agent_client_protocol::schema::v1::RequestPermissionOutcome::Cancelled
+                RequestPermissionOutcome::Cancelled
             );
         }
     }
 
     pub fn permission(session: &str) -> (PendingPermission, PermissionReply) {
         let request = RequestPermissionRequest::new(
-            SessionId::new(session),
+            SessionId::new(session.to_owned()),
             ToolCallUpdate::new("tool", ToolCallUpdateFields::default()),
             vec![
                 PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),

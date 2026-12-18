@@ -1,16 +1,19 @@
 //! Chat business logic: the agent the window is showing, the model a new
 //! conversation starts on, and the composer draft around it.
 //!
-//! Chat owns no transcript and no session lifecycle. It holds an [`Agent`] and a
-//! copy of its published snapshot, so a view can read the state synchronously,
-//! and it turns agent events into the two things only chat cares about: a cleared
-//! draft and a prompt that has to come back.
+//! Chat owns no transcript and no session lifecycle. It may hold an [`Agent`] and
+//! a copy of its published snapshot; a blank conversation has no agent until its
+//! first prompt is sent, so the window can open without waiting on the backend.
 
 use gpui_kit::*;
 use std::rc::Rc;
 use std::sync::Arc;
+use wings_agent::schema::{
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
+    SessionConfigSelectOptions,
+};
 use wings_agent::{
-    Agent, AgentClient, AgentError, AgentStatus, AgentUpdate, Message, ModelConfig, SessionId,
+    Agent, AgentClient, AgentError, AgentStatus, AgentUpdate, Message, ModelConfig,
     TranscriptChange,
 };
 
@@ -33,13 +36,13 @@ impl EventEmitter<ChatEvent> for Chat {}
 
 pub(crate) struct Chat {
     client: AgentClient,
-    agent: Agent,
+    agent: Option<Agent>,
     /// The model the next conversation starts on when the agent reports no
     /// options of its own: what `model.json` said.
     model: ModelConfig,
     /// The agent's latest published state, kept here so a view reads it
-    /// synchronously.
-    update: Arc<AgentUpdate>,
+    /// synchronously. A blank conversation has none.
+    update: Option<Arc<AgentUpdate>>,
     /// How many rejections this chat has already given back, so the same one is
     /// not restored twice.
     rejections: u64,
@@ -47,42 +50,76 @@ pub(crate) struct Chat {
     load_error: Option<AgentError>,
     /// True while a picked session is on its way; the previous one stays shown.
     loading: bool,
-    _watch: Task<()>,
+    /// True while the first prompt is creating the agent.
+    creating: bool,
+    _watch: Option<Task<()>>,
     _loading: Option<Task<()>>,
 }
 
 impl Chat {
-    pub(crate) fn new(
-        client: AgentClient,
-        agent: Agent,
-        model: ModelConfig,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let update = agent.current();
-        let rejections = update.agent.rejections();
-        let watch = Self::follow_updates(&agent, cx);
+    pub(crate) fn new(client: AgentClient, model: ModelConfig, _cx: &mut Context<Self>) -> Self {
         Self {
             client,
-            agent,
+            agent: None,
             model,
-            update,
-            rejections,
+            update: None,
+            rejections: 0,
             load_error: None,
             loading: false,
-            _watch: watch,
+            creating: false,
+            _watch: None,
             _loading: None,
         }
     }
 
-    /// Accepts the draft and sends it. An agent that will not take it says so
-    /// right away, and the text comes back.
+    /// Accepts the draft and sends it. A blank conversation creates its agent
+    /// asynchronously; an agent that will not take the prompt says so, and the
+    /// text comes back.
     pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> Vec<ChatEffect> {
-        if !self.state().is_ready() || text.trim().is_empty() || self.configuring() {
+        if !matches!(self.state(), AgentStatus::Idle | AgentStatus::Disconnected)
+            || text.trim().is_empty()
+            || self.configuring()
+        {
             return vec![];
         }
-        let agent = self.agent.clone();
+        self.load_error = None;
+        let existing = self.agent.clone();
+        if existing.is_none() {
+            self.creating = true;
+            cx.notify();
+        }
+        let client = self.client.clone();
+        let model = self.next_model();
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
+            let agent = match existing {
+                Some(agent) => agent,
+                None => match client.create_with(model).await {
+                    Ok(agent) => {
+                        let Some(chat) = chat.upgrade() else {
+                            let _ = agent.close().await;
+                            return;
+                        };
+                        let adopted = agent.clone();
+                        chat.update(cx, |chat, cx| {
+                            chat.creating = false;
+                            chat.adopt(adopted, cx);
+                        });
+                        agent
+                    }
+                    Err(error) => {
+                        if let Some(chat) = chat.upgrade() {
+                            chat.update(cx, |chat, cx| {
+                                chat.creating = false;
+                                chat.load_error = Some(error);
+                                cx.emit(ChatEvent::RestoreDraft(text));
+                                cx.notify();
+                            });
+                        }
+                        return;
+                    }
+                },
+            };
             if agent.submit(text.clone()).await.is_err()
                 && let Some(chat) = chat.upgrade()
             {
@@ -96,7 +133,9 @@ impl Chat {
     /// Stops the running turn. The agent drops the permission requests that
     /// belong to its session, so Escape and the composer's Stop agree.
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        let agent = self.agent.clone();
+        let Some(agent) = self.agent.clone() else {
+            return;
+        };
         cx.spawn(async move |_, _| {
             let _ = agent.cancel().await;
         })
@@ -104,81 +143,52 @@ impl Chat {
         cx.notify();
     }
 
-    /// A new conversation on the model the agent is set to.
+    /// A new blank conversation on the model the agent is set to.
     pub(crate) fn new_conversation(&mut self, cx: &mut Context<Self>) {
-        if !self.state().is_ready() {
+        if matches!(
+            self.state(),
+            AgentStatus::Executing | AgentStatus::Cancelling
+        ) {
             return;
         }
-        let client = self.client.clone();
-        let model = self.next_model();
-        let chat = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            let Ok(agent) = client.create_with(model).await else {
-                return;
-            };
-            if let Some(chat) = chat.upgrade() {
-                chat.update(cx, |chat, cx| chat.adopt(agent, cx));
-            }
-        })
-        .detach();
+        self.model = self.next_model();
+        self.agent = None;
+        self.update = None;
+        self.rejections = 0;
+        self.load_error = None;
+        self.loading = false;
+        self.creating = false;
+        self._watch = None;
+        self._loading = None;
+        cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
         cx.notify();
     }
 
     /// Shows a stored session. It keeps the model and directory Goose saved with
     /// it, and replaces what is shown only once its history is there.
     pub(crate) fn load_conversation(&mut self, session: String, cx: &mut Context<Self>) {
-        if !self.state().is_ready() {
+        if self.state() != AgentStatus::Idle {
             return;
         }
         self.loading = true;
         let client = self.client.clone();
         let chat = cx.weak_entity();
         self._loading = Some(cx.spawn(async move |_, cx| {
-            // The load happens on the agent runtime, and the wait for it on a
-            // background task, so no channel wakes this window from another thread.
             let opened = cx
                 .background_spawn(async move { client.open(session).await })
-                .await;
-            let agent = match opened {
-                Ok(agent) => agent,
-                Err(error) => {
-                    let _ = chat.update(cx, |chat, cx| {
-                        chat.loading = false;
-                        chat.load_error = Some(error);
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            let (agent, loaded) = cx
-                .background_spawn(async move {
-                    let mut watch = agent.watch();
-                    while !watch.borrow().agent.status().is_ready() {
-                        if watch.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                    let loaded = watch.borrow().agent.status() == AgentStatus::Idle;
-                    (agent, loaded)
-                })
                 .await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
                     chat.loading = false;
-                    // Only a session that arrived replaces what is shown: a failed
-                    // load leaves the previous conversation alone, with its error.
-                    if loaded {
-                        chat.load_error = None;
-                        chat.adopt(agent, cx);
-                    } else {
-                        chat.load_error = Some(AgentError::new(
-                            agent
-                                .snapshot()
-                                .error()
-                                .map(|error| error.message().to_owned())
-                                .unwrap_or_else(|| "the session could not be loaded".to_owned()),
-                        ));
-                        cx.notify();
+                    match opened {
+                        Ok(agent) => {
+                            chat.load_error = None;
+                            chat.adopt(agent, cx);
+                        }
+                        Err(error) => {
+                            chat.load_error = Some(error);
+                            cx.notify();
+                        }
                     }
                 });
             }
@@ -188,7 +198,11 @@ impl Chat {
 
     /// Model, thinking effort and whatever else the agent offers for this session.
     pub(crate) fn config_options(&self) -> Rc<Vec<ConfigOption>> {
-        Rc::new(options(&self.update.agent.config_options()))
+        Rc::new(
+            self.update
+                .as_ref()
+                .map_or_else(Vec::new, |update| options(&update.agent.config_options())),
+        )
     }
 
     pub(crate) fn set_config_choice(
@@ -202,11 +216,28 @@ impl Chat {
         if self.state() != AgentStatus::Idle {
             return;
         }
+        let Some(agent) = self.agent.clone() else {
+            return;
+        };
         // What the next conversation starts on follows the agent once it confirms
         // the choice, not before: the snapshot is the only source of truth.
-        let agent = self.agent.clone();
+        let option = self.update.as_ref().and_then(|update| {
+            update
+                .agent
+                .config_options()
+                .iter()
+                .find(|option| option.id.to_string() == config_id)
+                .cloned()
+        });
+        let value = match option.as_ref().map(|option| &option.kind) {
+            Some(SessionConfigKind::Boolean(_)) => {
+                SessionConfigOptionValue::boolean(value == "true")
+            }
+            _ => SessionConfigOptionValue::value_id(value),
+        };
+        let id = SessionConfigId::new(config_id);
         cx.spawn(async move |_, _| {
-            let _ = agent.set_config_choice(config_id, value).await;
+            let _ = agent.set_config_option(id, value).await;
         })
         .detach();
         cx.notify();
@@ -215,40 +246,53 @@ impl Chat {
     /// The transcript as the agent published it. Shared, so a screen that only
     /// reads it costs nothing; there is no copy per frame.
     pub(crate) fn messages(&self) -> Arc<Vec<Message>> {
-        self.update.messages()
+        self.update
+            .as_ref()
+            .map(|update| update.messages())
+            .unwrap_or_default()
     }
 
-    pub(crate) fn agent(&self) -> Agent {
+    pub(crate) fn agent(&self) -> Option<Agent> {
         self.agent.clone()
     }
 
     pub(crate) fn state(&self) -> AgentStatus {
-        if self.loading {
+        if self.loading || self.creating {
             return AgentStatus::Loading;
         }
-        self.update.agent.status()
+        self.update
+            .as_ref()
+            .map_or(AgentStatus::Idle, |update| update.agent.status())
     }
 
-    pub(crate) fn id(&self) -> Option<SessionId> {
-        self.update.agent.session_id().cloned()
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> Option<wings_agent::schema::SessionId> {
+        self.agent.as_ref().map(|agent| agent.session_id().clone())
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
-        self.load_error
-            .clone()
-            .or_else(|| self.update.agent.error().cloned())
+        self.load_error.clone().or_else(|| {
+            self.update
+                .as_ref()
+                .and_then(|update| update.agent.error().cloned())
+        })
     }
 
     /// True while a config change is on its way to the agent.
     pub(crate) fn configuring(&self) -> bool {
-        self.update.agent.is_configuring()
+        self.update
+            .as_ref()
+            .is_some_and(|update| update.agent.is_configuring())
     }
 
     /// What a conversation created now would run on: the agent's confirmed
     /// choices when it reports them, otherwise the model Wings started with.
     fn next_model(&self) -> ModelConfig {
         let choice = |id: &str| {
-            current(&self.update.agent.config_options(), id).filter(|current| !current.is_empty())
+            self.update
+                .as_ref()
+                .and_then(|update| current(&update.agent.config_options(), id))
+                .filter(|current| !current.is_empty())
         };
         ModelConfig {
             provider_id: choice("provider").unwrap_or_else(|| self.model.provider_id.clone()),
@@ -259,10 +303,11 @@ impl Chat {
     }
 
     fn adopt(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        self.update = agent.current();
-        self.rejections = self.update.agent.rejections();
-        self._watch = Self::follow_updates(&agent, cx);
-        self.agent = agent;
+        let update = agent.current();
+        self.rejections = update.agent.rejections();
+        self.update = Some(update);
+        self._watch = Some(Self::follow_updates(&agent, cx));
+        self.agent = Some(agent);
         // The new agent's transcript replaces the old one wholesale; nothing of
         // the previous conversation can be applied to it.
         cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
@@ -289,9 +334,12 @@ impl Chat {
                     return;
                 };
                 chat.update(cx, |chat, cx| {
-                    let contiguous = update.follows(chat.update.revision);
-                    let transcript_changed =
-                        !Arc::ptr_eq(&chat.update.transcript, &update.transcript);
+                    let previous = chat.update.as_ref().map_or(0, |update| update.revision);
+                    let contiguous = update.follows(previous);
+                    let transcript_changed = chat
+                        .update
+                        .as_ref()
+                        .is_none_or(|old| !Arc::ptr_eq(&old.transcript, &update.transcript));
                     let restored = update.agent.rejections() > chat.rejections;
                     let changes = if !transcript_changed {
                         Vec::new()
@@ -300,15 +348,23 @@ impl Chat {
                     } else {
                         vec![TranscriptChange::Reset]
                     };
-                    chat.update = update;
+                    chat.update = Some(update);
                     for change in changes {
                         cx.emit(ChatEvent::Transcript(change));
                     }
                     cx.notify();
                     // A prompt that never left comes back to the composer. The
                     // snapshot carries it even if a revision was skipped.
-                    if restored && let Some(rejection) = chat.update.agent.rejection() {
-                        chat.rejections = chat.update.agent.rejections();
+                    if restored
+                        && let Some(rejection) = chat
+                            .update
+                            .as_ref()
+                            .and_then(|update| update.agent.rejection())
+                    {
+                        chat.rejections = chat
+                            .update
+                            .as_ref()
+                            .map_or(chat.rejections, |update| update.agent.rejections());
                         cx.emit(ChatEvent::RestoreDraft(rejection.submission.input_text()));
                     }
                 });
@@ -328,24 +384,55 @@ pub(crate) struct ConfigOption {
     pub(crate) choices: Vec<(String, String)>,
 }
 
-/// Boolean options become two choices, so the composer needs one kind of control
-/// rather than one per ACP shape.
-fn options(config_options: &[wings_agent::ConfigOption]) -> Vec<ConfigOption> {
+fn options(config_options: &[SessionConfigOption]) -> Vec<ConfigOption> {
     config_options
         .iter()
-        .map(|option| ConfigOption {
-            id: option.id.clone(),
-            name: option.name.clone(),
-            current: option.current_value().unwrap_or_default(),
-            choices: option.choices(),
+        .map(|option| {
+            let (current, choices) = match &option.kind {
+                SessionConfigKind::Select(select) => {
+                    let values = match &select.options {
+                        SessionConfigSelectOptions::Ungrouped(options) => options.clone(),
+                        SessionConfigSelectOptions::Grouped(groups) => groups
+                            .iter()
+                            .flat_map(|group| group.options.iter().cloned())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    (
+                        select.current_value.to_string(),
+                        values
+                            .into_iter()
+                            .map(|value| (value.value.to_string(), value.name))
+                            .collect(),
+                    )
+                }
+                SessionConfigKind::Boolean(boolean) => (
+                    boolean.current_value.to_string(),
+                    vec![
+                        ("true".to_owned(), "On".to_owned()),
+                        ("false".to_owned(), "Off".to_owned()),
+                    ],
+                ),
+                _ => (String::new(), Vec::new()),
+            };
+            ConfigOption {
+                id: option.id.to_string(),
+                name: option.name.clone(),
+                current,
+                choices,
+            }
         })
         .collect()
 }
 
 /// The value an option is currently set to, by option id.
-fn current(config_options: &[wings_agent::ConfigOption], id: &str) -> Option<String> {
+fn current(config_options: &[SessionConfigOption], id: &str) -> Option<String> {
     config_options
         .iter()
-        .find(|option| option.id == id)
-        .and_then(|option| option.current_value())
+        .find(|option| option.id.to_string() == id)
+        .and_then(|option| match &option.kind {
+            SessionConfigKind::Select(select) => Some(select.current_value.to_string()),
+            SessionConfigKind::Boolean(boolean) => Some(boolean.current_value.to_string()),
+            _ => None,
+        })
 }

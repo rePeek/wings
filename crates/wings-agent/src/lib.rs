@@ -1,32 +1,26 @@
 mod acp;
 mod agent;
 mod client;
-mod content;
 mod model;
 mod options;
 mod permission;
-mod session;
 mod submission;
 mod transcript;
 mod update;
 
+pub use agent_client_protocol::schema::v1 as schema;
+
 pub use agent::{
-    Agent, AgentError, AgentId, AgentSnapshot, AgentStatus, StopReason, SubmissionRejection, Turn,
-    TurnId, TurnOutcome, TurnResult,
+    Agent, AgentError, AgentSnapshot, AgentStatus, SubmissionRejection, TurnId, TurnOutcome,
+    TurnResult,
 };
 pub use client::{AgentClient, Launch};
-pub use content::{Audio, Content, Image, Resource, ResourceKind, ResourceLink};
 pub use model::ModelConfig;
-pub use options::{AgentOptions, McpServerConfig};
+pub use options::AgentOptions;
 pub use permission::{PermissionId, PermissionView};
-pub use session::{
-    Capabilities, Command, ConfigChoice, ConfigOption, ConfigOptionKind, PromptCapabilities,
-    SessionCapabilities, SessionId, SessionInfo, SessionPage, SessionQuery,
-};
 pub use submission::Submission;
 pub use transcript::{
-    Message, MessageContent, MessageId, Role, ToolCall, ToolCallStatus, ToolKind, TranscriptChange,
-    TranscriptSnapshot,
+    Message, MessageContent, MessageId, Role, TranscriptChange, TranscriptSnapshot,
 };
 pub use update::{AgentChanges, AgentUpdate};
 

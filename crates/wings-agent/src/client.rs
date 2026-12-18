@@ -1,22 +1,14 @@
 use crate::acp::Connection;
 use crate::agent::{
-    Agent, AgentEntry, AgentError, AgentId, AgentStatus, Request, Transition, TurnId, TurnReceipt,
+    Agent, AgentError, AgentStatus, Request, SessionEntry, SessionState, Transition, TurnId,
     TurnResult,
 };
-#[cfg(test)]
-use crate::model::ModelConfig;
-use crate::options::{AgentOptions, McpServerConfig};
+use crate::options::AgentOptions;
 use crate::permission::{PermissionId, PermissionQueue};
-use crate::session::{Capabilities, SessionPage, SessionQuery};
 use crate::submission::Submission;
 use crate::transcript::Transcript;
 use agent_client_protocol::Error;
-use agent_client_protocol::schema::v1::{
-    AvailableCommand, CancelNotification, CloseSessionRequest, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-};
+use agent_client_protocol::schema::v1::*;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -24,13 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::oneshot;
+
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
     pub goose_root: Option<PathBuf>,
     pub working_dir: Option<PathBuf>,
 }
-
-type SessionPageReply = oneshot::Sender<Result<SessionPage, AgentError>>;
 
 pub(crate) enum ClientCommand {
     Create {
@@ -42,43 +33,45 @@ pub(crate) enum ClientCommand {
         reply: oneshot::Sender<Result<Agent, AgentError>>,
     },
     CloseSession {
-        agent: AgentId,
+        session_id: SessionId,
+        generation: u64,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
     Capabilities {
-        reply: oneshot::Sender<Result<Capabilities, AgentError>>,
+        reply: oneshot::Sender<Result<AgentCapabilities, AgentError>>,
     },
     Submit {
-        agent: AgentId,
+        session_id: SessionId,
+        generation: u64,
         submission: Submission,
-        reply: oneshot::Sender<Result<TurnReceipt, AgentError>>,
+        reply: oneshot::Sender<Result<TurnResult, AgentError>>,
     },
     Cancel {
-        agent: AgentId,
+        session_id: SessionId,
+        generation: u64,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
-    SetConfigChoice {
-        agent: AgentId,
-        config_id: String,
-        value: String,
+    SetConfigOption {
+        session_id: SessionId,
+        generation: u64,
+        id: SessionConfigId,
+        value: SessionConfigOptionValue,
         reply: oneshot::Sender<Result<(), AgentError>>,
-    },
-    ShowError {
-        agent: AgentId,
-        message: String,
-    },
-    ListSessionsPage {
-        request: SessionQuery,
-        reply: SessionPageReply,
     },
     ResolvePermission {
-        agent: AgentId,
+        session_id: SessionId,
+        generation: u64,
         id: PermissionId,
         selection: Option<String>,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
+    ListSessions {
+        request: ListSessionsRequest,
+        reply: oneshot::Sender<Result<ListSessionsResponse, AgentError>>,
+    },
     Release {
-        agent: AgentId,
+        session_id: SessionId,
+        generation: u64,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -86,15 +79,6 @@ pub(crate) enum ClientCommand {
     #[cfg(any(test, feature = "testing"))]
     TestNotice {
         mail: Mail,
-        reply: oneshot::Sender<()>,
-    },
-    #[cfg(test)]
-    FailNextPromptCallback {
-        queued_mail: Mail,
-        reply: oneshot::Sender<()>,
-    },
-    #[cfg(test)]
-    FailNextConfigCallback {
         reply: oneshot::Sender<()>,
     },
 }
@@ -150,7 +134,6 @@ impl AgentClient {
 
         let (commands, mailbox) = async_channel::unbounded();
         let queue = PermissionQueue::new();
-
         let goose_root = launch.goose_root.clone();
         let connect: Connect = Arc::new(move |mail| {
             let goose_root = goose_root.clone();
@@ -161,21 +144,18 @@ impl AgentClient {
             working_dir,
             commands: commands.clone(),
             queue,
-            agents: HashMap::new(),
             sessions: HashMap::new(),
+            pending_creates: HashMap::new(),
+            early_updates: HashMap::new(),
             loading: HashMap::new(),
-            creating: 0,
-            early_commands: HashMap::new(),
+            close_waiters: HashMap::new(),
             dirs: HashMap::new(),
             connection: None,
             isolated_connection: None,
-            #[cfg(test)]
-            prompt_callback_fault_mail: None,
-            #[cfg(test)]
-            fail_next_config_callback: false,
             mail: None,
             inbox: None,
-            next_agent: 0,
+            next_generation: 0,
+            next_create: 0,
         };
 
         let (closed_tx, closed) = async_channel::bounded(1);
@@ -185,7 +165,6 @@ impl AgentClient {
             runtime: handle.clone(),
             thread: Mutex::new(None),
         });
-
         let thread = std::thread::Builder::new()
             .name("wings-agent".into())
             .spawn(move || {
@@ -195,7 +174,6 @@ impl AgentClient {
             })
             .map_err(AgentError::from_any)?;
         *inner.thread.lock().expect("client thread") = Some(thread);
-
         Ok(Self { inner })
     }
 
@@ -242,11 +220,11 @@ impl AgentClient {
         submission: impl Into<Submission>,
     ) -> Result<TurnResult, AgentError> {
         let agent = self.create().await?;
-        agent.submit(submission).await?.result().await
+        agent.submit(submission).await
     }
 
-    pub async fn open(&self, session: impl Into<String>) -> Result<Agent, AgentError> {
-        let session = SessionId::new(session.into());
+    pub async fn open(&self, session: impl Into<SessionId>) -> Result<Agent, AgentError> {
+        let session = session.into();
         ask(&self.inner.commands, move |reply| ClientCommand::Open {
             session,
             reply,
@@ -254,22 +232,22 @@ impl AgentClient {
         .await
     }
 
-    pub async fn list_sessions_page(
+    pub async fn list_sessions(
         &self,
-        request: SessionQuery,
-    ) -> Result<SessionPage, AgentError> {
+        request: ListSessionsRequest,
+    ) -> Result<ListSessionsResponse, AgentError> {
         if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
             return Err(AgentError::new(
                 "the session listing directory must be absolute",
             ));
         }
         ask(&self.inner.commands, move |reply| {
-            ClientCommand::ListSessionsPage { request, reply }
+            ClientCommand::ListSessions { request, reply }
         })
         .await
     }
 
-    pub async fn capabilities(&self) -> Result<Capabilities, AgentError> {
+    pub async fn capabilities(&self) -> Result<AgentCapabilities, AgentError> {
         ask(&self.inner.commands, |reply| ClientCommand::Capabilities {
             reply,
         })
@@ -312,56 +290,80 @@ pub(crate) enum Mail {
 
 pub(crate) enum Outcome {
     Created {
-        agent: AgentId,
+        token: u64,
         result: Result<NewSessionResponse, Error>,
     },
     Loaded {
-        agent: AgentId,
         session: SessionId,
+        generation: u64,
         result: Result<LoadSessionResponse, Error>,
     },
     TurnFinished {
         session: SessionId,
+        generation: u64,
         turn: TurnId,
         result: Result<PromptResponse, Error>,
     },
     Options {
         session: SessionId,
+        generation: u64,
         result: Result<SetSessionConfigOptionResponse, Error>,
+    },
+    Closed {
+        session: SessionId,
+        generation: u64,
+        result: Result<CloseSessionResponse, Error>,
     },
     Listed {
         result: Result<ListSessionsResponse, Error>,
-        reply: SessionPageReply,
+        reply: oneshot::Sender<Result<ListSessionsResponse, AgentError>>,
     },
 }
 
+struct PendingCreate {
+    options: AgentOptions,
+    reply: oneshot::Sender<Result<Agent, AgentError>>,
+}
+
 struct Loading {
-    agent: Option<AgentId>,
-    waiting: Option<AgentId>,
+    generation: u64,
     transcript: Transcript,
     available_commands: Vec<AvailableCommand>,
+    waiters: Vec<oneshot::Sender<Result<Agent, AgentError>>>,
+    seed: Option<Agent>,
 }
+
+impl Loading {
+    fn new(generation: u64, seed: Option<Agent>) -> Self {
+        Self {
+            generation,
+            transcript: Transcript::new(),
+            available_commands: Vec::new(),
+            waiters: Vec::new(),
+            seed,
+        }
+    }
+}
+
+type CloseWaiters = HashMap<(SessionId, u64), Vec<oneshot::Sender<Result<(), AgentError>>>>;
 
 pub(crate) struct AgentRuntime {
     connect: Connect,
     working_dir: PathBuf,
     commands: async_channel::Sender<ClientCommand>,
     queue: PermissionQueue,
-    agents: HashMap<AgentId, AgentEntry>,
-    sessions: HashMap<SessionId, AgentId>,
+    sessions: HashMap<SessionId, SessionEntry>,
+    pending_creates: HashMap<u64, PendingCreate>,
+    early_updates: HashMap<SessionId, Vec<SessionUpdate>>,
     loading: HashMap<SessionId, Loading>,
-    creating: usize,
-    early_commands: HashMap<SessionId, Vec<AvailableCommand>>,
+    close_waiters: CloseWaiters,
     dirs: HashMap<SessionId, PathBuf>,
     connection: Option<Connection>,
     isolated_connection: Option<Connection>,
-    #[cfg(test)]
-    prompt_callback_fault_mail: Option<Mail>,
-    #[cfg(test)]
-    fail_next_config_callback: bool,
     mail: Option<async_channel::Sender<Mail>>,
     inbox: Option<async_channel::Receiver<Mail>>,
-    next_agent: u64,
+    next_generation: u64,
+    next_create: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +417,6 @@ impl AgentRuntime {
                 }
             }
         }
-
         self.shutdown().await;
     }
 
@@ -433,101 +434,67 @@ impl AgentRuntime {
                 return ControlFlow::Break(());
             }
             ClientCommand::Create { options, reply } => {
-                let id = self.next_agent();
-                let options = options.resolved(&self.working_dir);
-                let (mut entry, handle) = AgentEntry::new(id, options, self.commands.clone());
-                if let Some(connection) = &self.connection {
-                    entry
-                        .state
-                        .set_capabilities(Some(connection.capabilities()));
-                    entry.publish(Transition::default().state_changed());
-                }
-                self.agents.insert(id, entry);
-                let _ = reply.send(Ok(handle));
+                self.create_session(options, reply).await;
             }
-            ClientCommand::Release { agent } => self.release(agent),
-            ClientCommand::CloseSession { agent, reply } => {
-                let _ = reply.send(self.unbind_session(agent));
+            ClientCommand::Open { session, reply } => {
+                self.open_session(session, reply).await;
             }
-            ClientCommand::Capabilities { reply } => {
-                let result = self.connected().await.map(|()| {
-                    Capabilities::from_acp(
-                        &self.connection.as_ref().expect("connected").capabilities(),
-                    )
-                });
-                let _ = reply.send(result);
-            }
-            ClientCommand::ShowError { agent, message } => {
-                if let Some(entry) = self.agents.get_mut(&agent) {
-                    let transition = entry.state.show_error(message);
-                    entry.publish(transition);
-                }
-            }
-            ClientCommand::ResolvePermission {
-                agent,
-                id,
-                selection,
+            ClientCommand::CloseSession {
+                session_id,
+                generation,
                 reply,
-            } => {
-                let session = self
-                    .agents
-                    .get(&agent)
-                    .and_then(|entry| entry.state.session_id().cloned());
-                let result = if let Some(session) = session {
-                    self.queue
-                        .resolve_for_session(&session, id, selection)
-                        .then_some(())
-                        .ok_or_else(|| {
-                            AgentError::new("the permission request is not active for this session")
-                        })
-                } else {
-                    Err(AgentError::new("the agent has no session"))
-                };
-                self.sync_permissions();
+            } => self.close_session_command(session_id, generation, reply),
+            ClientCommand::Capabilities { reply } => {
+                let result = self
+                    .connected()
+                    .await
+                    .map(|()| self.connection.as_ref().expect("connected").capabilities())
+                    .map(|caps| (*caps).clone());
                 let _ = reply.send(result);
             }
-            ClientCommand::ListSessionsPage { request, reply } => {
-                self.request_session_page(request, reply).await;
-            }
-            ClientCommand::Open { session, reply } => match self.connected().await {
-                Ok(()) => {
-                    let agent = self.open(session);
-                    let _ = reply.send(agent);
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            },
             ClientCommand::Submit {
-                agent,
+                session_id,
+                generation,
                 submission,
                 reply,
             } => {
-                self.submit_turn(agent, submission, reply).await;
+                self.submit_turn(session_id, generation, submission, reply)
+                    .await
             }
-            ClientCommand::Cancel { agent, reply } => {
-                let Some(entry) = self.agents.get_mut(&agent) else {
+            ClientCommand::Cancel {
+                session_id,
+                generation,
+                reply,
+            } => {
+                let Some(entry) = self.sessions.get_mut(&session_id) else {
                     let _ = reply.send(Err(AgentError::new("the agent is gone")));
                     return ControlFlow::Continue(());
                 };
-                let session = entry.state.session_id().cloned();
+                if entry.generation() != generation {
+                    let _ = reply.send(Err(AgentError::new("the session was replaced")));
+                    return ControlFlow::Continue(());
+                }
                 match entry.state.cancel() {
                     Ok(transition) => {
-                        if let Some(session) = session {
-                            self.queue.cancel_for_session(&session);
-                        }
+                        self.queue.cancel_for_session(&session_id);
                         self.sync_permissions();
                         let _ = reply.send(Ok(()));
-                        self.apply_transition(agent, transition, FollowUps::Dispatch);
+                        self.apply_transition(
+                            &session_id,
+                            generation,
+                            transition,
+                            FollowUps::Dispatch,
+                        );
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
                     }
                 }
             }
-            ClientCommand::SetConfigChoice {
-                agent,
-                config_id,
+            ClientCommand::SetConfigOption {
+                session_id,
+                generation,
+                id,
                 value,
                 reply,
             } => {
@@ -535,216 +502,341 @@ impl AgentRuntime {
                     let _ = reply.send(Err(error));
                     return ControlFlow::Continue(());
                 }
-                let Some(entry) = self.agents.get_mut(&agent) else {
+                let Some(entry) = self.sessions.get_mut(&session_id) else {
                     let _ = reply.send(Err(AgentError::new("the agent is gone")));
                     return ControlFlow::Continue(());
                 };
-                match entry.state.set_config_choice(config_id, value) {
+                if entry.generation() != generation {
+                    let _ = reply.send(Err(AgentError::new("the session was replaced")));
+                    return ControlFlow::Continue(());
+                }
+                match entry.state.set_config_option(id, value) {
                     Ok(transition) => {
                         let _ = reply.send(Ok(()));
-                        self.apply_transition(agent, transition, FollowUps::Dispatch);
+                        self.apply_transition(
+                            &session_id,
+                            generation,
+                            transition,
+                            FollowUps::Dispatch,
+                        );
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
                     }
                 }
             }
+            ClientCommand::ResolvePermission {
+                session_id,
+                generation,
+                id,
+                selection,
+                reply,
+            } => {
+                let valid = self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|entry| entry.generation() == generation);
+                let result = if !valid {
+                    Err(AgentError::new("the agent is gone"))
+                } else {
+                    self.queue
+                        .resolve_for_session(&session_id, id, selection)
+                        .then_some(())
+                        .ok_or_else(|| {
+                            AgentError::new("the permission request is not active for this session")
+                        })
+                };
+                self.sync_permissions();
+                let _ = reply.send(result);
+            }
+            ClientCommand::ListSessions { request, reply } => {
+                self.list_sessions(request, reply).await;
+            }
+            ClientCommand::Release {
+                session_id,
+                generation,
+            } => self.release(&session_id, generation),
             #[cfg(any(test, feature = "testing"))]
             ClientCommand::TestNotice { mail: item, reply } => {
                 self.on_mail(item, FollowUps::Dispatch);
-                let _ = reply.send(());
-            }
-            #[cfg(test)]
-            ClientCommand::FailNextPromptCallback { queued_mail, reply } => {
-                self.prompt_callback_fault_mail = Some(queued_mail);
-                let _ = reply.send(());
-            }
-            #[cfg(test)]
-            ClientCommand::FailNextConfigCallback { reply } => {
-                self.fail_next_config_callback = true;
                 let _ = reply.send(());
             }
         }
         ControlFlow::Continue(())
     }
 
-    async fn submit_turn(
+    async fn create_session(
         &mut self,
-        agent: AgentId,
-        submission: Submission,
-        reply: oneshot::Sender<Result<TurnReceipt, AgentError>>,
+        options: AgentOptions,
+        reply: oneshot::Sender<Result<Agent, AgentError>>,
     ) {
         if let Err(error) = self.connected().await {
             let _ = reply.send(Err(error));
             return;
         }
-        let Some(entry) = self.agents.get_mut(&agent) else {
-            let _ = reply.send(Err(AgentError::new("the agent is gone")));
+        let options = options.resolved(&self.working_dir);
+        let token = self.next_create;
+        self.next_create += 1;
+        let live = self.connection.as_ref().expect("connected");
+        let mail = self.mail.clone().expect("connected mailbox");
+        let request = NewSessionRequest::new(options.working_dir.clone().unwrap_or_default())
+            .mcp_servers(options.mcp_servers.clone());
+        let sent = live.to().send_request(request);
+        let registered = Self::register_response_callback(Some(sent), mail, move |result| {
+            Outcome::Created { token, result }
+        });
+        if let Err(error) = registered {
+            let _ = reply.send(Err(error));
             return;
-        };
-        match entry.state.submit(submission) {
-            Ok((receipt, transition)) => {
-                let _ = reply.send(Ok(receipt));
-                self.apply_transition(agent, transition, FollowUps::Dispatch);
-            }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-            }
         }
+        self.pending_creates
+            .insert(token, PendingCreate { options, reply });
     }
 
-    async fn request_session_page(&mut self, request: SessionQuery, reply: SessionPageReply) {
+    async fn open_session(
+        &mut self,
+        session: SessionId,
+        reply: oneshot::Sender<Result<Agent, AgentError>>,
+    ) {
         if let Err(error) = self.connected().await {
             let _ = reply.send(Err(error));
             return;
         }
-        let _ = self.register_session_listing(request.to_acp(), reply);
-    }
-
-    fn register_session_listing(
-        &self,
-        request: ListSessionsRequest,
-        reply: SessionPageReply,
-    ) -> Result<(), AgentError> {
-        let live = self.connection.as_ref().expect("connected");
-        let mail = self.mail.clone().expect("connected mailbox");
-        if !live.supports_list() {
-            let _ = reply.send(Err(AgentError::new(
-                "the backend does not advertise session listing",
-            )));
-            return Ok(());
-        }
-        let sent = live.to().send_request(request);
-        Self::register_response_callback(Some(sent), mail, |result| Outcome::Listed {
-            result,
-            reply,
-        })
-    }
-
-    async fn connected(&mut self) -> Result<(), AgentError> {
-        if self.connection.is_some() {
-            return Ok(());
-        }
-        let (mail, inbox) = async_channel::unbounded::<Mail>();
-        match (self.connect)(mail.clone()).await {
-            Ok(connection) => {
-                let capabilities = connection.capabilities();
-                for entry in self.agents.values_mut() {
-                    entry.state.set_capabilities(Some(capabilities.clone()));
-                    entry.publish(Transition::default().state_changed());
+        if let Some(entry) = self.sessions.get(&session) {
+            let status = entry.state.status();
+            if entry.is_alive() && status != AgentStatus::Closed {
+                let generation = entry.generation();
+                if let Some(loading) = self.loading.get_mut(&session) {
+                    loading.waiters.push(reply);
+                    return;
                 }
-                self.connection = Some(connection);
-                self.mail = Some(mail);
-                self.inbox = Some(inbox);
-                Ok(())
-            }
-            Err(error) => {
-                let error = AgentError::new(error);
-                self.finalize_connection_end(ConnectionEnd::InitializationFailed(error.clone()));
-                Err(error)
-            }
-        }
-    }
-
-    fn open(&mut self, session: SessionId) -> Result<Agent, AgentError> {
-        if let Some(agent) = self.sessions.get(&session).copied() {
-            if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) => entry.state.resume(),
-                    None => Transition::default(),
-                };
-                self.apply_transition(agent, transition, FollowUps::Dispatch);
-                return Ok(handle);
-            }
-            self.release(agent);
-        }
-        if let Some(loading) = self.loading.get(&session) {
-            for agent in [loading.waiting, loading.agent].into_iter().flatten() {
-                if let Some(handle) = self.agents.get(&agent).and_then(AgentEntry::handle) {
-                    return Ok(handle);
+                if status == AgentStatus::Disconnected {
+                    let mut loading = Loading::new(generation, None);
+                    loading.waiters.push(reply);
+                    self.loading.insert(session.clone(), loading);
+                    let transition = self
+                        .sessions
+                        .get_mut(&session)
+                        .expect("session exists")
+                        .state
+                        .resume();
+                    self.apply_transition(&session, generation, transition, FollowUps::Dispatch);
+                    return;
                 }
+                if status == AgentStatus::Loading {
+                    let mut loading = Loading::new(generation, None);
+                    loading.waiters.push(reply);
+                    self.loading.insert(session.clone(), loading);
+                    return;
+                }
+                let handle = entry.handle();
+                let _ = reply.send(
+                    handle
+                        .map(Ok)
+                        .unwrap_or_else(|| Err(AgentError::new("the agent is gone"))),
+                );
+                return;
             }
+            self.remove_session(&session, true);
         }
-        let id = self.next_agent();
-        let working_dir = self
+
+        let dir = self
             .dirs
             .get(&session)
             .cloned()
             .unwrap_or_else(|| self.working_dir.clone());
-        let (mut entry, handle) = AgentEntry::loading(
-            id,
-            AgentOptions {
-                working_dir: Some(working_dir),
-                ..AgentOptions::default()
-            },
-            self.commands.clone(),
-        );
-        entry.state.set_session_id(session.clone());
-        entry
-            .state
-            .set_capabilities(self.connection.as_ref().map(Connection::capabilities));
-        entry.publish(Transition::default().state_changed());
-        self.agents.insert(id, entry);
-        if let Some(loading) = self.loading.get_mut(&session) {
-            loading.waiting = Some(id);
-            return Ok(handle);
+        let options = AgentOptions {
+            working_dir: Some(dir),
+            ..AgentOptions::default()
         }
-        self.loading.insert(
-            session.clone(),
-            Loading {
-                agent: Some(id),
-                waiting: None,
-                transcript: Transcript::new(),
-                available_commands: Vec::new(),
-            },
-        );
-        let transition = Transition::default().request(Request::LoadSession { session });
-        self.apply_transition(id, transition, FollowUps::Dispatch);
-        Ok(handle)
+        .resolved(&self.working_dir);
+        let mut state = SessionState::loading(session.clone(), options);
+        state.set_capabilities(self.connection.as_ref().map(Connection::capabilities));
+        let generation = self.new_generation();
+        let (entry, handle) = SessionEntry::new(state, generation, self.commands.clone());
+        self.sessions.insert(session.clone(), entry);
+        let mut loading = Loading::new(generation, Some(handle));
+        loading.waiters.push(reply);
+        self.loading.insert(session.clone(), loading);
+        let transition = Transition::default().request(Request::LoadSession {
+            session: session.clone(),
+        });
+        self.apply_transition(&session, generation, transition, FollowUps::Dispatch);
     }
 
-    fn release(&mut self, agent: AgentId) {
-        let Some(entry) = self.agents.remove(&agent) else {
+    fn close_session_command(
+        &mut self,
+        session: SessionId,
+        generation: u64,
+        reply: oneshot::Sender<Result<(), AgentError>>,
+    ) {
+        let Some(entry) = self.sessions.get_mut(&session) else {
+            let _ = reply.send(Err(AgentError::new("the agent is gone")));
             return;
         };
-        let session = entry.state.session_id().cloned();
-        let Some(session) = session else {
-            return;
-        };
-        if self.sessions.get(&session) != Some(&agent) {
+        if entry.generation() != generation {
+            let _ = reply.send(Err(AgentError::new("the session was replaced")));
             return;
         }
-        self.sessions.remove(&session);
-        self.queue.cancel_for_session(&session);
-        self.sync_permissions();
-        if entry.state.status() != AgentStatus::Loading {
-            self.close_session(session);
-        }
-    }
-
-    fn unbind_session(&mut self, agent: AgentId) -> Result<(), AgentError> {
-        let entry = self
-            .agents
-            .get_mut(&agent)
-            .ok_or_else(|| AgentError::new("the agent is gone"))?;
         let status = entry.state.status();
-        if !status.is_ready() {
-            return Err(AgentError::new(
-                "the agent must be idle before closing its session",
-            ));
+        if status == AgentStatus::Closed {
+            let _ = reply.send(Ok(()));
+            return;
         }
-        let Some(session) = entry.state.session_id().cloned() else {
-            return Ok(());
-        };
-        let transition = entry.state.unbind();
-        entry.publish(transition);
-        if self.sessions.get(&session) == Some(&agent) {
-            self.sessions.remove(&session);
+        if entry.state.pending_close() {
+            self.close_waiters
+                .entry((session, generation))
+                .or_default()
+                .push(reply);
+            return;
+        }
+        if !status.is_ready() {
+            let _ = reply.send(Err(AgentError::new(
+                "the agent must be idle before closing its session",
+            )));
+            return;
+        }
+        if status == AgentStatus::Disconnected
+            || !self
+                .connection
+                .as_ref()
+                .is_some_and(Connection::supports_close)
+        {
+            let transition = self
+                .sessions
+                .get_mut(&session)
+                .expect("session exists")
+                .state
+                .close_local();
+            self.sessions
+                .get(&session)
+                .expect("session exists")
+                .publish(transition);
             self.queue.cancel_for_session(&session);
             self.sync_permissions();
-            self.close_session(session);
+            let _ = reply.send(Ok(()));
+            return;
         }
-        Ok(())
+
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            entry.state.set_pending_close(true);
+            entry.publish(Transition::default().state_changed());
+        }
+        self.close_waiters
+            .entry((session.clone(), generation))
+            .or_default()
+            .push(reply);
+        let live = self.connection.as_ref().expect("connected");
+        let mail = self.mail.clone().expect("connected mailbox");
+        let sent = live
+            .to()
+            .send_request(CloseSessionRequest::new(session.clone()));
+        let callback_session = session.clone();
+        if Self::register_response_callback(Some(sent), mail, move |result| Outcome::Closed {
+            session: callback_session,
+            generation,
+            result,
+        })
+        .is_err()
+        {
+            if let Some(entry) = self.sessions.get_mut(&session) {
+                let transition = entry.state.close_local();
+                entry.publish(transition);
+            }
+            self.queue.cancel_for_session(&session);
+            self.sync_permissions();
+            if let Some(waiters) = self.close_waiters.remove(&(session, generation)) {
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(()));
+                }
+            }
+        }
+    }
+
+    async fn submit_turn(
+        &mut self,
+        session: SessionId,
+        generation: u64,
+        submission: Submission,
+        reply: oneshot::Sender<Result<TurnResult, AgentError>>,
+    ) {
+        if let Err(error) = self.connected().await {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let Some(entry) = self.sessions.get_mut(&session) else {
+            let _ = reply.send(Err(AgentError::new("the agent is gone")));
+            return;
+        };
+        if entry.generation() != generation {
+            let _ = reply.send(Err(AgentError::new("the session was replaced")));
+            return;
+        }
+        match entry.state.submit(submission, reply) {
+            Ok(transition) => {
+                self.apply_transition(&session, generation, transition, FollowUps::Dispatch);
+            }
+            Err(_) => {
+                // SessionState::submit reports validation failures on the supplied reply.
+            }
+        }
+    }
+
+    async fn list_sessions(
+        &mut self,
+        request: ListSessionsRequest,
+        reply: oneshot::Sender<Result<ListSessionsResponse, AgentError>>,
+    ) {
+        if let Err(error) = self.connected().await {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let live = self.connection.as_ref().expect("connected");
+        if !live.supports_list() {
+            let _ = reply.send(Err(AgentError::new(
+                "the backend does not advertise session listing",
+            )));
+            return;
+        }
+        let mail = self.mail.clone().expect("connected mailbox");
+        let sent = live.to().send_request(request);
+        let registered = Self::register_response_callback(Some(sent), mail, move |result| {
+            Outcome::Listed { result, reply }
+        });
+        if let Err(error) = registered {
+            // The reply is moved into the callback; registration failed before it can be used.
+            let _ = error;
+        }
+    }
+
+    fn release(&mut self, session: &SessionId, generation: u64) {
+        let Some(entry) = self.sessions.get(session) else {
+            return;
+        };
+        if entry.generation() != generation || entry.is_alive() {
+            return;
+        }
+        let status = entry.state.status();
+        self.remove_session(
+            session,
+            status != AgentStatus::Closed && status != AgentStatus::Loading,
+        );
+    }
+
+    fn remove_session(&mut self, session: &SessionId, close_backend: bool) {
+        if let Some(loading) = self.loading.remove(session) {
+            for waiter in loading.waiters {
+                let _ = waiter.send(Err(AgentError::new("the session was closed")));
+            }
+            drop(loading.seed);
+        }
+        if let Some(entry) = self.sessions.remove(session) {
+            self.queue.cancel_for_session(session);
+            self.sync_permissions();
+            if close_backend && entry.state.status() != AgentStatus::Closed {
+                self.close_session(session);
+            }
+        }
     }
 
     fn apply_session_update(&mut self, notification: SessionNotification, follow_ups: FollowUps) {
@@ -760,17 +852,15 @@ impl AgentRuntime {
             }
             return;
         }
-        if let Some(agent) = self.sessions.get(&session).copied() {
-            let transition = match self.agents.get_mut(&agent) {
-                Some(entry) => entry.state.apply(notification.update),
-                None => return,
-            };
-            self.apply_transition(agent, transition, follow_ups);
-        } else if self.creating != 0
-            && let SessionUpdate::AvailableCommandsUpdate(update) = notification.update
-        {
-            self.early_commands
-                .insert(session, update.available_commands);
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            let generation = entry.generation();
+            let transition = entry.state.apply(notification.update);
+            self.apply_transition(&session, generation, transition, follow_ups);
+        } else if !self.pending_creates.is_empty() {
+            self.early_updates
+                .entry(session)
+                .or_default()
+                .push(notification.update);
         }
     }
 
@@ -792,11 +882,8 @@ impl AgentRuntime {
     }
 
     fn sync_permissions(&mut self) {
-        for entry in self.agents.values_mut() {
-            let view = entry
-                .state
-                .session_id()
-                .and_then(|session| self.queue.view_for_session(session));
+        for (session, entry) in self.sessions.iter_mut() {
+            let view = self.queue.view_for_session(session);
             if entry.state.snapshot().permission() != view.as_ref() {
                 entry.state.set_permission(view);
                 entry.publish(Transition::default().state_changed());
@@ -806,143 +893,73 @@ impl AgentRuntime {
 
     fn on_outcome(&mut self, outcome: Outcome, follow_ups: FollowUps) {
         match outcome {
-            Outcome::Created { agent, result } => {
-                self.creating -= 1;
-                let commands = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|response| self.early_commands.remove(&response.session_id));
-                if self.creating == 0 {
-                    self.early_commands.clear();
-                }
-                if !self.agents.contains_key(&agent) {
-                    if follow_ups == FollowUps::Dispatch
-                        && let Ok(response) = result
-                    {
-                        self.close_session(response.session_id);
-                    }
-                    return;
-                }
-                match result {
-                    Ok(response) => {
-                        let session = response.session_id;
-                        self.sessions.insert(session.clone(), agent);
-                        let working_dir = self
-                            .agents
-                            .get(&agent)
-                            .map(|entry| entry.state.working_dir().to_path_buf())
-                            .unwrap_or_else(|| self.working_dir.clone());
-                        self.dirs.insert(session.clone(), working_dir);
-                        let transition = self.agents.get_mut(&agent).map(|entry| {
-                            entry
-                                .state
-                                .replace_available_commands(commands.unwrap_or_default());
-                            entry
-                                .state
-                                .bind(session, response.config_options.unwrap_or_default())
-                        });
-                        if let Some(transition) = transition {
-                            self.apply_transition(agent, transition, follow_ups);
-                        }
-                    }
-                    Err(error) => {
-                        let transition = self
-                            .agents
-                            .get_mut(&agent)
-                            .map(|entry| entry.state.abandon(AgentError::from_any(error)));
-                        if let Some(transition) = transition {
-                            self.apply_transition(agent, transition, follow_ups);
-                        }
-                    }
-                }
-            }
+            Outcome::Created { token, result } => self.on_created(token, result, follow_ups),
             Outcome::Loaded {
-                agent,
                 session,
+                generation,
                 result,
-            } => {
-                let owner = self.loading.get(&session).and_then(|loading| loading.agent);
-                if owner != Some(agent) {
-                    return;
-                }
-                let Some(loading) = self.loading.remove(&session) else {
-                    return;
-                };
-                let waiting = loading.waiting;
-                match result {
-                    Ok(response) if self.agents.contains_key(&agent) => {
-                        self.sessions.insert(session.clone(), agent);
-                        let transition = self.agents.get_mut(&agent).map(|entry| {
-                            entry
-                                .state
-                                .replace_available_commands(loading.available_commands);
-                            entry.state.restore(
-                                session.clone(),
-                                loading.transcript,
-                                response.config_options.unwrap_or_default(),
-                            )
-                        });
-                        if let Some(transition) = transition {
-                            self.apply_transition(agent, transition, follow_ups);
-                        }
-                        self.sync_permissions();
-                    }
-                    Ok(_) => {
-                        self.queue.cancel_for_session(&session);
-                        self.sync_permissions();
-                        if waiting.is_some_and(|id| self.agents.contains_key(&id)) {
-                            self.load_for_waiting_agent(session, waiting, follow_ups);
-                        } else if follow_ups == FollowUps::Dispatch {
-                            self.close_session(session);
-                        }
-                    }
-                    Err(error) => {
-                        self.queue.cancel_for_session(&session);
-                        self.sync_permissions();
-                        if self.agents.contains_key(&agent) {
-                            let transition = self
-                                .agents
-                                .get_mut(&agent)
-                                .map(|entry| entry.state.abandon(AgentError::from_any(error)));
-                            if let Some(transition) = transition {
-                                self.apply_transition(agent, transition, follow_ups);
-                            }
-                        }
-                        self.load_for_waiting_agent(session, waiting, follow_ups);
-                    }
-                }
-            }
+            } => self.on_loaded(session, generation, result, follow_ups),
             Outcome::TurnFinished {
                 session,
+                generation,
                 turn,
                 result,
             } => {
-                let Some(agent) = self.sessions.get(&session).copied() else {
+                let Some(entry) = self.sessions.get_mut(&session) else {
                     return;
                 };
+                if entry.generation() != generation {
+                    return;
+                }
                 let interrupted = result
                     .as_ref()
                     .err()
                     .is_some_and(agent_client_protocol::is_incoming_transport_closed);
-                let transition = match self.agents.get_mut(&agent) {
-                    Some(entry) if interrupted => entry.state.interrupt(turn),
-                    Some(entry) => entry.state.finish(turn, result),
-                    None => return,
+                let transition = if interrupted {
+                    entry.state.interrupt(turn)
+                } else {
+                    entry.state.finish(turn, result)
                 };
-                self.apply_transition(agent, transition, follow_ups);
+                self.apply_transition(&session, generation, transition, follow_ups);
             }
-            Outcome::Options { session, result } => {
-                let Some(agent) = self.sessions.get(&session).copied() else {
+            Outcome::Options {
+                session,
+                generation,
+                result,
+            } => {
+                let Some(entry) = self.sessions.get_mut(&session) else {
                     return;
                 };
-                let transition = match (self.agents.get_mut(&agent), result) {
-                    (Some(entry), Ok(response)) => {
-                        entry.state.on_config_response(response.config_options)
-                    }
-                    (Some(entry), Err(error)) => entry.state.on_config_failure(error.to_string()),
-                    (None, _) => return,
+                if entry.generation() != generation {
+                    return;
+                }
+                let transition = match result {
+                    Ok(response) => entry.state.on_config_response(response.config_options),
+                    Err(error) => entry.state.on_config_failure(error.to_string()),
                 };
-                self.apply_transition(agent, transition, follow_ups);
+                self.apply_transition(&session, generation, transition, follow_ups);
+            }
+            Outcome::Closed {
+                session,
+                generation,
+                result,
+            } => {
+                let Some(entry) = self.sessions.get_mut(&session) else {
+                    return;
+                };
+                if entry.generation() != generation {
+                    return;
+                }
+                let transition = entry.state.close_local();
+                entry.publish(transition);
+                self.queue.cancel_for_session(&session);
+                self.sync_permissions();
+                let outcome = result.map(|_| ()).map_err(AgentError::from_any);
+                if let Some(waiters) = self.close_waiters.remove(&(session, generation)) {
+                    for waiter in waiters {
+                        let _ = waiter.send(outcome.clone());
+                    }
+                }
             }
             Outcome::Listed { result, reply } => {
                 if let Ok(response) = &result {
@@ -951,130 +968,229 @@ impl AgentRuntime {
                             .insert(session.session_id.clone(), session.cwd.clone());
                     }
                 }
-                let _ = reply.send(
-                    result
-                        .map(SessionPage::from_acp)
-                        .map_err(AgentError::from_any),
-                );
+                let _ = reply.send(result.map_err(AgentError::from_any));
             }
         }
     }
 
-    fn load_for_waiting_agent(
+    fn on_created(
         &mut self,
-        session: SessionId,
-        waiting: Option<AgentId>,
+        token: u64,
+        result: Result<NewSessionResponse, Error>,
         follow_ups: FollowUps,
     ) {
-        let Some(agent) = waiting else {
+        let Some(pending) = self.pending_creates.remove(&token) else {
+            if let Ok(response) = result {
+                self.close_session(&response.session_id);
+            }
             return;
         };
-        if !self.agents.contains_key(&agent) {
-            return;
+        if self.pending_creates.is_empty() {
+            self.early_updates.clear();
         }
-        let transition = Transition::default().request(Request::LoadSession { session });
-        self.apply_transition(agent, transition, follow_ups);
-    }
-
-    fn close_session(&self, session: SessionId) {
-        let Some(live) = self.connection.as_ref() else {
-            return;
-        };
-        if !live.supports_close() {
-            return;
-        }
-        live.to()
-            .send_request(CloseSessionRequest::new(session))
-            .detach();
-    }
-
-    async fn close_and_drain_connection(&mut self) {
-        if let Some(live) = self
-            .connection
-            .take()
-            .or_else(|| self.isolated_connection.take())
-        {
-            live.end().await;
-        }
-        let Some(inbox) = self.inbox.clone() else {
-            return;
-        };
-        while let Ok(mail) = inbox.try_recv() {
-            self.on_mail(mail, FollowUps::PublishOnly);
-        }
-    }
-
-    fn finalize_connection_end(&mut self, end: ConnectionEnd) {
-        debug_assert!(self.connection.is_none());
-        self.mail = None;
-        self.inbox = None;
-        self.creating = 0;
-        self.early_commands.clear();
-        self.loading.clear();
-        let failure = match &end {
-            ConnectionEnd::InitializationFailed(error) => Some(error),
-            ConnectionEnd::Disconnected | ConnectionEnd::Shutdown => None,
-        };
-        self.queue.clear();
-        self.sync_permissions();
-
-        for entry in self.agents.values_mut() {
-            entry.state.set_capabilities(None);
-            let status = entry.state.status();
-            let transition = if matches!(end, ConnectionEnd::Shutdown) {
-                let reason =
-                    (!status.is_ready()).then(|| AgentError::new("the agent runtime shut down"));
-                entry.state.disconnect(reason)
-            } else {
-                match status {
-                    AgentStatus::Ready => Transition::default(),
-                    AgentStatus::Creating | AgentStatus::Loading => entry.state.abandon(
-                        failure
-                            .cloned()
-                            .unwrap_or_else(|| AgentError::new("the connection dropped")),
-                    ),
-                    _ => entry.state.disconnect(failure.cloned()),
+        match result {
+            Ok(response) => {
+                let session = response.session_id;
+                if follow_ups == FollowUps::PublishOnly {
+                    self.early_updates.remove(&session);
+                    let _ = pending
+                        .reply
+                        .send(Err(AgentError::new("the connection dropped")));
+                    self.close_session(&session);
+                    return;
                 }
-            };
-            entry.publish(transition.state_changed());
+                let early = self.early_updates.remove(&session).unwrap_or_default();
+                let working_dir = pending
+                    .options
+                    .working_dir
+                    .clone()
+                    .unwrap_or_else(|| self.working_dir.clone());
+                let mut state = SessionState::created(
+                    session.clone(),
+                    pending.options,
+                    self.connection.as_ref().map(Connection::capabilities),
+                );
+                let transition = state.activate(
+                    response.config_options.unwrap_or_default(),
+                    Vec::new(),
+                    early,
+                );
+                let generation = self.new_generation();
+                let (entry, handle) = SessionEntry::new(state, generation, self.commands.clone());
+                self.sessions.insert(session.clone(), entry);
+                self.dirs.insert(session.clone(), working_dir);
+                let accepted = pending.reply.send(Ok(handle.clone())).is_ok();
+                drop(handle);
+                if !accepted {
+                    self.remove_session(&session, true);
+                    return;
+                }
+                self.apply_transition(&session, generation, transition, FollowUps::Dispatch);
+            }
+            Err(error) => {
+                let _ = pending.reply.send(Err(AgentError::from_any(error)));
+            }
+        }
+    }
+
+    fn on_loaded(
+        &mut self,
+        session: SessionId,
+        generation: u64,
+        result: Result<LoadSessionResponse, Error>,
+        follow_ups: FollowUps,
+    ) {
+        if follow_ups == FollowUps::PublishOnly {
+            self.fail_loading(&session, AgentError::new("the connection dropped"), true);
+            return;
+        }
+        let Some(loading) = self.loading.get(&session) else {
+            return;
+        };
+        if loading.generation != generation
+            || !self
+                .sessions
+                .get(&session)
+                .is_some_and(|entry| entry.generation() == generation)
+        {
+            self.fail_loading(&session, AgentError::new("the session was replaced"), true);
+            return;
+        }
+        let Some(loading) = self.loading.remove(&session) else {
+            return;
+        };
+        match result {
+            Ok(response) => {
+                let transition = {
+                    let entry = self.sessions.get_mut(&session).expect("session exists");
+                    entry.state.restore(
+                        response.config_options.unwrap_or_default(),
+                        loading.available_commands,
+                        loading.transcript,
+                    )
+                };
+                self.apply_transition(&session, generation, transition, FollowUps::Dispatch);
+                let handle = loading
+                    .seed
+                    .clone()
+                    .or_else(|| self.sessions.get(&session).and_then(SessionEntry::handle));
+                let mut accepted = false;
+                for waiter in loading.waiters {
+                    if let Some(handle) = &handle {
+                        if waiter.send(Ok(handle.clone())).is_ok() {
+                            accepted = true;
+                        }
+                    } else {
+                        let _ = waiter.send(Err(AgentError::new("the agent is gone")));
+                    }
+                }
+                drop(loading.seed);
+                if !accepted
+                    && !self
+                        .sessions
+                        .get(&session)
+                        .is_some_and(SessionEntry::is_alive)
+                {
+                    self.remove_session(&session, true);
+                }
+            }
+            Err(error) => {
+                self.fail_loading_with_loading(&session, loading, AgentError::from_any(error));
+            }
+        }
+    }
+
+    fn fail_loading_with_loading(
+        &mut self,
+        session: &SessionId,
+        loading: Loading,
+        error: AgentError,
+    ) {
+        if let Some(entry) = self.sessions.get_mut(session)
+            && entry.generation() == loading.generation
+        {
+            let transition = entry.state.abandon_load(error.clone());
+            entry.publish(transition);
+        }
+        self.queue.cancel_for_session(session);
+        self.sync_permissions();
+        for waiter in loading.waiters {
+            let _ = waiter.send(Err(error.clone()));
+        }
+        drop(loading.seed);
+        if !self
+            .sessions
+            .get(session)
+            .is_some_and(SessionEntry::is_alive)
+        {
+            self.remove_session(session, false);
+        }
+    }
+
+    fn fail_loading(&mut self, session: &SessionId, error: AgentError, close_backend: bool) {
+        let Some(loading) = self.loading.remove(session) else {
+            return;
+        };
+        self.fail_loading_with_loading(session, loading, error);
+        if close_backend && !self.sessions.contains_key(session) {
+            self.close_session(session);
         }
     }
 
     fn apply_transition(
         &mut self,
-        agent: AgentId,
+        session: &SessionId,
+        generation: u64,
         mut transition: Transition,
         follow_ups: FollowUps,
     ) {
         loop {
             let request = transition.request.take();
-            if let Some(entry) = self.agents.get(&agent) {
-                entry.publish(transition);
+            let Some(entry) = self.sessions.get_mut(session) else {
+                return;
+            };
+            if entry.generation() != generation {
+                return;
             }
+            entry.publish(transition);
             if follow_ups == FollowUps::PublishOnly {
                 return;
             }
             let Some(request) = request else { return };
-            let result = self.dispatch_request(agent, &request);
-            let Some(entry) = self.agents.get_mut(&agent) else {
+            let result = self.dispatch_request(generation, &request);
+            let mut load_failure = None;
+            let Some(entry) = self.sessions.get_mut(session) else {
                 return;
             };
             transition = match result {
                 Ok(()) => entry.state.record_prompt_handoff(&request),
                 Err(DispatchError::NoPromptHandoff(error)) => {
+                    if matches!(request, Request::LoadSession { .. }) {
+                        load_failure = Some(error.clone());
+                    }
                     entry.state.on_dispatch_failure(&request, error)
                 }
                 Err(DispatchError::UnobservableResponse(error)) => {
                     self.isolated_connection = self.connection.take();
+                    if matches!(request, Request::LoadSession { .. }) {
+                        load_failure = Some(error.clone());
+                    }
                     let mut handoff = entry.state.record_prompt_handoff(&request);
                     handoff.merge(entry.state.disconnect(Some(error)));
                     handoff
                 }
             };
+            if let Some(error) = load_failure {
+                self.fail_loading(session, error, true);
+            }
         }
     }
 
-    fn dispatch_request(&mut self, agent: AgentId, request: &Request) -> Result<(), DispatchError> {
+    fn dispatch_request(
+        &mut self,
+        generation: u64,
+        request: &Request,
+    ) -> Result<(), DispatchError> {
         let Some(mail) = self.mail.clone() else {
             return Err(AgentError::new("the connection is gone").into());
         };
@@ -1086,106 +1202,52 @@ impl AgentRuntime {
             return Err(AgentError::new("the connection is gone").into());
         }
         match request {
-            Request::CreateSession => {
-                if self
-                    .loading
-                    .values()
-                    .any(|loading| loading.agent == Some(agent))
-                {
-                    return Err(AgentError::new("the agent is starting a session").into());
+            Request::LoadSession { session: target } => {
+                let Some(entry) = self.sessions.get(target) else {
+                    return Err(AgentError::new("the agent is gone").into());
+                };
+                if entry.generation() != generation {
+                    return Err(AgentError::new("the session was replaced").into());
                 }
-                let (working_dir, mcp_servers) = self
-                    .agents
-                    .get(&agent)
-                    .map(|entry| {
-                        (
-                            entry.state.working_dir().to_path_buf(),
-                            entry
-                                .state
-                                .mcp_servers()
-                                .iter()
-                                .map(McpServerConfig::to_acp)
-                                .collect(),
-                        )
-                    })
-                    .unwrap_or_else(|| (self.working_dir.clone(), Vec::new()));
-                let request = NewSessionRequest::new(working_dir).mcp_servers(mcp_servers);
-                Self::register_response_callback::<NewSessionResponse>(
-                    Some(to.send_request(request)),
-                    mail.clone(),
-                    move |result| Outcome::Created { agent, result },
-                )?;
-                self.creating += 1;
-                Ok(())
-            }
-            Request::LoadSession { session } => {
+                let (working_dir, mcp_servers) = (
+                    entry.state.working_dir().to_path_buf(),
+                    entry.state.mcp_servers().to_vec(),
+                );
+                self.loading
+                    .entry(target.clone())
+                    .or_insert_with(|| Loading::new(generation, None));
                 let supported = live.supports_load();
-                let (agent_dir, mcp_servers) = self
-                    .agents
-                    .get(&agent)
-                    .map(|entry| {
-                        (
-                            entry.state.working_dir().to_path_buf(),
-                            entry
-                                .state
-                                .mcp_servers()
-                                .iter()
-                                .map(McpServerConfig::to_acp)
-                                .collect(),
-                        )
-                    })
-                    .unwrap_or_else(|| (self.working_dir.clone(), Vec::new()));
-                let dir = self.dirs.get(session).cloned().unwrap_or(agent_dir);
-                let session = session.clone();
-                let loading = self
-                    .loading
-                    .entry(session.clone())
-                    .or_insert_with(|| Loading {
-                        agent: Some(agent),
-                        waiting: None,
-                        transcript: Transcript::new(),
-                        available_commands: Vec::new(),
-                    });
-                loading.agent = Some(agent);
-                loading.transcript = Transcript::new();
-                loading.available_commands.clear();
                 let sent = supported.then(|| {
                     to.send_request(
-                        LoadSessionRequest::new(session.clone(), dir).mcp_servers(mcp_servers),
+                        LoadSessionRequest::new(target.clone(), working_dir)
+                            .mcp_servers(mcp_servers),
                     )
                 });
-                let response_session = session.clone();
+                let response_session = target.clone();
                 let registered =
                     Self::register_response_callback(sent, mail, move |result| Outcome::Loaded {
-                        agent,
                         session: response_session,
+                        generation,
                         result,
                     });
                 if registered.is_err() {
-                    self.loading.remove(&session);
+                    self.loading.remove(target);
                 }
                 registered?;
                 Ok(())
             }
             Request::Prompt {
-                session,
+                session: target,
                 turn,
                 content,
             } => {
-                let (session, turn) = (session.clone(), *turn);
-                let request = PromptRequest::new(session.clone(), content.clone());
+                let request = PromptRequest::new(target.clone(), content.clone());
                 let sent = to.send_request(request);
-                #[cfg(test)]
-                if let Some(queued_mail) = self.prompt_callback_fault_mail.take() {
-                    sent.detach();
-                    mail.try_send(queued_mail).unwrap();
-                    return Err(DispatchError::UnobservableResponse(AgentError::new(
-                        "could not register the prompt result callback",
-                    )));
-                }
+                let (target, turn) = (target.clone(), *turn);
                 Self::register_response_callback(Some(sent), mail, move |result| {
                     Outcome::TurnFinished {
-                        session,
+                        session: target,
+                        generation,
                         turn,
                         result,
                     }
@@ -1193,29 +1255,26 @@ impl AgentRuntime {
                 .map_err(DispatchError::UnobservableResponse)
             }
             Request::SetConfigOption {
-                session,
+                session: target,
                 config_id,
                 value,
             } => {
-                let (session, value) = (session.clone(), value.clone());
-                let request =
-                    SetSessionConfigOptionRequest::new(session.clone(), config_id.clone(), value);
+                let request = SetSessionConfigOptionRequest::new(
+                    target.clone(),
+                    config_id.clone(),
+                    value.clone(),
+                );
                 let sent = to.send_request(request);
-                #[cfg(test)]
-                if std::mem::take(&mut self.fail_next_config_callback) {
-                    sent.detach();
-                    return Err(DispatchError::UnobservableResponse(AgentError::new(
-                        "could not register the configuration result callback",
-                    )));
-                }
+                let target = target.clone();
                 Self::register_response_callback(Some(sent), mail, move |result| Outcome::Options {
-                    session,
+                    session: target,
+                    generation,
                     result,
                 })
                 .map_err(DispatchError::UnobservableResponse)
             }
-            Request::Cancel { session } => {
-                to.send_notification(CancelNotification::new(session.clone()))
+            Request::Cancel { session: target } => {
+                to.send_notification(CancelNotification::new(target.clone()))
                     .map_err(AgentError::from_any)?;
                 Ok(())
             }
@@ -1238,9 +1297,138 @@ impl AgentRuntime {
         .map_err(AgentError::from_any)
     }
 
-    fn next_agent(&mut self) -> AgentId {
-        self.next_agent += 1;
-        AgentId::new(self.next_agent)
+    async fn connected(&mut self) -> Result<(), AgentError> {
+        if self.connection.is_some() {
+            return Ok(());
+        }
+        let (mail, inbox) = async_channel::unbounded::<Mail>();
+        match (self.connect)(mail.clone()).await {
+            Ok(connection) => {
+                let capabilities = connection.capabilities();
+                for entry in self.sessions.values_mut() {
+                    entry.state.set_capabilities(Some(capabilities.clone()));
+                    entry.publish(Transition::default().state_changed());
+                }
+                self.connection = Some(connection);
+                self.mail = Some(mail);
+                self.inbox = Some(inbox);
+                Ok(())
+            }
+            Err(error) => {
+                let error = AgentError::new(error);
+                self.finalize_connection_end(ConnectionEnd::InitializationFailed(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    fn close_session(&self, session: &SessionId) {
+        let Some(live) = self.connection.as_ref() else {
+            return;
+        };
+        if !live.supports_close() {
+            return;
+        }
+        live.to()
+            .send_request(CloseSessionRequest::new(session.clone()))
+            .detach();
+    }
+
+    async fn close_and_drain_connection(&mut self) {
+        if let Some(live) = self
+            .connection
+            .take()
+            .or_else(|| self.isolated_connection.take())
+        {
+            live.end().await;
+        }
+        let Some(inbox) = self.inbox.clone() else {
+            return;
+        };
+        while let Ok(mail) = inbox.try_recv() {
+            self.on_mail(mail, FollowUps::PublishOnly);
+        }
+    }
+
+    fn finalize_connection_end(&mut self, end: ConnectionEnd) {
+        self.mail = None;
+        self.inbox = None;
+        self.early_updates.clear();
+        let error = match &end {
+            ConnectionEnd::InitializationFailed(error) => error.clone(),
+            ConnectionEnd::Disconnected | ConnectionEnd::Shutdown => {
+                AgentError::new("the connection dropped")
+            }
+        };
+        for (_, pending) in self.pending_creates.drain() {
+            let _ = pending.reply.send(Err(error.clone()));
+        }
+        let loading_sessions: Vec<_> = self.loading.drain().map(|(session, _)| session).collect();
+        for session in loading_sessions {
+            // The loading entry was already removed; recreate bailout by fetching state below.
+            if let Some(entry) = self.sessions.get_mut(&session)
+                && entry.state.status() == AgentStatus::Loading
+            {
+                let transition = entry.state.abandon_load(error.clone());
+                entry.publish(transition);
+            }
+            self.queue.cancel_for_session(&session);
+        }
+        self.queue.clear();
+        self.sync_permissions();
+
+        let sessions: Vec<_> = self.sessions.keys().cloned().collect();
+        for session in sessions {
+            let Some(entry) = self.sessions.get_mut(&session) else {
+                continue;
+            };
+            entry.state.set_capabilities(None);
+            let status = entry.state.status();
+            let pending_close = entry.state.pending_close();
+            let transition = if status == AgentStatus::Closed {
+                continue;
+            } else if pending_close {
+                entry.state.close_local()
+            } else if matches!(end, ConnectionEnd::Shutdown) {
+                let reason =
+                    (!status.is_ready()).then(|| AgentError::new("the agent runtime shut down"));
+                entry.state.disconnect(reason)
+            } else {
+                match status {
+                    AgentStatus::Loading => entry.state.abandon_load(error.clone()),
+                    AgentStatus::Idle | AgentStatus::Disconnected => entry.state.disconnect(None),
+                    _ => entry.state.disconnect(Some(error.clone())),
+                }
+            };
+            entry.publish(transition.state_changed());
+            if let Some(waiters) = self
+                .close_waiters
+                .remove(&(session.clone(), entry.generation()))
+            {
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(()));
+                }
+            }
+        }
+        for waiters in self.close_waiters.drain().map(|(_, waiters)| waiters) {
+            for waiter in waiters {
+                let _ = waiter.send(Err(error.clone()));
+            }
+        }
+        let dead: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| !entry.is_alive())
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in dead {
+            self.sessions.remove(&session);
+        }
+    }
+
+    fn new_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
     }
 }
 
@@ -1270,265 +1458,18 @@ impl AgentRuntime {
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             commands,
             queue,
-            agents: HashMap::new(),
             sessions: HashMap::new(),
+            pending_creates: HashMap::new(),
+            early_updates: HashMap::new(),
             loading: HashMap::new(),
-            creating: 0,
-            early_commands: HashMap::new(),
+            close_waiters: HashMap::new(),
             dirs: HashMap::new(),
             connection: None,
             isolated_connection: None,
-            #[cfg(test)]
-            prompt_callback_fault_mail: None,
-            #[cfg(test)]
-            fail_next_config_callback: false,
             mail: None,
             inbox: None,
-            next_agent: 0,
+            next_generation: 0,
+            next_create: 0,
         }
-    }
-}
-
-#[cfg(test)]
-mod shutdown_tests {
-    use super::*;
-    use crate::TurnOutcome;
-    use crate::agent::StopReason;
-    use crate::session::SessionId;
-    use crate::testing::{BackendEvent, Command, TestClient, fixtures};
-    use agent_client_protocol::schema::v1::{
-        SessionId as AcpSessionId, StopReason as AcpStopReason,
-    };
-    use tokio::time::timeout;
-
-    const DEADLINE: Duration = Duration::from_secs(5);
-
-    #[tokio::test]
-    async fn shutdown_settles_pending_turns_and_permissions() {
-        let agents = TestClient::start();
-        let sending = agents.open_session("running").await;
-        let sent = sending.submit(Submission::text("running")).await.unwrap();
-        assert!(matches!(agents.next().await, Command::Prompt { .. }));
-        let (permission, mut decision) = fixtures::permission("running");
-        agents
-            .feed(BackendEvent::Permission(Box::new(permission)))
-            .await;
-        decision.assert_pending();
-
-        let preparing = agents.create().await;
-        let submission = Submission::text("not sent");
-        let held = preparing.submit(submission.clone()).await.unwrap();
-        agents.create_request().await;
-
-        timeout(DEADLINE, agents.client().shutdown())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            timeout(DEADLINE, sent.result())
-                .await
-                .unwrap()
-                .unwrap()
-                .outcome,
-            TurnOutcome::Interrupted
-        );
-        let TurnOutcome::Rejected(rejection) = timeout(DEADLINE, held.result())
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome
-        else {
-            panic!("an unsent submission must be returned");
-        };
-        assert_eq!(rejection.submission, submission);
-        assert_eq!(sending.status(), AgentStatus::Disconnected);
-        assert_eq!(preparing.status(), AgentStatus::Disconnected);
-        assert!(sending.snapshot().rejection().is_none());
-        decision.assert_cancelled();
-    }
-
-    #[tokio::test]
-    async fn shutdown_drains_queued_success_without_dispatching_a_new_prompt() {
-        let (commands, _mailbox) = async_channel::unbounded();
-        let mut runtime = AgentRuntime::for_testing(
-            Arc::new(|_| panic!("shutdown must not open a connection")),
-            commands.clone(),
-            PermissionQueue::new(),
-        );
-        let ready_id = runtime.next_agent();
-        let (mut ready, ready_handle) =
-            AgentEntry::new(ready_id, ModelConfig::default().into(), commands.clone());
-        let session = AcpSessionId::new("ready");
-        let bound = ready.state.bind(session.clone(), Vec::new());
-        ready.publish(bound);
-        let (mut receipt, mut dispatched) =
-            ready.state.submit(Submission::text("running")).unwrap();
-        let request = dispatched.request.take().unwrap();
-        ready.publish(dispatched);
-        let handoff = ready.state.record_prompt_handoff(&request);
-        ready.publish(handoff);
-        runtime.sessions.insert(session.clone(), ready_id);
-        runtime.agents.insert(ready_id, ready);
-
-        let pending_id = runtime.next_agent();
-        let (mut pending, pending_handle) =
-            AgentEntry::new(pending_id, ModelConfig::default().into(), commands);
-        let (mut pending_receipt, _) = pending
-            .state
-            .submit(Submission::text("held for creation"))
-            .unwrap();
-        runtime.agents.insert(pending_id, pending);
-        runtime.creating = 1;
-
-        let (mail, inbox) = async_channel::unbounded();
-        runtime.inbox = Some(inbox);
-        mail.try_send(Mail::Outcome(Box::new(Outcome::Created {
-            agent: pending_id,
-            result: Ok(NewSessionResponse::new(AcpSessionId::new("created"))),
-        })))
-        .unwrap();
-        mail.try_send(Mail::Outcome(Box::new(Outcome::TurnFinished {
-            session,
-            turn: receipt.id,
-            result: Ok(PromptResponse::new(AcpStopReason::EndTurn)),
-        })))
-        .unwrap();
-
-        let (reply, mut stopped) = oneshot::channel();
-        assert!(
-            runtime
-                .handle_command(ClientCommand::Shutdown { reply })
-                .await
-                .is_break()
-        );
-        stopped.try_recv().unwrap();
-        assert_eq!(
-            receipt.outcome.try_recv().unwrap().outcome,
-            TurnOutcome::Completed(StopReason::EndTurn)
-        );
-        let TurnOutcome::Rejected(rejection) = pending_receipt.outcome.try_recv().unwrap().outcome
-        else {
-            panic!("session creation must not dispatch the held prompt during shutdown");
-        };
-        assert_eq!(rejection.submission.input_text(), "held for creation");
-        assert_eq!(rejection.error.message(), "the agent runtime shut down");
-        assert!(pending_handle.transcript().messages().is_empty());
-        assert_eq!(ready_handle.snapshot().completed_turns(), 1);
-        assert_eq!(
-            ready_handle.snapshot().outcome(),
-            Some(&TurnOutcome::Completed(StopReason::EndTurn))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_missing_prompt_callback_isolates_the_connection_before_retry() {
-        let backend = TestClient::start();
-        let agent = backend.open_session("affected").await;
-        let other = backend.open_session("other").await;
-        let other_turn = other
-            .submit(Submission::text("concurrent turn"))
-            .await
-            .unwrap();
-        assert!(
-            matches!(backend.next().await, Command::Prompt { session, .. } if session == SessionId::new("other"))
-        );
-        let (permission, mut decision) = fixtures::permission("other");
-        backend
-            .feed(BackendEvent::Permission(Box::new(permission)))
-            .await;
-        decision.assert_pending();
-
-        let old_mail = backend.connection_mail();
-        backend
-            .fail_next_prompt_callback_with_queued_mail(Mail::Outcome(Box::new(
-                Outcome::TurnFinished {
-                    session: AcpSessionId::new("other"),
-                    turn: other_turn.id(),
-                    result: Ok(PromptResponse::new(AcpStopReason::MaxTokens)),
-                },
-            )))
-            .await;
-        let turn = agent
-            .submit(Submission::text("uncertain prompt"))
-            .await
-            .unwrap();
-        assert_eq!(
-            timeout(DEADLINE, turn.result())
-                .await
-                .unwrap()
-                .unwrap()
-                .outcome,
-            TurnOutcome::Interrupted
-        );
-        let snapshot = agent.snapshot();
-        assert_eq!(snapshot.completed_turns(), 1);
-        assert!(snapshot.rejection().is_none());
-        assert_eq!(agent.transcript().messages()[0].text(), "uncertain prompt");
-
-        let retry = agent.submit(Submission::text("new prompt")).await.unwrap();
-        assert_eq!(backend.connection_count(), 2);
-        let late_chunk = SessionNotification::new(
-            AcpSessionId::new("affected"),
-            SessionUpdate::AgentMessageChunk(agent_client_protocol::schema::v1::ContentChunk::new(
-                "stale answer".into(),
-            )),
-        );
-        assert!(matches!(
-            old_mail.try_send(Mail::Session(Box::new(late_chunk))),
-            Err(async_channel::TrySendError::Closed(_))
-        ));
-        let other_outcome = TurnOutcome::Completed(StopReason::MaxTokens);
-        assert_eq!(
-            timeout(DEADLINE, other_turn.result())
-                .await
-                .unwrap()
-                .unwrap()
-                .outcome,
-            other_outcome
-        );
-        assert_eq!(other.snapshot().outcome(), Some(&other_outcome));
-        assert_eq!(other.snapshot().completed_turns(), 1);
-        decision.assert_cancelled();
-
-        let mut command = backend.next().await;
-        if let Command::Prompt { session, content } = command {
-            assert_eq!(session, SessionId::new("affected"));
-            assert_eq!(content, vec!["uncertain prompt".into()]);
-            command = backend.next().await;
-        }
-        assert!(matches!(command, Command::Load { id, .. } if id == SessionId::new("affected")));
-        backend
-            .feed(BackendEvent::Session(
-                crate::testing::SessionEvent::Loaded {
-                    id: SessionId::new("affected"),
-                    options: vec![],
-                },
-            ))
-            .await;
-        assert_eq!(
-            backend.next().await,
-            Command::Prompt {
-                session: SessionId::new("affected"),
-                content: vec!["new prompt".into()]
-            }
-        );
-        let messages = agent.transcript().messages();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].text(), "new prompt");
-        assert_eq!(agent.snapshot().completed_turns(), 1);
-
-        timeout(DEADLINE, backend.client().shutdown())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            timeout(DEADLINE, retry.result())
-                .await
-                .unwrap()
-                .unwrap()
-                .outcome,
-            TurnOutcome::Interrupted
-        );
-        assert_eq!(agent.snapshot().completed_turns(), 2);
     }
 }
