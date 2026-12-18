@@ -19,7 +19,7 @@
 | `src/options.rs` | `ModelConfig` 与 `AgentOptions` |
 | `src/submission.rs` | `Submission`：`input` + `attachments`，均为 `schema::ContentBlock` |
 | `src/transcript.rs` | 本地 transcript、消息、按轮增量与快照 |
-| `src/permission.rs` | 权限请求的视图与 `PermissionId` |
+| `src/permission.rs` | 按会话隔离的权限队列、`PermissionView`（原始 ACP 请求）与 `PermissionId` |
 | `src/update.rs` | `AgentUpdate` / `AgentChanges` |
 | `src/testing.rs` | feature `testing` 下的假 ACP peer 与测试工具 |
 

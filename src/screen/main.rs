@@ -102,8 +102,28 @@ impl MainScreen {
         let request_id = permission.id;
         self.close_picker(window, cx);
         self.close_settings(window, cx);
-        let dialog =
-            cx.new(|_| PermissionDialog::new(permission.description.into(), permission.options));
+        let description = permission
+            .request
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .or_else(|| {
+                permission
+                    .request
+                    .tool_call
+                    .fields
+                    .kind
+                    .map(|kind| format!("{kind:?}"))
+            })
+            .unwrap_or_else(|| "The agent needs permission".to_owned());
+        let options = permission
+            .request
+            .options
+            .iter()
+            .map(|option| (option.option_id.to_string(), option.name.clone()))
+            .collect();
+        let dialog = cx.new(|_| PermissionDialog::new(description.into(), options));
         self.permission_subscription =
             Some(
                 cx.subscribe_in(&dialog, window, move |this, _, event, _, cx| {

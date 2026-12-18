@@ -22,28 +22,8 @@ impl PendingPermission {
         &self.request.session_id
     }
 
-    pub(crate) fn description(&self) -> String {
-        self.request
-            .tool_call
-            .fields
-            .title
-            .clone()
-            .or_else(|| {
-                self.request
-                    .tool_call
-                    .fields
-                    .kind
-                    .map(|kind| format!("{kind:?}"))
-            })
-            .unwrap_or_else(|| "The agent needs permission".to_owned())
-    }
-
-    pub(crate) fn options(&self) -> Vec<(String, String)> {
-        self.request
-            .options
-            .iter()
-            .map(|option| (option.option_id.to_string(), option.name.clone()))
-            .collect()
+    pub(crate) fn request(&self) -> RequestPermissionRequest {
+        self.request.clone()
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -58,13 +38,13 @@ impl PendingPermission {
         }
     }
 
-    pub(crate) fn select(self, id: Option<&str>) {
+    pub(crate) fn select(self, id: Option<PermissionOptionId>) {
         let outcome = id
             .and_then(|id| {
                 self.request
                     .options
                     .iter()
-                    .find(|option| option.option_id.0.as_ref() == id)
+                    .find(|option| option.option_id == id)
             })
             .map(|option| {
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
@@ -283,21 +263,17 @@ mod tests {
     fn permission_selection_maps_only_offered_option_ids() {
         let (permission, mut reply) = fixtures::permission("one");
         let permission: PendingPermission = permission;
-        assert_eq!(
-            permission.options(),
-            vec![
-                ("allow".to_owned(), "Allow once".to_owned()),
-                ("reject".to_owned(), "Reject".to_owned()),
-            ]
-        );
-        permission.select(Some("allow"));
+        let request = permission.request();
+        assert_eq!(request.options[0].kind, PermissionOptionKind::AllowOnce);
+        assert_eq!(request.options[1].kind, PermissionOptionKind::RejectOnce);
+        permission.select(Some("allow".into()));
         reply.assert_selected("allow");
     }
 
     #[test]
     fn unknown_permission_option_cancels_the_request() {
         let (permission, mut reply) = fixtures::permission("one");
-        permission.select(Some("not-offered"));
+        permission.select(Some("not-offered".into()));
         reply.assert_cancelled();
     }
 

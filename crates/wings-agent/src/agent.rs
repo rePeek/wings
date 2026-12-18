@@ -248,7 +248,6 @@ impl Agent {
         id: PermissionId,
         selection: Option<acp::PermissionOptionId>,
     ) -> Result<(), AgentError> {
-        let selection = selection.map(|option| option.0.to_string());
         ask(&self.lifetime.commands, |reply| {
             ClientCommand::ResolvePermission {
                 session_id: self.session_id.clone(),

@@ -1,7 +1,7 @@
 use crate::acp::PendingPermission;
 
 use agent_client_protocol::schema::v1 as acp;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PermissionId(u64);
@@ -13,47 +13,57 @@ impl PermissionId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PermissionView {
     pub id: PermissionId,
-    pub session: acp::SessionId,
-    pub description: String,
-    pub options: Vec<(String, String)>,
+    pub request: acp::RequestPermissionRequest,
+}
+
+#[derive(Default)]
+struct SessionPermissions {
+    pending: VecDeque<PendingPermission>,
+    active: Option<PendingPermission>,
+}
+
+impl SessionPermissions {
+    fn promote(&mut self) {
+        self.active = self.pending.pop_front();
+    }
 }
 
 pub(crate) struct PermissionQueue {
-    pending: VecDeque<PendingPermission>,
-    active: Option<PendingPermission>,
+    sessions: HashMap<acp::SessionId, SessionPermissions>,
 }
 
 impl PermissionQueue {
     fn view(permission: &PendingPermission) -> PermissionView {
         PermissionView {
             id: permission.id(),
-            session: permission.session().clone(),
-            description: permission.description(),
-            options: permission.options(),
+            request: permission.request(),
         }
     }
 
     pub(crate) fn view_for_session(&self, session: &acp::SessionId) -> Option<PermissionView> {
-        self.active
-            .as_ref()
-            .filter(|permission| permission.session() == session)
+        self.sessions
+            .get(session)
+            .and_then(|queue| queue.active.as_ref())
             .map(Self::view)
     }
 
     pub(crate) fn new() -> Self {
         Self {
-            pending: VecDeque::new(),
-            active: None,
+            sessions: HashMap::new(),
         }
     }
 
     pub(crate) fn request(&mut self, permission: PendingPermission) {
-        self.pending.push_back(permission);
-        if self.active.is_none() {
-            self.promote();
+        let queue = self
+            .sessions
+            .entry(permission.session().clone())
+            .or_default();
+        queue.pending.push_back(permission);
+        if queue.active.is_none() {
+            queue.promote();
         }
     }
 
@@ -61,53 +71,92 @@ impl PermissionQueue {
         &mut self,
         session: &acp::SessionId,
         id: PermissionId,
-        selection: Option<String>,
+        selection: Option<acp::PermissionOptionId>,
     ) -> bool {
-        if !self
+        let Some(queue) = self.sessions.get_mut(session) else {
+            return false;
+        };
+        if !queue
             .active
             .as_ref()
-            .is_some_and(|permission| permission.id() == id && permission.session() == session)
+            .is_some_and(|permission| permission.id() == id)
         {
             return false;
         }
-        let Some(permission) = self.active.take() else {
+        let Some(permission) = queue.active.take() else {
             return false;
         };
-        permission.select(selection.as_deref());
-        self.promote();
+        permission.select(selection);
+        queue.promote();
+        if queue.active.is_none() {
+            self.sessions.remove(session);
+        }
         true
     }
 
     pub(crate) fn cancel_for_session(&mut self, session: &acp::SessionId) {
-        let mut kept = VecDeque::new();
-        while let Some(permission) = self.pending.pop_front() {
-            if permission.session() == session {
-                permission.select(None);
-            } else {
-                kept.push_back(permission);
-            }
+        let Some(queue) = self.sessions.remove(session) else {
+            return;
+        };
+        for permission in queue.pending {
+            permission.select(None);
         }
-        self.pending = kept;
-        match self.active.take() {
-            Some(permission) if permission.session() == session => {
-                permission.select(None);
-                self.promote();
-            }
-            Some(permission) => self.active = Some(permission),
-            None => self.promote(),
+        if let Some(permission) = queue.active {
+            permission.select(None);
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        for permission in self.pending.drain(..) {
-            permission.select(None);
-        }
-        if let Some(permission) = self.active.take() {
-            permission.select(None);
+        for (_, queue) in self.sessions.drain() {
+            for permission in queue.pending {
+                permission.select(None);
+            }
+            if let Some(permission) = queue.active {
+                permission.select(None);
+            }
         }
     }
+}
 
-    fn promote(&mut self) {
-        self.active = self.pending.pop_front();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::fixtures;
+
+    #[test]
+    fn permissions_are_queued_independently_per_session() {
+        let (one, mut one_reply) = fixtures::permission("one");
+        let (one_next, mut one_next_reply) = fixtures::permission("one");
+        let (two, mut two_reply) = fixtures::permission("two");
+        let mut queue = PermissionQueue::new();
+        queue.request(one);
+        queue.request(one_next);
+        queue.request(two);
+
+        let one = queue
+            .view_for_session(&"one".into())
+            .expect("session one active");
+        let two = queue
+            .view_for_session(&"two".into())
+            .expect("session two active");
+        assert_ne!(one.id, two.id);
+        assert_eq!(
+            two.request.options[0].kind,
+            acp::PermissionOptionKind::AllowOnce
+        );
+        assert!(queue.resolve_for_session(&"one".into(), one.id, Some("allow".into())));
+        one_reply.assert_selected("allow");
+        one_next_reply.assert_pending();
+        assert!(queue.view_for_session(&"one".into()).is_some());
+        let two_id = queue.view_for_session(&"two".into()).unwrap().id;
+        assert!(queue.resolve_for_session(&"two".into(), two_id, Some("reject".into())));
+        two_reply.assert_selected("reject");
+
+        let next = queue
+            .view_for_session(&"one".into())
+            .expect("queued request");
+        assert!(queue.resolve_for_session(&"one".into(), next.id, Some("allow".into())));
+        one_next_reply.assert_selected("allow");
+        assert!(queue.view_for_session(&"one".into()).is_none());
     }
 }

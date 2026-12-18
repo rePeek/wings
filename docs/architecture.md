@@ -29,7 +29,7 @@ wings/
 - `crates/wings-agent/src/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
 - `crates/wings-agent/src/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；运行时组装时输入在前。
 - `crates/wings-agent/src/transcript.rs`：transcript，以及它对外公开的唯一类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc` 交出，所以一段回答无论正文、推理和工具调用如何交错，都是一条消息，读取只需一次引用计数。它本身保持私有：调用方读消息，永远不碰写入端。
-- `crates/wings-agent/src/permission.rs`：内部审批队列。同一时刻只有一个请求是活动的；拥有它的 agent 在快照里发布它。
+- `crates/wings-agent/src/permission.rs`：按 Session 隔离的内部审批队列。每个会话同一时刻只有一个活动请求，快照直接发布 ACP 原始 `RequestPermissionRequest`。
 - `src/model.rs`：从 Wings 的数据目录读 `model.json`，转成 crate 的 `ModelConfig`；文件不存在表示让 Goose 决定。
 - `src/follow.rs`：在后台任务里等待 agent 运行时的通道，因为 GPUI 要求唤醒发生在窗口线程上。
 - `src/config.rs`：Wings 自己的设置，只有外观。文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），文件读不出来时回落到默认值，而不是启动失败。
@@ -149,7 +149,7 @@ prompt 有自己的生命周期。agent 保存它已接受但尚未投递的 pro
 
 断开连接会保留会话 id：下一条 prompt 会重新加载那个会话，而不是另起一个，因为 agent 可能已经执行了丢失那轮的一部分。如果加载失败，prompt 会退回，而 `Ctrl+N` 用于刻意开启一个全新的 agent。
 
-权限住在内部队列里。会话正在加载或没有归属时收到的请求会被取消。活动请求通过 `AgentSnapshot::permission()` 暴露，通过 `Agent::resolve_permission()` 答复。会话和 `PermissionId` 都必须匹配，所以过期的弹窗无法答复替换它的那个请求。取消一个 turn 只丢弃该会话的请求；连接丢失则全部丢弃。
+权限住在按会话隔离的内部队列里。会话正在加载或没有归属时收到的请求会被取消。每个会话的活动请求通过 `AgentSnapshot::permission()` 暴露为 ACP 原始 `RequestPermissionRequest`，通过 `Agent::resolve_permission()` 答复。会话和 `PermissionId` 都必须匹配，所以过期的弹窗无法答复替换它的那个请求。取消一个 turn 只丢弃该会话的请求；连接丢失则全部丢弃。
 
 ## 传输与生命周期
 

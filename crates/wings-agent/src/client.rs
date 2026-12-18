@@ -62,7 +62,7 @@ pub(crate) enum ClientCommand {
         session_id: SessionId,
         generation: u64,
         id: PermissionId,
-        selection: Option<String>,
+        selection: Option<PermissionOptionId>,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
     ListSessions {
