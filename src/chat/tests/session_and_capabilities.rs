@@ -48,14 +48,14 @@ async fn capabilities_and_create_session_use_options(_cx: &mut gpui_kit::TestApp
 }
 
 #[gpui_kit::test]
-async fn open_session_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppContext) {
+async fn reload_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppContext) {
     let executor = _cx.background_executor.clone();
     let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
     let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
-    let opened = executor
-        .clone()
-        .spawn(async move { Chat::open_setup(&client, SessionId::new("one"), dir).await });
+    let reloaded = executor.clone().spawn(async move {
+        Chat::reload_setup(&client, SessionId::new("one"), dir, Vec::new(), true).await
+    });
     let Command::Load { session, .. } = backend.next().await else {
         panic!("expected load")
     };
@@ -74,7 +74,7 @@ async fn open_session_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppConte
             options: vec![],
         }))
         .await;
-    let reloaded = opened.await.unwrap();
+    let reloaded = reloaded.await.unwrap();
     assert_eq!(reloaded.kind, SessionKind::Loaded);
     assert!(reloaded.replay.iter().any(|item| matches!(
         item,
@@ -84,14 +84,20 @@ async fn open_session_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppConte
 }
 
 #[gpui_kit::test]
-async fn open_session_reports_missing_load_capability(_cx: &mut gpui_kit::TestAppContext) {
+async fn reload_reports_missing_load_capability(_cx: &mut gpui_kit::TestAppContext) {
     let executor = _cx.background_executor.clone();
     let backend = TestClient::with_capabilities(executor.clone(), AgentCapabilities::new());
     let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
-    let error = Chat::open_setup(backend.client(), SessionId::new("one"), dir)
-        .await
-        .err()
-        .expect("load is unavailable");
+    let error = Chat::reload_setup(
+        backend.client(),
+        SessionId::new("one"),
+        dir,
+        Vec::new(),
+        false,
+    )
+    .await
+    .err()
+    .expect("load is unavailable");
     assert!(error.message().contains("loading"), "{error}");
     assert!(backend.commands().is_empty());
 }

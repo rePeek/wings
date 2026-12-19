@@ -18,15 +18,14 @@ pub use session::{AgentError, ChatStatus};
 use crate::acp::{Acp, Connection};
 use crate::chat::messages::Transcript;
 use crate::chat::session::{
-    ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask, Transition,
+    ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask,
 };
 use crate::permission::{PendingPermission, PermissionQueue};
 use crate::screen::message::MessageView;
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
-    McpServer, PermissionOptionId, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
-    SessionId,
+    McpServer, PermissionOptionId, SessionConfigOption, SessionId,
 };
 use gpui_kit::component::{
     input::{InputEvent, TextareaState},
@@ -123,17 +122,18 @@ impl Chat {
     pub(crate) fn send(
         &mut self,
         text: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !matches!(self.state(), ChatStatus::Idle | ChatStatus::Disconnected)
+        if !matches!(self.status(), ChatStatus::Idle | ChatStatus::Disconnected)
             || text.trim().is_empty()
             || self.configuring()
         {
             return false;
         }
         self.load_error = None;
-        let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text.clone()))];
+        let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+        self.start_turn(content);
 
         if self.session_id.is_none() {
             self.switching = true;
@@ -147,7 +147,7 @@ impl Chat {
                 let started = Chat::create_setup(&acp, working_dir, mcp_servers).await;
                 if let Some(chat) = chat.upgrade() {
                     chat.update(cx, |chat, cx| {
-                        chat.on_started(started, content, text, epoch, cx);
+                        chat.on_setup(started, epoch, cx);
                     });
                 }
             })
@@ -155,71 +155,84 @@ impl Chat {
             return true;
         }
 
-        match self.submit_state(content) {
-            Ok(transition) => self.apply_transition(transition, cx),
-            Err(_) => {
-                self.restore_draft_text_in(text, window, cx);
-            }
+        if self.status == ChatStatus::Disconnected {
+            self.status = ChatStatus::Loading;
+            let session = self.session_id.clone().expect("session id");
+            self.spawn_reload(session, cx);
+        } else {
+            self.prepare_prompt(cx);
         }
+        cx.notify();
         true
     }
 
-    fn on_started(
+    fn on_setup(
         &mut self,
-        started: Result<SessionSetup, AgentError>,
-        content: Vec<agent_client_protocol::v1::schema::ContentBlock>,
-        text: String,
+        setup: Result<SessionSetup, AgentError>,
         epoch: u64,
         cx: &mut Context<Self>,
     ) {
         if epoch != self.session_epoch {
-            if let Ok(start) = started {
+            if let Ok(start) = setup {
                 self.close_abandoned_setup(start);
             }
             return;
         }
         self.switching = false;
-        match started {
-            Err(error) => {
-                self.load_error = Some(error);
-                self.restore_draft_text(text, cx);
-                cx.notify();
+        match setup {
+            Ok(setup) => {
+                self.load_error = None;
+                self.adopt_setup(setup, cx);
             }
-            Ok(start) => {
-                let SessionSetup {
-                    session,
-                    connection,
-                    config_options,
-                    ..
-                } = start;
-                self.stop_runner(Some(session.session_id()));
-                self.session_epoch = self.session_epoch.wrapping_add(1);
-                self.init_state(
-                    session.session_id().clone(),
-                    self.working_dir.clone(),
-                    self.mcp_servers.clone(),
-                );
-                let activation = self.activate_state(config_options, Vec::new());
-                self.install_runner(connection, session, cx);
-                self.apply_transition(activation, cx);
-                match self.submit_state(content) {
-                    Ok(transition) => self.apply_transition(transition, cx),
-                    Err(error) => {
-                        self.error = Some(error);
-                        self.restore_draft_text(text, cx);
-                    }
+            Err(error) => {
+                if self.session_id.is_some() {
+                    self.abandon_load(error, cx);
+                } else {
+                    self.load_error = Some(error.clone());
+                    self.status = ChatStatus::Idle;
+                    self.reject_unsent(error, cx);
                 }
-                cx.notify();
             }
         }
     }
 
-    /// Stops the running turn. The agent drops the permission requests that
-    /// belong to its session, so Escape and the composer's Stop agree.
-    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Ok(transition) = self.cancel_state() {
-            self.apply_transition(transition, cx);
+    fn adopt_setup(&mut self, setup: SessionSetup, cx: &mut Context<Self>) {
+        let SessionSetup {
+            session,
+            connection,
+            config_options,
+            kind,
+            replay,
+        } = setup;
+        let session_id = session.session_id().clone();
+        let resumed = kind == SessionKind::Resumed;
+        if !resumed {
+            self.history_incomplete = false;
         }
+        let transcript = if resumed {
+            self.transcript.clone()
+        } else {
+            Transcript::new()
+        };
+        self.stop_runner(Some(&session_id));
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.session_id = Some(session_id);
+        self.status = ChatStatus::Loading;
+        self.transcript = transcript;
+        self.config_options = config_options;
+        self.error = None;
+        self.restoring = true;
+        if kind == SessionKind::New {
+            self.permission_queue = PermissionQueue::new();
+        }
+        for item in replay {
+            self.apply_replay_item(item, cx);
+        }
+        self.install_runner(connection, session, cx);
+        self.restoring = false;
+        self.apply_transcript_change(TranscriptChange::Reset, cx);
+        self.status = ChatStatus::Idle;
+        self.prepare_prompt(cx);
         cx.notify();
     }
 
@@ -247,104 +260,11 @@ impl Chat {
         cx.notify();
     }
 
-    /// Shows a stored session. It replaces what is shown only once its history
-    /// is there.
-    #[cfg(test)]
-    pub(crate) fn load_conversation(&mut self, session: String, cx: &mut Context<Self>) {
-        if !self.state().is_ready() {
-            return;
-        }
-        self.switching = true;
-        self.session_epoch = self.session_epoch.wrapping_add(1);
-        let acp = self.acp.clone();
-        let session = SessionId::new(session);
-        let working_dir = self.working_dir.clone();
-        let epoch = self.session_epoch;
-        let chat = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            let opened = Chat::open_setup(&acp, session, working_dir).await;
-            if let Some(chat) = chat.upgrade() {
-                chat.update(cx, |chat, cx| {
-                    chat.on_opened(opened, epoch, cx);
-                });
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    fn on_opened(
-        &mut self,
-        opened: Result<SessionSetup, AgentError>,
-        epoch: u64,
-        cx: &mut Context<Self>,
-    ) {
-        if epoch != self.session_epoch {
-            return;
-        }
-        self.switching = false;
-        match opened {
-            Err(error) => {
-                self.load_error = Some(error);
-                cx.notify();
-            }
-            Ok(reload) => {
-                self.load_error = None;
-                self.adopt_opened(reload, cx);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn adopt_opened(&mut self, reload: SessionSetup, cx: &mut Context<Self>) {
-        let SessionSetup {
-            session,
-            connection,
-            config_options,
-            replay,
-            ..
-        } = reload;
-        let session_id = session.session_id().clone();
-        self.stop_runner(Some(&session_id));
-        self.session_epoch = self.session_epoch.wrapping_add(1);
-        let working_dir = self.working_dir.clone();
-        self.init_state(session_id, working_dir, self.mcp_servers.clone());
-        self.switching = false;
-        self.load_error = None;
-        self.begin_restore_state(config_options, Transcript::new());
-        for item in replay {
-            self.apply_replay_item(item, cx);
-        }
-        self.install_runner(connection, session, cx);
-        let transition = self.finish_restore_state();
-        self.apply_transition(transition, cx);
-        cx.notify();
-    }
-
     pub(crate) fn apply_replay_item(&mut self, item: DispatchItem, cx: &mut Context<Self>) {
         match item {
-            DispatchItem::Update(update) => {
-                let transition = self.apply_update_state(update);
-                self.apply_transition(transition, cx);
-            }
+            DispatchItem::Update(update) => self.apply_update(update, cx),
             DispatchItem::Permission(permission) => self.enqueue_permission(permission, cx),
         }
-    }
-
-    pub(crate) fn set_config_choice(
-        &mut self,
-        config_id: SessionConfigId,
-        value: SessionConfigOptionValue,
-        cx: &mut Context<Self>,
-    ) {
-        if self.state() != ChatStatus::Idle || self.session_id.is_none() {
-            return;
-        }
-        if let Ok(transition) = self.set_config_option_state(config_id, value) {
-            self.apply_transition(transition, cx);
-        }
-        cx.notify();
     }
 
     /// The transcript as the session published it.
@@ -405,44 +325,27 @@ impl Chat {
         self.status == ChatStatus::Configuring
     }
 
-    pub(crate) fn apply_transition(&mut self, mut transition: Transition, cx: &mut Context<Self>) {
-        if !self.restoring {
-            for change in transition.transcript.drain(..) {
-                self.apply_transcript_change(change, cx);
-            }
-        }
-        if let Some(text) = transition.restore_draft.take() {
-            self.restore_draft_text(text, cx);
-        }
-        if let Some(session) = transition.reload_session.take() {
-            self.spawn_reload(session, cx);
-        }
-        if let Some(command) = transition.command.take() {
-            self.dispatch_command(command, cx);
-        }
-        cx.notify();
-    }
-
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
-        let is_config = matches!(&command, SessionCommand::SetConfigOption { .. });
-        let cancel_turn = match &command {
-            SessionCommand::Cancel { turn } => Some(*turn),
-            _ => None,
-        };
+        let mut is_config = false;
+        let mut cancel_turn = None;
+        match &command {
+            SessionCommand::SetConfigOption { .. } => is_config = true,
+            SessionCommand::Cancel { turn } => cancel_turn = Some(*turn),
+            SessionCommand::Prompt { .. } => {}
+        }
         if let Some(commands) = &self.commands
             && commands.try_send(command).is_ok()
         {
             return;
         }
         let error = AgentError::new("the agent is not connected");
-        let transition = if is_config {
-            self.on_config_failure_state(error.message().to_owned())
+        if is_config {
+            self.on_config_failure(error.message().to_owned(), cx);
         } else if let Some(turn) = cancel_turn {
-            self.cancel_failure_state(error, turn)
+            self.cancel_failure(error, turn, cx);
         } else {
-            self.disconnect_state(Some(error))
-        };
-        self.apply_transition(transition, cx);
+            self.disconnect(Some(error), cx);
+        }
     }
 
     fn spawn_reload(&mut self, session: SessionId, cx: &mut Context<Self>) {
@@ -458,58 +361,11 @@ impl Chat {
                     .await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
-                    chat.on_reloaded(reloaded, epoch, cx);
+                    chat.on_setup(reloaded, epoch, cx);
                 });
             }
         })
         .detach();
-    }
-
-    fn on_reloaded(
-        &mut self,
-        reloaded: Result<SessionSetup, AgentError>,
-        epoch: u64,
-        cx: &mut Context<Self>,
-    ) {
-        if epoch != self.session_epoch {
-            return;
-        }
-        match reloaded {
-            Err(error) => {
-                let transition = self.abandon_load_state(error);
-                self.apply_transition(transition, cx);
-            }
-            Ok(reload) => self.adopt_reloaded(reload, cx),
-        }
-    }
-
-    fn adopt_reloaded(&mut self, reloaded: SessionSetup, cx: &mut Context<Self>) {
-        let SessionSetup {
-            session,
-            connection,
-            config_options,
-            kind,
-            replay,
-        } = reloaded;
-        let session_id = session.session_id().clone();
-        let resumed = kind == SessionKind::Resumed;
-        if !resumed {
-            self.history_incomplete = false;
-        }
-        let transcript = if resumed {
-            self.transcript.clone()
-        } else {
-            Transcript::new()
-        };
-        self.stop_runner(Some(&session_id));
-        self.begin_restore_state(config_options, transcript);
-        for item in replay {
-            self.apply_replay_item(item, cx);
-        }
-        self.install_runner(connection, session, cx);
-        let transition = self.finish_restore_state();
-        self.apply_transition(transition, cx);
-        cx.notify();
     }
 
     fn install_runner(
@@ -554,14 +410,13 @@ impl Chat {
         if matches!(self.status, ChatStatus::Executing | ChatStatus::Cancelling) {
             self.history_incomplete = true;
         }
-        let transition = if self.status == ChatStatus::Loading {
-            self.abandon_load_state(AgentError::new("the connection dropped"))
+        if self.status == ChatStatus::Loading {
+            self.abandon_load(AgentError::new("the connection dropped"), cx);
         } else if matches!(self.status, ChatStatus::Idle | ChatStatus::Disconnected) {
-            self.disconnect_state(None)
+            self.disconnect(None, cx);
         } else {
-            self.disconnect_state(Some(AgentError::new("the connection dropped")))
-        };
-        self.apply_transition(transition, cx);
+            self.disconnect(Some(AgentError::new("the connection dropped")), cx);
+        }
     }
 
     fn close_abandoned_setup(&self, setup: SessionSetup) {

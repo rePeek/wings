@@ -42,8 +42,8 @@ wings/
 | `src/screen/` | 主窗口、权限弹窗、消息视图、设置对话框 | 连接、会话生命周期 |
 
 - `src/acp.rs`：`Acp` 是应用只启动一次的服务，拥有可重连的连接槽，连接任务运行在 GPUI `BackgroundExecutor` 上。启动时不连接后端；第一次需要连接时才拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 是轻量 clone，仅包含 SDK 的 `ConnectionTo<Agent>` 与能力；`Acp::connection()` 负责懒加载与失效重连，`shutdown()` 阻止新连接并关闭当前连接。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
-- `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、agent 报告的会话配置项、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法按状态生成 `Transition`，由 `Chat` 自己应用并通知渲染。
-- `src/chat/session.rs`：`Chat` 的会话生命周期与 `SessionTask`（独占 `ActiveSession<'static, Agent>`）。任务通过 `SessionTask::run()` 在 `read_update()`、配置结果、命令通道与连接终止之间选择，处理 prompt、`session/set_config_option`、取消和权限请求；ACP 更新与权限请求直接通过 `WeakEntity<Chat>` 应用，命令由 `Chat` 发送，用于解决 `ActiveSession` 的独占所有权与配置顺序。`ChatStatus`（`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`）也在这一文件。
+- `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、agent 报告的会话配置项、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法直接修改自身状态、发送命令或退回草稿，并通知渲染，不再经过中间转换对象。
+- `src/chat/session.rs`：`Chat` 的会话状态变更与 `SessionTask`（独占 `ActiveSession<'static, Agent>`）。创建、加载和恢复共用 `Chat::on_setup()` / `adopt_setup()` 初始化路径。任务通过 `SessionTask::run()` 在 `read_update()`、配置结果、命令通道与连接终止之间选择，处理 prompt、`session/set_config_option`、取消和权限请求；ACP 更新与权限请求直接通过 `WeakEntity<Chat>` 应用，命令由 `Chat` 发送，用于解决 `ActiveSession` 的独占所有权与配置顺序。`ChatStatus`（`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`）也在这一文件。
 - `src/chat/messages.rs`：`Message` / `Transcript`，只是 ACP 流式更新的 UI 数据模型。它合并文本 chunk、关联 ACP `MessageId`、更新 `ToolCall`、区分正文与思考内容。Goose 自己管理对话上下文，Wings 不重建历史再发送给 Goose。用户消息的附件折叠来源记录在 `Message::attachment_start`，发送给 ACP 的只有原生 `ContentBlock`。
 - `src/permission.rs`：按会话隔离的权限队列。同一时刻只有一个活动请求；每个请求带所属 session 与 `PermissionId`，过期弹窗无法答复替换它的请求。取消 turn 丢弃该会话待处理请求；连接丢失清空全部权限。
 - `src/chat/view.rs`：`impl Render for Chat` 与输入区、配置控件、虚拟化 transcript 渲染。`Chat` 本身就是 UI Entity，没有额外的屏幕状态同步层；`MessageView` 仍保持独立 Entity，并共享 `Arc<Message>`，让流式更新只重绘变化的那条消息。
@@ -58,7 +58,7 @@ wings/
 
 空白聊天不创建会话。连接断开后保留 `session_id` 与 transcript：下一条 prompt 触发恢复。空闲期间断线且本地历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时，只要后端支持就优先 `session/load` 并回放历史，没有 Load 能力才退回 `session/resume` 并保留“历史可能不完整”的提示。已经投递出去的 prompt 在断线时不重试，因为 Goose 可能已经执行了该轮的一部分。加载失败会把输入退回草稿；`Ctrl+N` 开启全新的空白会话。会话创建结果如果在异步返回时已经过期（例如用户已开启新会话），若后端声明支持 `session/close` 且它不是当前会话，则关闭这个被丢弃的会话。
 
-会话任务携带 `runner_generation` / `session_epoch` 校验，旧连接或旧加载的迟到结果会被丢弃。`Transition` 先处理 transcript 增量与草稿恢复，再发出至多一个会话命令或重载请求，最后通知重绘。
+会话任务携带 `runner_generation` / `session_epoch` 校验，旧连接或旧加载的迟到结果会被丢弃。创建、加载和恢复都先初始化会话，再进入同一 prompt 发送路径。
 
 ## 权限
 

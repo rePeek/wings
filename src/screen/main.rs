@@ -393,23 +393,38 @@ mod tests {
             });
         }
 
-        fn load(&self, id: &str, cx: &mut TestAppContext) {
-            let chat = cx.update(|cx| self.app.read(cx).chat.clone());
-            chat.update(cx, |chat, cx| chat.load_conversation(id.to_owned(), cx));
-            self.wait(cx, |cx| {
-                cx.update(|cx| self.app.read(cx).chat.read(cx).state()) == ChatStatus::Loading
-            });
-            let Command::Load { .. } = self.next(cx) else {
-                panic!("expected a load request");
-            };
+        fn open_session(&self, id: &str, cx: &mut TestAppContext) {
+            self.open_session_with_options(id, Vec::new(), cx);
         }
 
-        fn open_session(&self, id: &str, cx: &mut TestAppContext) {
-            self.load(id, cx);
+        fn open_session_with_options(
+            &self,
+            id: &str,
+            options: Vec<SessionConfigOption>,
+            cx: &mut TestAppContext,
+        ) {
+            self.type_and_send(cx, "open");
+            let Command::New { .. } = self.next(cx) else {
+                panic!("expected a new session request");
+            };
+            let session = SessionId::new(id.to_owned());
             self.send(
-                BackendEvent::Session(SessionEvent::Loaded {
-                    id: SessionId::new(id.to_owned()),
-                    options: Vec::new(),
+                BackendEvent::Session(SessionEvent::Created {
+                    id: session.clone(),
+                    options,
+                }),
+                cx,
+            );
+            self.wait_for_status(cx, ChatStatus::Executing);
+            let Command::Prompt { .. } = self.next(cx) else {
+                panic!("expected a prompt");
+            };
+            self.send(
+                BackendEvent::Session(SessionEvent::Finished {
+                    id: session,
+                    result: Ok(agent_client_protocol::v1::schema::PromptResponse::new(
+                        agent_client_protocol::v1::schema::StopReason::EndTurn,
+                    )),
                 }),
                 cx,
             );
@@ -604,8 +619,9 @@ mod tests {
         harness.type_and_send(cx, "hello");
         harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
-        harness.wait_messages(cx, 1);
+        harness.wait_messages(cx, 2);
 
+        harness.wait_messages(cx, 2);
         harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
         harness.wait_for_status(cx, ChatStatus::Disconnected);
         harness.type_and_send(cx, "again");
@@ -808,14 +824,19 @@ mod tests {
     fn reopening_the_current_session_does_not_close_it(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
-        chat.update(cx, |chat, cx| {
-            chat.load_conversation(SESSION.to_owned(), cx);
-        });
-        harness.wait_for_status(cx, ChatStatus::Loading);
-        let Command::Load { .. } = harness.next_raw(cx) else {
-            panic!("expected a load request");
+        harness.type_and_send(cx, "hello");
+        harness.wait_for_status(cx, ChatStatus::Executing);
+        let Command::Prompt { .. } = harness.next(cx) else {
+            panic!("expected a prompt");
         };
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, ChatStatus::Loading);
+        let Command::Load { session: id, .. } = harness.next_raw(cx) else {
+            panic!("expected a load request without closing the session");
+        };
+        assert_eq!(id, SessionId::new(SESSION));
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
                 id: SessionId::new(SESSION),
@@ -823,7 +844,10 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, ChatStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Executing);
+        let Command::Prompt { .. } = harness.next_raw(cx) else {
+            panic!("expected the new prompt after loading");
+        };
         assert!(
             harness.agents.commands().try_recv().is_err(),
             "reopening the same session must not close it"
@@ -862,7 +886,7 @@ mod tests {
         harness.type_and_send(cx, "hello");
         harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
-        harness.wait_messages(cx, 1);
+        harness.wait_messages(cx, 2);
 
         let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
         chat.update(cx, |chat, cx| chat.cancel(cx));
@@ -913,68 +937,90 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_failed_load_keeps_the_current_conversation(cx: &mut TestAppContext) {
-        let harness = open(cx);
+        let harness = open_with_agents(
+            cx,
+            TestClient::with_capabilities(
+                cx.background_executor.clone(),
+                AgentCapabilities::new().load_session(true),
+            ),
+        );
         harness.open_session(SESSION, cx);
         harness.send(history(SESSION, "current answer"), cx);
-        harness.wait_messages(cx, 1);
-
-        harness.load("session-b", cx);
-        harness.send(history("session-b", "stale history"), cx);
+        harness.wait_messages(cx, 2);
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, ChatStatus::Loading);
+        let Command::Load { session: id, .. } = harness.next(cx) else {
+            panic!("expected a load request");
+        };
+        assert_eq!(id, SessionId::new(SESSION));
         harness.send(
             BackendEvent::Session(SessionEvent::LoadFailed {
-                id: SessionId::new("session-b"),
+                id: SessionId::new(SESSION),
                 message: "load failed".into(),
             }),
             cx,
         );
-        harness.wait_for_status(cx, ChatStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
         let messages = harness.messages(cx);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].text(), "current answer");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].text(), "current answer");
         assert_eq!(harness.session_id(cx), Some(SESSION.to_owned()));
+        harness.wait_for_draft(cx, "again");
     }
 
     #[gpui_kit::test]
     fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
-        let harness = open(cx);
+        let harness = open_with_agents(
+            cx,
+            TestClient::with_capabilities(
+                cx.background_executor.clone(),
+                AgentCapabilities::new().load_session(true),
+            ),
+        );
         harness.open_session(SESSION, cx);
         harness.send(history(SESSION, "current answer"), cx);
+        harness.wait_messages(cx, 2);
         let old_view = cx.update(|cx| harness.app.read(cx).chat.read(cx).view(0));
-
-        harness.load("session-b", cx);
-        harness.send(history("session-b", "loaded history"), cx);
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, ChatStatus::Loading);
+        let Command::Load { session: id, .. } = harness.next(cx) else {
+            panic!("expected a load request");
+        };
+        assert_eq!(id, SessionId::new(SESSION));
+        harness.send(history(SESSION, "loaded history"), cx);
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
-                id: SessionId::new("session-b"),
+                id: SessionId::new(SESSION),
                 options: Vec::new(),
             }),
             cx,
         );
-        harness.wait_for_status(cx, ChatStatus::Idle);
-        harness.wait_messages(cx, 1);
+        harness.wait_for_status(cx, ChatStatus::Executing);
+        let Command::Prompt { .. } = harness.next(cx) else {
+            panic!("expected the pending prompt after loading");
+        };
+        harness.wait_messages(cx, 2);
         let messages = harness.messages(cx);
         assert_eq!(messages[0].text(), "loaded history");
+        assert_eq!(messages[1].text(), "again");
         // The screen replaced the previous conversation instead of keeping it.
-        harness.wait(cx, |cx| {
-            cx.update(|cx| harness.app.read(cx).chat.read(cx).views() == 1)
-        });
         let new_view = cx.update(|cx| harness.app.read(cx).chat.read(cx).view(0));
         assert_ne!(new_view, old_view);
-        assert_eq!(harness.session_id(cx), Some("session-b".to_owned()));
+        assert_eq!(harness.session_id(cx), Some(SESSION.to_owned()));
     }
 
     #[gpui_kit::test]
     fn a_refused_config_choice_keeps_the_session_options(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.load("session-1", cx);
-        harness.send(
-            BackendEvent::Session(SessionEvent::Loaded {
-                id: SessionId::new("session-1"),
-                options: vec![config_option("provider", "other")],
-            }),
+        harness.open_session_with_options(
+            "session-1",
+            vec![config_option("provider", "other")],
             cx,
         );
-        harness.wait_for_status(cx, ChatStatus::Idle);
         let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
         chat.update(cx, |chat, cx| {
             chat.set_config_choice(
@@ -1004,15 +1050,11 @@ mod tests {
     #[gpui_kit::test]
     fn a_config_response_wins_over_an_earlier_notification(cx: &mut TestAppContext) {
         let harness = open(cx);
-        harness.load("session-1", cx);
-        harness.send(
-            BackendEvent::Session(SessionEvent::Loaded {
-                id: SessionId::new("session-1"),
-                options: vec![config_option("provider", "other")],
-            }),
+        harness.open_session_with_options(
+            "session-1",
+            vec![config_option("provider", "other")],
             cx,
         );
-        harness.wait_for_status(cx, ChatStatus::Idle);
         let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
         chat.update(cx, |chat, cx| {
             chat.set_config_choice(
