@@ -1,10 +1,13 @@
+use crate::acp::{AcpConnection, Connection};
 use crate::chat::Chat;
 use crate::chat::model::ModelConfig;
 use crate::chat::options::AgentOptions;
+use crate::chat::runner::{DispatchItem, dispatch_items};
 use crate::chat::submission::Submission;
 use crate::chat::transcript::{Role, Transcript, TranscriptChange};
-use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::{ActiveSession, SessionMessage};
+use agent_client_protocol::{Agent as AgentRole, Error};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,7 +29,6 @@ pub enum AgentStatus {
     Executing,
     Cancelling,
     Disconnected,
-    Closed,
 }
 
 impl AgentStatus {
@@ -68,37 +70,40 @@ impl fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct SubmissionRejection {
-    pub submission: Submission,
-    pub error: AgentError,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Request {
-    LoadSession {
-        session: acp::SessionId,
-    },
+#[derive(Debug)]
+pub(crate) enum SessionCommand {
     Prompt {
-        session: acp::SessionId,
         turn: TurnId,
         content: Vec<acp::ContentBlock>,
     },
     SetConfigOption {
-        session: acp::SessionId,
         config_id: acp::SessionConfigId,
         value: acp::SessionConfigOptionValue,
     },
-    Cancel {
-        session: acp::SessionId,
-    },
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionKind {
+    New,
+    Loaded,
+    Resumed,
+}
+
+pub(crate) struct SessionSetup {
+    pub(crate) session: ActiveSession<'static, AgentRole>,
+    pub(crate) connection: Connection,
+    pub(crate) config_options: Vec<acp::SessionConfigOption>,
+    pub(crate) kind: SessionKind,
+    pub(crate) replay: Vec<DispatchItem>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Transition {
     pub(crate) state_changed: bool,
     pub(crate) transcript: Vec<TranscriptChange>,
-    pub(crate) request: Option<Request>,
+    pub(crate) reload_session: Option<acp::SessionId>,
+    pub(crate) command: Option<SessionCommand>,
     pub(crate) restore_draft: Option<String>,
 }
 
@@ -113,16 +118,24 @@ impl Transition {
         self
     }
 
-    pub(crate) fn request(mut self, request: Request) -> Self {
-        self.request = Some(request);
+    pub(crate) fn reload_session(mut self, session: acp::SessionId) -> Self {
+        self.reload_session = Some(session);
+        self
+    }
+
+    pub(crate) fn command(mut self, command: SessionCommand) -> Self {
+        self.command = Some(command);
         self
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
         self.state_changed |= other.state_changed;
         self.transcript.extend(other.transcript);
-        if other.request.is_some() {
-            self.request = other.request;
+        if other.reload_session.is_some() {
+            self.reload_session = other.reload_session;
+        }
+        if other.command.is_some() {
+            self.command = other.command;
         }
         if other.restore_draft.is_some() {
             self.restore_draft = other.restore_draft;
@@ -166,7 +179,6 @@ fn model_configuration_steps(model: &ModelConfig) -> Vec<ConfigStep> {
 pub(crate) struct ActiveTurn {
     pub(crate) id: TurnId,
     pub(crate) unsent: Option<Submission>,
-    pub(crate) start: Option<usize>,
 }
 
 pub(crate) struct PendingConfigChoice {
@@ -184,44 +196,22 @@ impl Chat {
         self.working_dir = options.working_dir.unwrap_or_default();
         self.mcp_servers = options.mcp_servers;
         self.requested = options.model;
-        self.session_model = ModelConfig::default();
         self.model_refused = None;
         self.config_options = Vec::new();
-        self.capabilities = None;
-        self.permission = None;
         self.status = AgentStatus::Loading;
         self.transcript = Transcript::new();
         self.active_turn = None;
         self.pending_config = Vec::new();
         self.pending_config_choice = None;
         self.error = None;
-        self.rejection = None;
         self.permission_queue = Default::default();
     }
 
-    pub(crate) fn set_capabilities(
-        &mut self,
-        capabilities: Option<std::sync::Arc<acp::AgentCapabilities>>,
-    ) {
-        self.capabilities = capabilities;
-    }
-
-    pub(crate) fn set_permission(
-        &mut self,
-        permission: Option<crate::chat::permission::PermissionView>,
-    ) {
-        self.permission = permission;
-    }
-
     pub(crate) fn status(&self) -> AgentStatus {
-        if self.loading || self.creating {
+        if self.switching {
             return AgentStatus::Loading;
         }
         self.status
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.status == AgentStatus::Closed
     }
 
     pub(crate) fn submit_state(
@@ -231,11 +221,7 @@ impl Chat {
         if let Some(error) = &self.model_refused {
             return Err(error.clone());
         }
-        if self.status == AgentStatus::Closed {
-            return Err(AgentError::new("the agent is closed"));
-        }
         let refusal = match self.status {
-            AgentStatus::Closed => Some("the agent is closed"),
             AgentStatus::Loading => Some("the agent is loading a session"),
             AgentStatus::Configuring if self.active_turn.is_some() => {
                 Some("a configuration change is in flight")
@@ -247,7 +233,8 @@ impl Chat {
         if let Some(message) = refusal {
             return Err(AgentError::new(message));
         }
-        let unsupported = self.capabilities.as_ref().and_then(|caps| {
+        let unsupported = self.connection.as_ref().and_then(|connection| {
+            let caps = connection.capabilities();
             let caps = &caps.prompt_capabilities;
             submission
                 .input
@@ -267,7 +254,6 @@ impl Chat {
         self.active_turn = Some(ActiveTurn {
             id,
             unsent: Some(submission),
-            start: None,
         });
         if let Some(kind) = unsupported {
             let error = AgentError::new(format!(
@@ -278,11 +264,11 @@ impl Chat {
         let transition = if self.status == AgentStatus::Disconnected {
             let session = self.session_id.clone().expect("session id");
             self.status_transition(AgentStatus::Loading)
-                .request(Request::LoadSession { session })
+                .reload_session(session)
         } else if self.status == AgentStatus::Configuring {
             Transition::default()
         } else {
-            self.prepare_prompt_for(self.session_id.clone().expect("session id"))
+            self.prepare_prompt_for()
         };
         Ok(transition)
     }
@@ -350,7 +336,6 @@ impl Chat {
                 self.pending_config.remove(0);
                 continue;
             }
-            let session = self.session_id.clone().expect("session id");
             if current.is_none() {
                 self.pending_config.remove(0);
                 if step.required {
@@ -364,8 +349,7 @@ impl Chat {
                 continue;
             }
             transition.merge(self.status_transition(AgentStatus::Configuring));
-            transition = transition.request(Request::SetConfigOption {
-                session,
+            transition = transition.command(SessionCommand::SetConfigOption {
                 config_id: acp::SessionConfigId::new(step.id),
                 value: acp::SessionConfigOptionValue::value_id(step.value),
             });
@@ -398,9 +382,6 @@ impl Chat {
         &mut self,
         options: Vec<acp::SessionConfigOption>,
     ) -> Transition {
-        if self.is_closed() {
-            return Transition::default();
-        }
         let step = self.pending_config.first().cloned();
         self.replace_options(options);
         let mut transition = self.status_transition(AgentStatus::Idle);
@@ -431,9 +412,6 @@ impl Chat {
     }
 
     pub(crate) fn on_config_failure_state(&mut self, message: String) -> Transition {
-        if self.is_closed() {
-            return Transition::default();
-        }
         self.pending_config_choice = None;
         let error = AgentError::new(message);
         self.error = Some(error.clone());
@@ -494,14 +472,9 @@ impl Chat {
             });
         }
         self.error = None;
-        let session = self.session_id.clone().expect("session id");
-        let transition =
-            self.status_transition(AgentStatus::Configuring)
-                .request(Request::SetConfigOption {
-                    session,
-                    config_id,
-                    value,
-                });
+        let transition = self
+            .status_transition(AgentStatus::Configuring)
+            .command(SessionCommand::SetConfigOption { config_id, value });
         Ok(transition)
     }
 
@@ -559,9 +532,6 @@ impl Chat {
     }
 
     pub(crate) fn disconnect_state(&mut self, error: Option<AgentError>) -> Transition {
-        if self.is_closed() {
-            return Transition::default();
-        }
         if let Some(choice) = self.pending_config_choice.take() {
             self.requested = choice.recovery_model;
         }
@@ -587,17 +557,14 @@ impl Chat {
         if self.status != AgentStatus::Executing {
             return Err(AgentError::new("the agent is not answering"));
         }
-        let session = self.session_id.clone().expect("session id");
+        self.permission_queue.cancel();
         let transition = self
             .status_transition(AgentStatus::Cancelling)
-            .request(Request::Cancel { session });
+            .command(SessionCommand::Cancel);
         Ok(transition)
     }
 
     pub(crate) fn apply_update_state(&mut self, update: acp::SessionUpdate) -> Transition {
-        if self.is_closed() {
-            return Transition::default();
-        }
         let update = match update {
             acp::SessionUpdate::AvailableCommandsUpdate(_) => return Transition::default(),
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
@@ -618,9 +585,10 @@ impl Chat {
         turn: TurnId,
         result: Result<acp::PromptResponse, Error>,
     ) -> Transition {
-        if self.is_closed() || self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
+        if self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
             return Transition::default();
         }
+        self.permission_queue.cancel();
         let mut transition = Transition::default();
         match result {
             Err(error) => {
@@ -642,42 +610,20 @@ impl Chat {
         transition
     }
 
-    pub(crate) fn on_dispatch_failure_state(
-        &mut self,
-        request: &Request,
-        error: AgentError,
-    ) -> Transition {
-        match request {
-            Request::Cancel { .. } => {
-                self.error = Some(error);
-                self.status_transition(AgentStatus::Executing)
-            }
-            Request::SetConfigOption { .. } => {
-                self.pending_config_choice = None;
-                self.disconnect_state(Some(error))
-            }
-            _ => self.disconnect_state(Some(error)),
-        }
+    pub(crate) fn cancel_failure_state(&mut self, error: AgentError) -> Transition {
+        self.error = Some(error);
+        self.status_transition(AgentStatus::Executing)
     }
 
-    pub(crate) fn record_prompt_handoff_state(&mut self, request: &Request) -> Transition {
-        let Request::Prompt { turn, content, .. } = request else {
-            return Transition::default();
-        };
-        let Some(active) = self
-            .active_turn
-            .as_mut()
-            .filter(|active| active.id == *turn)
-        else {
+    pub(crate) fn record_prompt_handoff_state(&mut self, turn: TurnId) -> Transition {
+        let Some(active) = self.active_turn.as_mut().filter(|active| active.id == turn) else {
             return Transition::default();
         };
         let Some(submission) = active.unsent.take() else {
             return Transition::default();
         };
-        let change = self.transcript.push_submission(submission, content);
-        if let TranscriptChange::Appended { index } = change {
-            active.start = Some(index);
-        }
+        let content = submission.assemble();
+        let change = self.transcript.push_submission(submission, &content);
         Transition::default().transcript_change(change)
     }
 
@@ -689,26 +635,24 @@ impl Chat {
         Transition::default().state_changed()
     }
 
-    fn prepare_prompt_for(&mut self, session: acp::SessionId) -> Transition {
+    fn prepare_prompt_for(&mut self) -> Transition {
         let Some(active) = &self.active_turn else {
             return Transition::default();
         };
         let Some(submission) = &active.unsent else {
             return Transition::default();
         };
-        let request = Request::Prompt {
-            session,
+        let command = SessionCommand::Prompt {
             turn: active.id,
             content: submission.assemble(),
         };
         self.error = None;
         self.status_transition(AgentStatus::Executing)
-            .request(request)
+            .command(command)
     }
 
     fn prepare_pending_prompt(&mut self) -> Transition {
-        let session = self.session_id.clone().expect("session id");
-        self.prepare_prompt_for(session)
+        self.prepare_prompt_for()
     }
 
     fn refuse_model(&mut self, error: AgentError) -> Transition {
@@ -729,8 +673,7 @@ impl Chat {
             return Transition::default();
         };
         let draft = submission.input_text();
-        self.error = Some(error.clone());
-        self.rejection = Some(SubmissionRejection { submission, error });
+        self.error = Some(error);
         self.active_turn = None;
         let mut transition = Transition::default().state_changed();
         transition.restore_draft = Some(draft);
@@ -739,24 +682,219 @@ impl Chat {
 
     fn settle(&mut self) -> Transition {
         self.active_turn = None;
+        self.permission_queue.cancel();
         Transition::default().state_changed()
     }
 
     fn replace_options(&mut self, options: Vec<acp::SessionConfigOption>) {
         self.config_options = options;
-        self.sync_model();
-    }
-
-    fn sync_model(&mut self) {
-        if let Some(provider) = self.reported_option_value("provider") {
-            self.session_model.provider_id = provider;
-        }
-        if let Some(model) = self.reported_option_value("model") {
-            self.session_model.model_id = model;
-        }
-        self.session_model.thinking_effort = self.reported_option_value("thinking_effort");
         if self.model_refused.is_some() && self.requested_model_is_applied() {
             self.model_refused = None;
+        }
+    }
+}
+
+impl AcpConnection {
+    #[cfg(test)]
+    pub(crate) async fn connection(&self) -> Result<Connection, AgentError> {
+        self.ensure_connection().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn capabilities(
+        &self,
+    ) -> Result<std::sync::Arc<acp::AgentCapabilities>, AgentError> {
+        let connection = self.connection().await?;
+        Ok(connection.capabilities())
+    }
+
+    pub(crate) async fn create_session(
+        &self,
+        options: AgentOptions,
+    ) -> Result<SessionSetup, AgentError> {
+        let manager = self.clone();
+        let runtime = self.runtime().clone();
+        runtime
+            .spawn(async move {
+                let working_dir = manager.working_dir().to_path_buf();
+                let options = options.resolved(&working_dir);
+                let connection = manager.ensure_connection().await?;
+                let request =
+                    acp::NewSessionRequest::new(options.working_dir.unwrap_or(working_dir))
+                        .mcp_servers(options.mcp_servers);
+                let setup = connection
+                    .to()
+                    .build_session_from(request)
+                    .block_task()
+                    .start_session()
+                    .await
+                    .map_err(AgentError::from_any)?;
+                Ok(SessionSetup {
+                    session: setup.session,
+                    connection,
+                    config_options: setup.response.config_options.unwrap_or_default(),
+                    kind: SessionKind::New,
+                    replay: Vec::new(),
+                })
+            })
+            .await
+            .map_err(AgentError::from_any)?
+    }
+
+    pub(crate) async fn open_session(
+        &self,
+        session: acp::SessionId,
+    ) -> Result<SessionSetup, AgentError> {
+        let manager = self.clone();
+        let runtime = self.runtime().clone();
+        runtime
+            .spawn(async move {
+                let connection = manager.ensure_connection().await?;
+                if !connection.supports_load() {
+                    return Err(AgentError::new(
+                        "the backend does not advertise session loading",
+                    ));
+                }
+                let setup = connection
+                    .to()
+                    .load_session(session, manager.working_dir())
+                    .block_task()
+                    .start_session()
+                    .await
+                    .map_err(AgentError::from_any)?;
+                let mut active = setup.session;
+                let replay = collect_replay(&mut active)
+                    .await
+                    .map_err(AgentError::from_any)?;
+                Ok(SessionSetup {
+                    session: active,
+                    connection,
+                    config_options: setup.response.config_options.unwrap_or_default(),
+                    kind: SessionKind::Loaded,
+                    replay,
+                })
+            })
+            .await
+            .map_err(AgentError::from_any)?
+    }
+
+    pub(crate) async fn reload_session(
+        &self,
+        session: acp::SessionId,
+        working_dir: std::path::PathBuf,
+        mcp_servers: Vec<acp::McpServer>,
+    ) -> Result<SessionSetup, AgentError> {
+        let manager = self.clone();
+        let runtime = self.runtime().clone();
+        runtime
+            .spawn(async move {
+                let connection = manager.ensure_connection().await?;
+                let resume = connection.supports_resume();
+                if !resume && !connection.supports_load() {
+                    return Err(AgentError::new(
+                        "the backend does not advertise session loading",
+                    ));
+                }
+                let (mut active, config_options) = if resume {
+                    let setup = connection
+                        .to()
+                        .resume_session_from(
+                            acp::ResumeSessionRequest::new(session, working_dir)
+                                .mcp_servers(mcp_servers),
+                        )
+                        .block_task()
+                        .start_session()
+                        .await
+                        .map_err(AgentError::from_any)?;
+                    (
+                        setup.session,
+                        setup.response.config_options.unwrap_or_default(),
+                    )
+                } else {
+                    let setup = connection
+                        .to()
+                        .load_session_from(
+                            acp::LoadSessionRequest::new(session, working_dir)
+                                .mcp_servers(mcp_servers),
+                        )
+                        .block_task()
+                        .start_session()
+                        .await
+                        .map_err(AgentError::from_any)?;
+                    (
+                        setup.session,
+                        setup.response.config_options.unwrap_or_default(),
+                    )
+                };
+                let replay = if resume {
+                    Vec::new()
+                } else {
+                    collect_replay(&mut active)
+                        .await
+                        .map_err(AgentError::from_any)?
+                };
+                Ok(SessionSetup {
+                    session: active,
+                    connection,
+                    config_options,
+                    kind: if resume {
+                        SessionKind::Resumed
+                    } else {
+                        SessionKind::Loaded
+                    },
+                    replay,
+                })
+            })
+            .await
+            .map_err(AgentError::from_any)?
+    }
+
+    pub(crate) async fn list_sessions(
+        &self,
+        request: acp::ListSessionsRequest,
+    ) -> Result<acp::ListSessionsResponse, AgentError> {
+        if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+            return Err(AgentError::new(
+                "the session listing directory must be absolute",
+            ));
+        }
+        let manager = self.clone();
+        let runtime = self.runtime().clone();
+        runtime
+            .spawn(async move {
+                let connection = manager.ensure_connection().await?;
+                if !connection.supports_list() {
+                    return Err(AgentError::new(
+                        "the backend does not advertise session listing",
+                    ));
+                }
+                connection
+                    .to()
+                    .send_request(request)
+                    .block_task()
+                    .await
+                    .map_err(AgentError::from_any)
+            })
+            .await
+            .map_err(AgentError::from_any)?
+    }
+}
+
+async fn collect_replay(
+    session: &mut ActiveSession<'static, AgentRole>,
+) -> Result<Vec<DispatchItem>, Error> {
+    let mut items = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            message = session.read_update() => Some(message),
+            _ = tokio::task::yield_now() => None,
+        };
+        let Some(message) = next else {
+            return Ok(items);
+        };
+        if let SessionMessage::Message(dispatch) = message? {
+            items.extend(dispatch_items(dispatch).await?);
         }
     }
 }

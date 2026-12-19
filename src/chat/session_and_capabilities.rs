@@ -1,12 +1,13 @@
-use crate::acp::DispatchItem;
 use crate::chat::options::AgentOptions;
+use crate::chat::runner::{DispatchItem, RunnerEvent, spawn_runner};
 use crate::chat::schema::{
     AgentCapabilities, ContentBlock, ContentChunk, ListSessionsRequest, ListSessionsResponse,
-    McpServer, SessionId, SessionInfo, SessionNotification, SessionUpdate,
+    McpServer, SessionConfigOptionValue, SessionId, SessionInfo, SessionNotification,
+    SessionUpdate,
 };
+use crate::chat::session::{SessionCommand, SessionKind};
 use crate::chat::testing::{BackendEvent, Command, SessionEvent, TestClient};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 #[tokio::test]
 async fn capabilities_and_create_session_use_options() {
@@ -44,10 +45,6 @@ async fn capabilities_and_create_session_use_options() {
         .await;
     let started = created.await.unwrap().unwrap();
     assert_eq!(started.session.session_id(), &SessionId::new("created"));
-    assert!(Arc::ptr_eq(
-        &started.capabilities,
-        &started.connection.capabilities()
-    ));
     backend.client().shutdown().await.unwrap();
 }
 
@@ -75,7 +72,7 @@ async fn open_session_loads_and_collects_replay() {
         }))
         .await;
     let reloaded = opened.await.unwrap().unwrap();
-    assert!(!reloaded.resume);
+    assert_eq!(reloaded.kind, SessionKind::Loaded);
     assert!(reloaded.replay.iter().any(|item| matches!(
         item,
         DispatchItem::Update(SessionUpdate::AgentMessageChunk(_))
@@ -120,7 +117,7 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing() {
         }))
         .await;
     let reloaded = reloaded.await.unwrap().unwrap();
-    assert!(reloaded.resume);
+    assert_eq!(reloaded.kind, SessionKind::Resumed);
     assert!(reloaded.replay.is_empty());
 
     let load_only = TestClient::with_capabilities(AgentCapabilities::new().load_session(true));
@@ -153,7 +150,7 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing() {
         }))
         .await;
     let reloaded = reloaded.await.unwrap().unwrap();
-    assert!(!reloaded.resume);
+    assert_eq!(reloaded.kind, SessionKind::Loaded);
     assert_eq!(reloaded.replay.len(), 1);
     backend.client().shutdown().await.unwrap();
     load_only.client().shutdown().await.unwrap();
@@ -216,5 +213,68 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend() {
         "hello"
     );
     assert_eq!(started.session.session_id(), &SessionId::new("one"));
+    backend.client().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_update_arriving_before_a_config_response_is_applied_first() {
+    let backend = TestClient::start();
+    let client = backend.client().clone();
+    let created = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .create_session(AgentOptions::default())
+                .await
+                .unwrap()
+        }
+    });
+    backend.create_request().await;
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Created {
+            id: SessionId::new("one"),
+            options: vec![],
+        }))
+        .await;
+    let setup = created.await.unwrap();
+    let (events_tx, events_rx) = async_channel::unbounded();
+    let commands = spawn_runner(
+        client.runtime().clone(),
+        setup.connection,
+        setup.session,
+        events_tx,
+    );
+    commands
+        .try_send(SessionCommand::SetConfigOption {
+            config_id: "model".into(),
+            value: SessionConfigOptionValue::value_id("next"),
+        })
+        .unwrap();
+    let Command::SetConfigOption { .. } = backend.next().await else {
+        panic!("expected a config request");
+    };
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Update(Box::new(
+            SessionNotification::new(
+                SessionId::new("one"),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new("before".into())),
+            ),
+        ))))
+        .await;
+    backend
+        .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
+            id: SessionId::new("one"),
+            options: vec![],
+        }))
+        .await;
+    assert!(matches!(
+        events_rx.recv().await.unwrap(),
+        RunnerEvent::Update(SessionUpdate::AgentMessageChunk(_))
+    ));
+    assert!(matches!(
+        events_rx.recv().await.unwrap(),
+        RunnerEvent::ConfigFinished(Ok(_))
+    ));
+    drop(commands);
     backend.client().shutdown().await.unwrap();
 }

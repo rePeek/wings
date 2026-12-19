@@ -231,9 +231,7 @@ impl MainScreen {
             .cwd(std::env::current_dir().ok())
             .cursor(cursor.clone());
         let spawned = cx.spawn_in(window, async move |screen, cx| {
-            let page = cx
-                .background_spawn(async move { client.list_sessions(request).await })
-                .await;
+            let page = client.list_sessions(request).await;
             let _ = screen.update_in(cx, |screen, _, cx| {
                 if screen.listing_generation != generation {
                     return;
@@ -781,6 +779,82 @@ mod tests {
         })
         .unwrap();
         assert_eq!(harness.next(cx), Command::Cancel(SESSION.into()));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_conversation_dismisses_a_pending_creation(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.type_and_send(cx, "first");
+        let Command::New { .. } = harness.next(cx) else {
+            panic!("expected a new session request");
+        };
+        harness.wait_for_status(cx, AgentStatus::Loading);
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::keys::NewSession), cx);
+        })
+        .unwrap();
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("stale-session"),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        assert_eq!(harness.state(cx), AgentStatus::Idle);
+        assert_eq!(harness.session_id(cx), None);
+        assert!(harness.messages(cx).is_empty());
+        assert!(harness.no_commands());
+    }
+
+    #[gpui_kit::test]
+    fn reopening_the_current_session_does_not_close_it(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_session(SESSION, cx);
+        let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
+        chat.update(cx, |chat, cx| {
+            chat.load_conversation(SESSION.to_owned(), cx);
+        });
+        harness.wait_for_status(cx, AgentStatus::Loading);
+        let Command::Load { .. } = harness.next_raw(cx) else {
+            panic!("expected a load request");
+        };
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new(SESSION),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, AgentStatus::Idle);
+        assert!(
+            harness.agents.commands().try_recv().is_err(),
+            "reopening the same session must not close it"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cancel_answers_a_pending_permission(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_session(SESSION, cx);
+        harness.type_and_send(cx, "hello");
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        assert!(matches!(harness.next(cx), Command::Prompt { .. }));
+        let (permission, mut reply) = crate::chat::testing::fixtures::permission(SESSION);
+        harness.send(BackendEvent::Permission(Box::new(permission)), cx);
+        harness.wait(cx, |cx| {
+            cx.update(|cx| harness.app.read(cx).permission.is_some())
+        });
+
+        let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
+        chat.update(cx, |chat, cx| chat.cancel(cx));
+        assert_eq!(harness.next(cx), Command::Cancel(SESSION.into()));
+        reply.assert_cancelled();
+        harness.wait(cx, |cx| {
+            cx.update(|cx| {
+                harness.app.read(cx).chat.read(cx).permission().is_none()
+                    && harness.app.read(cx).permission.is_none()
+            })
+        });
     }
 
     #[gpui_kit::test]

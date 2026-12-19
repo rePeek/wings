@@ -27,16 +27,17 @@ pub use submission::Submission;
 pub use transcript::MessageId;
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 
-use crate::acp::{Connection, DispatchItem, PendingPermission, SessionReload, SessionStart};
+use crate::acp::Connection;
 use crate::chat::options::AgentOptions;
-use crate::chat::permission::PermissionQueue;
-use crate::chat::runner::{RunnerCommand, RunnerEvent, next_event, spawn_runner};
+use crate::chat::permission::{PendingPermission, PermissionQueue};
+use crate::chat::runner::{DispatchItem, RunnerEvent, spawn_runner};
 use crate::chat::schema::{
-    AgentCapabilities, McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
+    McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
 };
 use crate::chat::session::{
-    ActiveTurn, ConfigStep, PendingConfigChoice, Request, SubmissionRejection, Transition,
+    ActiveTurn, ConfigStep, PendingConfigChoice, SessionCommand, SessionKind, SessionSetup,
+    Transition,
 };
 use crate::chat::submission::Submission as ChatSubmission;
 use crate::chat::transcript::Transcript;
@@ -57,10 +58,6 @@ pub(crate) enum ChatEvent {
 
 impl EventEmitter<ChatEvent> for Chat {}
 
-struct RunnerHandle {
-    commands: async_channel::Sender<RunnerCommand>,
-}
-
 pub(crate) struct Chat {
     client: AcpConnection,
     /// The model the next conversation starts on when the agent reports no
@@ -71,26 +68,21 @@ pub(crate) struct Chat {
     working_dir: PathBuf,
     mcp_servers: Vec<McpServer>,
     requested: ModelConfig,
-    session_model: ModelConfig,
     model_refused: Option<AgentError>,
     config_options: Vec<SessionConfigOption>,
-    capabilities: Option<Arc<AgentCapabilities>>,
-    permission: Option<PermissionView>,
     status: AgentStatus,
     transcript: Transcript,
     active_turn: Option<ActiveTurn>,
     pending_config: Vec<ConfigStep>,
     pending_config_choice: Option<PendingConfigChoice>,
     error: Option<AgentError>,
-    rejection: Option<SubmissionRejection>,
     permission_queue: PermissionQueue,
-    loading: bool,
-    creating: bool,
+    switching: bool,
 
     /// Why the last picked session or created session could not be shown.
     load_error: Option<AgentError>,
-    connection: Option<Arc<Connection>>,
-    runner: Option<RunnerHandle>,
+    connection: Option<Connection>,
+    runner: Option<async_channel::Sender<SessionCommand>>,
     runner_generation: u64,
     session_epoch: u64,
     _events: Option<Task<()>>,
@@ -107,21 +99,16 @@ impl Chat {
             working_dir,
             mcp_servers: Vec::new(),
             requested: model,
-            session_model: ModelConfig::default(),
             model_refused: None,
             config_options: Vec::new(),
-            capabilities: None,
-            permission: None,
             status: AgentStatus::Idle,
             transcript: Transcript::new(),
             active_turn: None,
             pending_config: Vec::new(),
             pending_config_choice: None,
             error: None,
-            rejection: None,
             permission_queue: PermissionQueue::new(),
-            loading: false,
-            creating: false,
+            switching: false,
             load_error: None,
             connection: None,
             runner: None,
@@ -146,7 +133,8 @@ impl Chat {
         let submission = ChatSubmission::from(text.clone());
 
         if self.session_id.is_none() {
-            self.creating = true;
+            self.switching = true;
+            let epoch = self.session_epoch;
             cx.notify();
             let client = self.client.clone();
             let model = self.next_model();
@@ -157,12 +145,10 @@ impl Chat {
             };
             let chat = cx.weak_entity();
             cx.spawn(async move |_, cx| {
-                let started = cx
-                    .background_spawn(async move { client.create_session(options).await })
-                    .await;
+                let started = client.create_session(options).await;
                 if let Some(chat) = chat.upgrade() {
                     chat.update(cx, |chat, cx| {
-                        chat.on_started(started, submission, text, cx);
+                        chat.on_started(started, submission, text, epoch, cx);
                     });
                 }
             })
@@ -182,12 +168,16 @@ impl Chat {
 
     fn on_started(
         &mut self,
-        started: Result<SessionStart, AgentError>,
+        started: Result<SessionSetup, AgentError>,
         submission: ChatSubmission,
         text: String,
+        epoch: u64,
         cx: &mut Context<Self>,
     ) {
-        self.creating = false;
+        if epoch != self.session_epoch {
+            return;
+        }
+        self.switching = false;
         match started {
             Err(error) => {
                 self.load_error = Some(error);
@@ -195,7 +185,13 @@ impl Chat {
                 cx.notify();
             }
             Ok(start) => {
-                self.stop_runner();
+                let SessionSetup {
+                    session,
+                    connection,
+                    config_options,
+                    ..
+                } = start;
+                self.stop_runner(Some(session.session_id()));
                 self.session_epoch = self.session_epoch.wrapping_add(1);
                 let model = self.next_model();
                 let options = AgentOptions {
@@ -203,11 +199,10 @@ impl Chat {
                     working_dir: Some(self.working_dir.clone()),
                     mcp_servers: Vec::new(),
                 };
-                self.init_state(start.session.session_id().clone(), options);
-                self.capabilities = Some(start.capabilities);
-                self.connection = Some(start.connection.clone());
-                let activation = self.activate_state(start.config_options, Vec::new());
-                self.install_runner(start.connection, start.session, cx);
+                self.init_state(session.session_id().clone(), options);
+                self.connection = Some(connection.clone());
+                let activation = self.activate_state(config_options, Vec::new());
+                self.install_runner(connection, session, cx);
                 self.apply_transition(activation, cx);
                 match self.submit_state(submission) {
                     Ok(transition) => self.apply_transition(transition, cx),
@@ -239,25 +234,20 @@ impl Chat {
             return;
         }
         self.model = self.next_model();
-        self.stop_runner();
+        self.stop_runner(None);
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.session_id = None;
         self.status = AgentStatus::Idle;
         self.requested = self.model.clone();
-        self.session_model = ModelConfig::default();
         self.model_refused = None;
         self.config_options.clear();
-        self.capabilities = None;
-        self.permission = None;
         self.transcript = Transcript::new();
         self.active_turn = None;
         self.pending_config.clear();
         self.pending_config_choice = None;
         self.error = None;
-        self.rejection = None;
-        self.permission_queue = PermissionQueue::new();
-        self.loading = false;
-        self.creating = false;
+        self.permission_queue.cancel();
+        self.switching = false;
         self.load_error = None;
         self.connection = None;
         self._events = None;
@@ -272,15 +262,14 @@ impl Chat {
         if !self.state().is_ready() {
             return;
         }
-        self.loading = true;
+        self.switching = true;
+        self.session_epoch = self.session_epoch.wrapping_add(1);
         let client = self.client.clone();
         let session = SessionId::new(session);
         let epoch = self.session_epoch;
         let chat = cx.weak_entity();
         self._loading = Some(cx.spawn(async move |_, cx| {
-            let opened = cx
-                .background_spawn(async move { client.open_session(session).await })
-                .await;
+            let opened = client.open_session(session).await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
                     chat.on_opened(opened, epoch, cx);
@@ -292,14 +281,14 @@ impl Chat {
 
     fn on_opened(
         &mut self,
-        opened: Result<SessionReload, AgentError>,
+        opened: Result<SessionSetup, AgentError>,
         epoch: u64,
         cx: &mut Context<Self>,
     ) {
         if epoch != self.session_epoch {
             return;
         }
-        self.loading = false;
+        self.switching = false;
         match opened {
             Err(error) => {
                 self.load_error = Some(error);
@@ -312,10 +301,17 @@ impl Chat {
         }
     }
 
-    fn adopt_opened(&mut self, reload: SessionReload, cx: &mut Context<Self>) {
-        self.stop_runner();
+    fn adopt_opened(&mut self, reload: SessionSetup, cx: &mut Context<Self>) {
+        let SessionSetup {
+            session,
+            connection,
+            config_options,
+            replay,
+            ..
+        } = reload;
+        let session_id = session.session_id().clone();
+        self.stop_runner(Some(&session_id));
         self.session_epoch = self.session_epoch.wrapping_add(1);
-        let session_id = reload.session.session_id().clone();
         let working_dir = self.working_dir.clone();
         self.init_state(
             session_id,
@@ -324,16 +320,14 @@ impl Chat {
                 ..Default::default()
             },
         );
-        self.loading = false;
-        self.creating = false;
+        self.switching = false;
         self.load_error = None;
-        self.capabilities = Some(reload.capabilities);
-        self.connection = Some(reload.connection.clone());
-        self.begin_restore_state(reload.config_options, Transcript::new());
-        for item in reload.replay {
+        self.connection = Some(connection.clone());
+        self.begin_restore_state(config_options, Transcript::new());
+        for item in replay {
             self.apply_replay_item(item, cx);
         }
-        self.install_runner(reload.connection, reload.session, cx);
+        self.install_runner(connection, session, cx);
         let transition = self.finish_restore_state();
         self.apply_transition(transition, cx);
         cx.notify();
@@ -387,7 +381,7 @@ impl Chat {
     }
 
     pub(crate) fn permission(&self) -> Option<PermissionView> {
-        self.permission.clone()
+        self.permission_queue.view()
     }
 
     pub(crate) fn resolve_permission(
@@ -397,16 +391,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> bool {
         let resolved = self.permission_queue.resolve(id, selection);
-        self.sync_permission(cx);
-        resolved
-    }
-
-    pub(crate) fn sync_permission(&mut self, cx: &mut Context<Self>) {
-        let view = self.permission_queue.view();
-        if view != self.permission {
-            self.permission = view;
+        if resolved {
             cx.notify();
         }
+        resolved
     }
 
     pub(crate) fn state(&self) -> AgentStatus {
@@ -447,61 +435,32 @@ impl Chat {
         if let Some(text) = transition.restore_draft.take() {
             cx.emit(ChatEvent::RestoreDraft(text));
         }
-        if let Some(request) = transition.request.take() {
-            self.dispatch_request(request, cx);
+        if let Some(session) = transition.reload_session.take() {
+            self.spawn_reload(session, cx);
+        }
+        if let Some(command) = transition.command.take() {
+            self.dispatch_command(command, cx);
         }
         if transition.state_changed {
             cx.notify();
         }
     }
 
-    fn dispatch_request(&mut self, request: Request, cx: &mut Context<Self>) {
-        match &request {
-            Request::Prompt { turn, content, .. } => {
-                if let Some(runner) = &self.runner
-                    && runner
-                        .commands
-                        .try_send(RunnerCommand::Prompt {
-                            turn: *turn,
-                            content: content.clone(),
-                        })
-                        .is_ok()
-                {
-                    return;
-                }
-            }
-            Request::SetConfigOption {
-                config_id, value, ..
-            } => {
-                if let Some(runner) = &self.runner
-                    && runner
-                        .commands
-                        .try_send(RunnerCommand::SetConfigOption {
-                            config_id: config_id.clone(),
-                            value: value.clone(),
-                        })
-                        .is_ok()
-                {
-                    return;
-                }
-            }
-            Request::Cancel { .. } => {
-                if let Some(runner) = &self.runner
-                    && runner.commands.try_send(RunnerCommand::Cancel).is_ok()
-                {
-                    return;
-                }
-            }
-            Request::LoadSession { session } => {
-                self.spawn_reload(session.clone(), cx);
-                return;
-            }
+    fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
+        let is_config = matches!(&command, SessionCommand::SetConfigOption { .. });
+        let is_cancel = matches!(&command, SessionCommand::Cancel);
+        if let Some(runner) = &self.runner
+            && runner.try_send(command).is_ok()
+        {
+            return;
         }
         let error = AgentError::new("the agent is not connected");
-        let transition = if matches!(request, Request::SetConfigOption { .. }) {
+        let transition = if is_config {
             self.on_config_failure_state(error.message().to_owned())
+        } else if is_cancel {
+            self.cancel_failure_state(error)
         } else {
-            self.on_dispatch_failure_state(&request, error)
+            self.disconnect_state(Some(error))
         };
         self.apply_transition(transition, cx);
     }
@@ -513,12 +472,8 @@ impl Chat {
         let epoch = self.session_epoch;
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let reloaded = cx
-                .background_spawn(async move {
-                    client
-                        .reload_session(session, working_dir, mcp_servers)
-                        .await
-                })
+            let reloaded = client
+                .reload_session(session, working_dir, mcp_servers)
                 .await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
@@ -531,7 +486,7 @@ impl Chat {
 
     fn on_reloaded(
         &mut self,
-        reloaded: Result<SessionReload, AgentError>,
+        reloaded: Result<SessionSetup, AgentError>,
         epoch: u64,
         cx: &mut Context<Self>,
     ) {
@@ -547,21 +502,27 @@ impl Chat {
         }
     }
 
-    fn adopt_reloaded(&mut self, reload: SessionReload, cx: &mut Context<Self>) {
-        let resume = reload.resume;
-        let transcript = if resume {
+    fn adopt_reloaded(&mut self, reloaded: SessionSetup, cx: &mut Context<Self>) {
+        let SessionSetup {
+            session,
+            connection,
+            config_options,
+            kind,
+            replay,
+        } = reloaded;
+        let session_id = session.session_id().clone();
+        let transcript = if kind == SessionKind::Resumed {
             self.transcript.clone()
         } else {
             Transcript::new()
         };
-        self.stop_runner();
-        self.capabilities = Some(reload.capabilities.clone());
-        self.connection = Some(reload.connection.clone());
-        self.begin_restore_state(reload.config_options, transcript);
-        for item in reload.replay {
+        self.stop_runner(Some(&session_id));
+        self.connection = Some(connection.clone());
+        self.begin_restore_state(config_options, transcript);
+        for item in replay {
             self.apply_replay_item(item, cx);
         }
-        self.install_runner(reload.connection, reload.session, cx);
+        self.install_runner(connection, session, cx);
         let transition = self.finish_restore_state();
         self.apply_transition(transition, cx);
         cx.notify();
@@ -569,7 +530,7 @@ impl Chat {
 
     fn install_runner(
         &mut self,
-        connection: Arc<Connection>,
+        connection: Connection,
         session: agent_client_protocol::v1::ActiveSession<'static, AgentRole>,
         cx: &mut Context<Self>,
     ) {
@@ -577,16 +538,15 @@ impl Chat {
         self.runner_generation = self.runner_generation.wrapping_add(1);
         let generation = self.runner_generation;
         let (events_tx, events_rx) = async_channel::unbounded();
-        let commands = spawn_runner(
+        self.runner = Some(spawn_runner(
             self.client.runtime().clone(),
             connection,
             session,
             events_tx,
-        );
-        self.runner = Some(RunnerHandle { commands });
+        ));
         let chat = cx.weak_entity();
         self._events = Some(cx.spawn(async move |_, cx| {
-            while let Some(event) = next_event(&events_rx).await {
+            while let Ok(event) = events_rx.recv().await {
                 let Some(chat) = chat.upgrade() else {
                     return;
                 };
@@ -614,28 +574,15 @@ impl Chat {
             RunnerEvent::Permission(permission) => {
                 self.enqueue_permission(permission, cx);
             }
-            RunnerEvent::PromptAccepted { turn, content } => {
-                let Some(session) = self.session_id.clone() else {
-                    return;
-                };
-                let request = Request::Prompt {
-                    session,
-                    turn,
-                    content,
-                };
-                let transition = self.record_prompt_handoff_state(&request);
+            RunnerEvent::PromptAccepted { turn } => {
+                let transition = self.record_prompt_handoff_state(turn);
                 self.apply_transition(transition, cx);
             }
             RunnerEvent::PromptRejected { turn, error } => {
-                let Some(session) = self.session_id.clone() else {
+                if self.active_turn_id() != Some(turn) {
                     return;
-                };
-                let request = Request::Prompt {
-                    session,
-                    turn,
-                    content: Vec::new(),
-                };
-                let transition = self.on_dispatch_failure_state(&request, error);
+                }
+                let transition = self.disconnect_state(Some(error));
                 self.apply_transition(transition, cx);
             }
             RunnerEvent::PromptFinished(result) => {
@@ -652,11 +599,7 @@ impl Chat {
                 self.apply_transition(transition, cx);
             }
             RunnerEvent::CancelFailed(error) => {
-                let Some(session) = self.session_id.clone() else {
-                    return;
-                };
-                let request = Request::Cancel { session };
-                let transition = self.on_dispatch_failure_state(&request, error);
+                let transition = self.cancel_failure_state(error);
                 self.apply_transition(transition, cx);
             }
             RunnerEvent::Disconnected => self.on_disconnected(cx),
@@ -668,14 +611,19 @@ impl Chat {
             permission.select(None);
             return;
         }
+        let before = self.permission_queue.view().map(|view| view.id);
         self.permission_queue.request(permission);
-        self.sync_permission(cx);
+        if self.permission_queue.view().map(|view| view.id) != before {
+            cx.notify();
+        }
     }
 
     fn on_disconnected(&mut self, cx: &mut Context<Self>) {
         self.permission_queue.cancel();
-        self.set_permission(None);
-        self.set_capabilities(None);
+        self.connection = None;
+        self.runner = None;
+        self._events = None;
+        self.runner_generation = self.runner_generation.wrapping_add(1);
         let transition = if self.status == AgentStatus::Loading {
             self.abandon_load_state(AgentError::new("the connection dropped"))
         } else if matches!(self.status, AgentStatus::Idle | AgentStatus::Disconnected) {
@@ -683,15 +631,16 @@ impl Chat {
         } else {
             self.disconnect_state(Some(AgentError::new("the connection dropped")))
         };
-        self.runner = None;
-        self.runner_generation = self.runner_generation.wrapping_add(1);
         self.apply_transition(transition, cx);
     }
 
-    fn stop_runner(&mut self) {
-        if let Some(connection) = self.connection.clone()
-            && self.status != AgentStatus::Closed
-            && self.status != AgentStatus::Loading
+    fn stop_runner(&mut self, keep_session: Option<&SessionId>) {
+        let same_session = matches!(
+            (&self.session_id, keep_session),
+            (Some(old), Some(keep)) if old == keep
+        );
+        if !same_session
+            && let Some(connection) = self.connection.clone()
             && connection.supports_close()
             && let Some(session) = self.session_id.clone()
         {
@@ -701,7 +650,6 @@ impl Chat {
                 .detach();
         }
         self.permission_queue.cancel();
-        self.permission = None;
         self.runner = None;
         self._events = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);

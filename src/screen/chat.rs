@@ -158,8 +158,7 @@ impl ChatScreen {
             AgentStatus::Executing => Some("Generating…"),
             AgentStatus::Cancelling => Some("Stopping…"),
             AgentStatus::Disconnected => Some("Disconnected · press Enter to reconnect"),
-            AgentStatus::Configuring | AgentStatus::Closed => None,
-            AgentStatus::Idle => None,
+            AgentStatus::Configuring | AgentStatus::Idle => None,
         }
     }
 

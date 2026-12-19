@@ -1,101 +1,10 @@
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, Responder};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-
-use crate::chat::permission::PermissionId;
-
-enum PermissionReply {
-    Responder(Box<Responder<RequestPermissionResponse>>),
-    #[cfg(test)]
-    Test(oneshot::Sender<RequestPermissionResponse>),
-}
-
-pub(crate) struct PendingPermission {
-    id: PermissionId,
-    request: RequestPermissionRequest,
-    reply: PermissionReply,
-}
-
-impl PendingPermission {
-    pub(crate) fn id(&self) -> PermissionId {
-        self.id
-    }
-
-    pub(crate) fn session(&self) -> &SessionId {
-        &self.request.session_id
-    }
-
-    pub(crate) fn request(&self) -> RequestPermissionRequest {
-        self.request.clone()
-    }
-
-    pub(crate) fn new(
-        request: RequestPermissionRequest,
-        responder: Responder<RequestPermissionResponse>,
-    ) -> Self {
-        Self {
-            id: PermissionId::next(),
-            request,
-            reply: PermissionReply::Responder(Box::new(responder)),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn into_test_parts(
-        self,
-    ) -> (
-        RequestPermissionRequest,
-        oneshot::Sender<RequestPermissionResponse>,
-    ) {
-        let PermissionReply::Test(reply) = self.reply else {
-            panic!("test permission must use a test reply");
-        };
-        (self.request, reply)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_testing(
-        request: RequestPermissionRequest,
-        reply: oneshot::Sender<RequestPermissionResponse>,
-    ) -> Self {
-        Self {
-            id: PermissionId::next(),
-            request,
-            reply: PermissionReply::Test(reply),
-        }
-    }
-
-    pub(crate) fn select(self, id: Option<PermissionOptionId>) {
-        let outcome = permission_outcome(&self.request, id);
-        let response = RequestPermissionResponse::new(outcome);
-        match self.reply {
-            PermissionReply::Responder(responder) => {
-                let _ = responder.respond(response);
-            }
-            #[cfg(test)]
-            PermissionReply::Test(reply) => {
-                let _ = reply.send(response);
-            }
-        }
-    }
-}
-
-fn permission_outcome(
-    request: &RequestPermissionRequest,
-    id: Option<PermissionOptionId>,
-) -> RequestPermissionOutcome {
-    id.and_then(|id| request.options.iter().find(|option| option.option_id == id))
-        .map(|option| {
-            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                option.option_id.clone(),
-            ))
-        })
-        .unwrap_or(RequestPermissionOutcome::Cancelled)
-}
 
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     let mut config = AcpAgentConfig::new("goose").arg("acp");
@@ -277,60 +186,10 @@ pub struct Launch {
     pub working_dir: Option<std::path::PathBuf>,
 }
 
-pub(crate) enum DispatchItem {
-    Update(SessionUpdate),
-    Permission(PendingPermission),
-}
-
-pub(crate) async fn dispatch_items(
-    dispatch: agent_client_protocol::v1::Dispatch,
-) -> Result<Vec<DispatchItem>, Error> {
-    use agent_client_protocol::util::MatchDispatch;
-    let mut items = Vec::new();
-    let mut permission = None;
-    MatchDispatch::new(dispatch.into_raw())
-        .if_notification(async |notification: SessionNotification| {
-            items.push(DispatchItem::Update(notification.update));
-            Ok::<_, Error>(())
-        })
-        .await
-        .if_request(
-            async |request: RequestPermissionRequest,
-                   responder: Responder<RequestPermissionResponse>| {
-                permission = Some((request, responder));
-                Ok::<_, Error>(())
-            },
-        )
-        .await
-        .otherwise_ignore()?;
-    if let Some((request, responder)) = permission {
-        items.push(DispatchItem::Permission(PendingPermission::new(
-            request, responder,
-        )));
-    }
-    Ok(items)
-}
-
-pub(crate) struct SessionStart {
-    pub(crate) session: agent_client_protocol::v1::ActiveSession<'static, Agent>,
-    pub(crate) connection: Arc<Connection>,
-    pub(crate) config_options: Vec<SessionConfigOption>,
-    pub(crate) capabilities: Arc<AgentCapabilities>,
-}
-
-pub(crate) struct SessionReload {
-    pub(crate) session: agent_client_protocol::v1::ActiveSession<'static, Agent>,
-    pub(crate) connection: Arc<Connection>,
-    pub(crate) config_options: Vec<SessionConfigOption>,
-    pub(crate) capabilities: Arc<AgentCapabilities>,
-    pub(crate) resume: bool,
-    pub(crate) replay: Vec<DispatchItem>,
-}
-
 struct ManagerInner {
     connect: Connect,
     working_dir: std::path::PathBuf,
-    connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    connection: tokio::sync::Mutex<Option<Connection>>,
     runtime: tokio::runtime::Handle,
     shut: async_channel::Sender<()>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -423,218 +282,18 @@ impl AcpConnection {
         &self.inner.runtime
     }
 
-    #[cfg(test)]
-    pub(crate) async fn connection(&self) -> Result<Arc<Connection>, crate::chat::AgentError> {
-        AcpConnection {
-            inner: self.inner.clone(),
+    pub(crate) async fn ensure_connection(&self) -> Result<Connection, crate::chat::AgentError> {
+        let mut slot = self.inner.connection.lock().await;
+        if let Some(connection) = slot.as_ref()
+            && connection.is_alive()
+        {
+            return Ok(connection.clone());
         }
-        .ensure_connection()
-        .await
-    }
-
-    async fn ensure_connection(&self) -> Result<Arc<Connection>, crate::chat::AgentError> {
-        let inner = self.inner.clone();
-        let runtime = inner.runtime.clone();
-        runtime
-            .spawn(async move {
-                let mut slot = inner.connection.lock().await;
-                if let Some(connection) = slot.as_ref()
-                    && connection.is_alive()
-                {
-                    return Ok(connection.clone());
-                }
-                let connection = Arc::new(
-                    (inner.connect)()
-                        .await
-                        .map_err(crate::chat::AgentError::new)?,
-                );
-                *slot = Some(connection.clone());
-                Ok(connection)
-            })
+        let connection = (self.inner.connect)()
             .await
-            .map_err(crate::chat::AgentError::from_any)?
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn capabilities(
-        &self,
-    ) -> Result<Arc<AgentCapabilities>, crate::chat::AgentError> {
-        let connection = self.connection().await?;
-        Ok(connection.capabilities())
-    }
-
-    pub(crate) async fn create_session(
-        &self,
-        options: crate::chat::options::AgentOptions,
-    ) -> Result<SessionStart, crate::chat::AgentError> {
-        let inner = self.inner.clone();
-        let runtime = self.inner.runtime.clone();
-        runtime
-            .spawn(async move {
-                let manager = AcpConnection { inner };
-                let options = options.resolved(&manager.inner.working_dir);
-                let connection = manager.ensure_connection().await?;
-                let request = NewSessionRequest::new(
-                    options
-                        .working_dir
-                        .clone()
-                        .unwrap_or_else(|| manager.inner.working_dir.clone()),
-                )
-                .mcp_servers(options.mcp_servers.clone());
-                let setup = connection
-                    .to()
-                    .build_session_from(request)
-                    .block_task()
-                    .start_session()
-                    .await
-                    .map_err(crate::chat::AgentError::from_any)?;
-                Ok(SessionStart {
-                    session: setup.session,
-                    connection: connection.clone(),
-                    config_options: setup.response.config_options.unwrap_or_default(),
-                    capabilities: connection.capabilities(),
-                })
-            })
-            .await
-            .map_err(crate::chat::AgentError::from_any)?
-    }
-
-    pub(crate) async fn open_session(
-        &self,
-        session: SessionId,
-    ) -> Result<SessionReload, crate::chat::AgentError> {
-        let inner = self.inner.clone();
-        let runtime = self.inner.runtime.clone();
-        runtime
-            .spawn(async move {
-                let manager = AcpConnection { inner };
-                let connection = manager.ensure_connection().await?;
-                if !connection.supports_load() {
-                    return Err(crate::chat::AgentError::new(
-                        "the backend does not advertise session loading",
-                    ));
-                }
-                let setup = connection
-                    .to()
-                    .load_session(session.clone(), manager.inner.working_dir.clone())
-                    .block_task()
-                    .start_session()
-                    .await
-                    .map_err(crate::chat::AgentError::from_any)?;
-                let mut active = setup.session;
-                let replay = collect_replay(&mut active)
-                    .await
-                    .map_err(crate::chat::AgentError::from_any)?;
-                Ok(SessionReload {
-                    session: active,
-                    connection: connection.clone(),
-                    config_options: setup.response.config_options.unwrap_or_default(),
-                    capabilities: connection.capabilities(),
-                    resume: false,
-                    replay,
-                })
-            })
-            .await
-            .map_err(crate::chat::AgentError::from_any)?
-    }
-
-    pub(crate) async fn reload_session(
-        &self,
-        session: SessionId,
-        working_dir: std::path::PathBuf,
-        mcp_servers: Vec<McpServer>,
-    ) -> Result<SessionReload, crate::chat::AgentError> {
-        let inner = self.inner.clone();
-        let runtime = self.inner.runtime.clone();
-        runtime
-            .spawn(async move {
-                let manager = AcpConnection { inner };
-                let connection = manager.ensure_connection().await?;
-                let resume = connection.supports_resume();
-                if !resume && !connection.supports_load() {
-                    return Err(crate::chat::AgentError::new(
-                        "the backend does not advertise session loading",
-                    ));
-                }
-                let (mut active, config_options) = if resume {
-                    let setup = connection
-                        .to()
-                        .resume_session_from(
-                            ResumeSessionRequest::new(session, working_dir)
-                                .mcp_servers(mcp_servers),
-                        )
-                        .block_task()
-                        .start_session()
-                        .await
-                        .map_err(crate::chat::AgentError::from_any)?;
-                    (
-                        setup.session,
-                        setup.response.config_options.unwrap_or_default(),
-                    )
-                } else {
-                    let setup = connection
-                        .to()
-                        .load_session_from(
-                            LoadSessionRequest::new(session, working_dir).mcp_servers(mcp_servers),
-                        )
-                        .block_task()
-                        .start_session()
-                        .await
-                        .map_err(crate::chat::AgentError::from_any)?;
-                    (
-                        setup.session,
-                        setup.response.config_options.unwrap_or_default(),
-                    )
-                };
-                let replay = if resume {
-                    Vec::new()
-                } else {
-                    collect_replay(&mut active)
-                        .await
-                        .map_err(crate::chat::AgentError::from_any)?
-                };
-                Ok(SessionReload {
-                    session: active,
-                    connection: connection.clone(),
-                    config_options,
-                    capabilities: connection.capabilities(),
-                    resume,
-                    replay,
-                })
-            })
-            .await
-            .map_err(crate::chat::AgentError::from_any)?
-    }
-
-    pub(crate) async fn list_sessions(
-        &self,
-        request: ListSessionsRequest,
-    ) -> Result<ListSessionsResponse, crate::chat::AgentError> {
-        if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
-            return Err(crate::chat::AgentError::new(
-                "the session listing directory must be absolute",
-            ));
-        }
-        let inner = self.inner.clone();
-        let runtime = self.inner.runtime.clone();
-        runtime
-            .spawn(async move {
-                let manager = AcpConnection { inner };
-                let connection = manager.ensure_connection().await?;
-                if !connection.supports_list() {
-                    return Err(crate::chat::AgentError::new(
-                        "the backend does not advertise session listing",
-                    ));
-                }
-                connection
-                    .to()
-                    .send_request(request)
-                    .block_task()
-                    .await
-                    .map_err(crate::chat::AgentError::from_any)
-            })
-            .await
-            .map_err(crate::chat::AgentError::from_any)?
+            .map_err(crate::chat::AgentError::new)?;
+        *slot = Some(connection.clone());
+        Ok(connection)
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), crate::chat::AgentError> {
@@ -660,58 +319,9 @@ impl AcpConnection {
     }
 }
 
-async fn collect_replay(
-    session: &mut agent_client_protocol::v1::ActiveSession<'static, Agent>,
-) -> Result<Vec<DispatchItem>, Error> {
-    use agent_client_protocol::v1::SessionMessage;
-    let mut items = Vec::new();
-    loop {
-        let next = tokio::select! {
-            biased;
-            message = session.read_update() => Some(message),
-            _ = tokio::task::yield_now() => None,
-        };
-        let Some(message) = next else {
-            return Ok(items);
-        };
-        if let SessionMessage::Message(dispatch) = message? {
-            items.extend(dispatch_items(dispatch).await?);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::testing::fixtures;
-
-    #[test]
-    fn permission_selection_maps_only_offered_option_ids() {
-        let (permission, mut reply) = fixtures::permission("one");
-        let permission: PendingPermission = permission;
-        let request = permission.request();
-        assert_eq!(request.options[0].kind, PermissionOptionKind::AllowOnce);
-        assert_eq!(request.options[1].kind, PermissionOptionKind::RejectOnce);
-        permission.select(Some("allow".into()));
-        reply.assert_selected("allow");
-    }
-
-    #[test]
-    fn unknown_permission_option_cancels_the_request() {
-        let (permission, mut reply) = fixtures::permission("one");
-        permission.select(Some("not-offered".into()));
-        reply.assert_cancelled();
-    }
-
-    #[test]
-    fn a_permission_request_belongs_to_its_session() {
-        let (permission, _reply) = fixtures::permission("one");
-        assert_eq!(
-            permission.session(),
-            &agent_client_protocol::v1::schema::SessionId::new("one")
-        );
-        let _ = PermissionId::next();
-    }
 
     #[tokio::test]
     async fn an_unanswered_initialize_times_out_and_releases_the_connection() {
