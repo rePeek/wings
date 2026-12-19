@@ -112,13 +112,6 @@ impl Chat {
         self.active_turn.as_ref().map(|turn| turn.id)
     }
 
-    pub(crate) fn status(&self) -> ChatStatus {
-        if self.switching {
-            return ChatStatus::Loading;
-        }
-        self.status
-    }
-
     pub(crate) fn start_turn(&mut self, content: Vec<acp::ContentBlock>) {
         debug_assert!(self.active_turn.is_none());
         self.active_turn = Some(ActiveTurn {
@@ -215,7 +208,6 @@ impl Chat {
     }
 
     pub(crate) fn abandon_load(&mut self, error: AgentError, cx: &mut Context<Self>) {
-        self.error = Some(error.clone());
         self.status = ChatStatus::Disconnected;
         self.reject_unsent(error, cx);
         cx.notify();
@@ -333,12 +325,13 @@ impl Chat {
     }
 
     pub(crate) fn publish_change(&mut self, change: TranscriptChange, cx: &mut Context<Self>) {
-        if !self.restoring {
+        if self.status != ChatStatus::Loading {
             self.apply_transcript_change(change, cx);
         }
     }
 
     pub(crate) fn reject_unsent(&mut self, error: AgentError, cx: &mut Context<Self>) {
+        self.error = Some(error);
         let Some(content) = self
             .active_turn
             .as_mut()
@@ -347,7 +340,6 @@ impl Chat {
             return;
         };
         let draft = content_text(&content);
-        self.error = Some(error);
         self.active_turn = None;
         self.restore_draft_text(draft, cx);
     }

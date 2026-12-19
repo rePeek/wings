@@ -49,17 +49,13 @@ pub(crate) struct Chat {
     active_turn: Option<ActiveTurn>,
     error: Option<AgentError>,
     permission_queue: PermissionQueue,
-    switching: bool,
 
-    /// Why the last picked session or created session could not be shown.
-    load_error: Option<AgentError>,
     connection: Option<Connection>,
     commands: Option<async_channel::Sender<SessionCommand>>,
     session_task: Option<Task<()>>,
     runner_generation: u64,
     session_epoch: u64,
     history_incomplete: bool,
-    restoring: bool,
 
     input: Entity<TextareaState>,
     views: Rc<Vec<Entity<MessageView>>>,
@@ -99,15 +95,12 @@ impl Chat {
             active_turn: None,
             error: None,
             permission_queue: PermissionQueue::new(),
-            switching: false,
-            load_error: None,
             connection: None,
             commands: None,
             session_task: None,
             runner_generation: 0,
             session_epoch: 0,
             history_incomplete: false,
-            restoring: false,
             input,
             views: Rc::new(Vec::new()),
             scroll,
@@ -125,18 +118,18 @@ impl Chat {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !matches!(self.status(), ChatStatus::Idle | ChatStatus::Disconnected)
+        if !matches!(self.status, ChatStatus::Idle | ChatStatus::Disconnected)
             || text.trim().is_empty()
             || self.configuring()
         {
             return false;
         }
-        self.load_error = None;
+        self.error = None;
         let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
         self.start_turn(content);
 
         if self.session_id.is_none() {
-            self.switching = true;
+            self.status = ChatStatus::Loading;
             let epoch = self.session_epoch;
             cx.notify();
             let acp = self.acp.clone();
@@ -178,17 +171,12 @@ impl Chat {
             }
             return;
         }
-        self.switching = false;
         match setup {
-            Ok(setup) => {
-                self.load_error = None;
-                self.adopt_setup(setup, cx);
-            }
+            Ok(setup) => self.adopt_setup(setup, cx),
             Err(error) => {
                 if self.session_id.is_some() {
                     self.abandon_load(error, cx);
                 } else {
-                    self.load_error = Some(error.clone());
                     self.status = ChatStatus::Idle;
                     self.reject_unsent(error, cx);
                 }
@@ -221,7 +209,6 @@ impl Chat {
         self.transcript = transcript;
         self.config_options = config_options;
         self.error = None;
-        self.restoring = true;
         if kind == SessionKind::New {
             self.permission_queue = PermissionQueue::new();
         }
@@ -229,7 +216,6 @@ impl Chat {
             self.apply_replay_item(item, cx);
         }
         self.install_runner(connection, session, cx);
-        self.restoring = false;
         self.apply_transcript_change(TranscriptChange::Reset, cx);
         self.status = ChatStatus::Idle;
         self.prepare_prompt(cx);
@@ -250,8 +236,6 @@ impl Chat {
         self.active_turn = None;
         self.error = None;
         self.permission_queue.cancel();
-        self.switching = false;
-        self.load_error = None;
         self.connection = None;
         self.commands = None;
         self.session_task = None;
@@ -299,7 +283,7 @@ impl Chat {
     }
 
     pub(crate) fn state(&self) -> ChatStatus {
-        self.status()
+        self.status
     }
 
     #[cfg(test)]
@@ -308,16 +292,13 @@ impl Chat {
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
-        self.load_error
-            .clone()
-            .or_else(|| self.error.clone())
-            .or_else(|| {
-                self.history_incomplete.then(|| {
-                    AgentError::new(
-                        "the connection dropped while the agent was answering; the saved history may be incomplete",
-                    )
-                })
+        self.error.clone().or_else(|| {
+            self.history_incomplete.then(|| {
+                AgentError::new(
+                    "the connection dropped while the agent was answering; the saved history may be incomplete",
+                )
             })
+        })
     }
 
     /// True while a config change is on its way to the agent.
