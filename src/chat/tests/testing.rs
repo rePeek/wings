@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use crate::acp::{Acp, Connect, Connection};
-use crate::chat::permission::PendingPermission;
+use crate::permission::PendingPermission;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};

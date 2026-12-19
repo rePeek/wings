@@ -158,7 +158,7 @@ impl PermissionQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::testing::fixtures;
+    use crate::chat::tests::testing::fixtures;
 
     #[test]
     fn permission_selection_maps_only_offered_option_ids() {

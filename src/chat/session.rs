@@ -1,13 +1,20 @@
 use crate::acp::{Acp, Connection};
 use crate::chat::Chat;
-use crate::chat::model::ModelConfig;
-use crate::chat::runner::{DispatchItem, dispatch_item, try_read_update};
-use crate::chat::submission::Submission;
-use crate::chat::transcript::{Role, Transcript, TranscriptChange};
+use crate::chat::messages::{Role, Transcript, TranscriptChange};
+use crate::model::{
+    ModelConfig, commit_config_choice, configuration_steps, model_before_config_choice,
+    reported_option, requested_model_is_applied,
+};
+use crate::permission::PendingPermission;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};
 use agent_client_protocol::{Agent as AgentRole, Error};
+use async_channel::Receiver;
+use futures::FutureExt;
+use gpui_kit::{AsyncApp, WeakEntity};
 use std::fmt;
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TurnId(u64);
@@ -20,7 +27,7 @@ impl TurnId {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AgentStatus {
+pub enum ChatStatus {
     Loading,
     #[default]
     Idle,
@@ -30,7 +37,7 @@ pub enum AgentStatus {
     Disconnected,
 }
 
-impl AgentStatus {
+impl ChatStatus {
     pub fn is_busy(self) -> bool {
         matches!(self, Self::Executing | Self::Cancelling)
     }
@@ -144,42 +151,9 @@ impl Transition {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ConfigStep {
-    id: &'static str,
-    value: String,
-    required: bool,
-}
-
-fn model_configuration_steps(model: &ModelConfig) -> Vec<ConfigStep> {
-    let mut steps = Vec::new();
-    if let Some(provider) = model.provider() {
-        steps.push(ConfigStep {
-            id: "provider",
-            value: provider.to_owned(),
-            required: true,
-        });
-    }
-    if let Some(id) = model.model() {
-        steps.push(ConfigStep {
-            id: "model",
-            value: id.to_owned(),
-            required: true,
-        });
-    }
-    if let Some(effort) = model.effort() {
-        steps.push(ConfigStep {
-            id: "thinking_effort",
-            value: effort.to_owned(),
-            required: false,
-        });
-    }
-    steps
-}
-
 pub(crate) struct ActiveTurn {
     pub(crate) id: TurnId,
-    pub(crate) unsent: Option<Submission>,
+    pub(crate) unsent: Option<Vec<acp::ContentBlock>>,
 }
 
 pub(crate) struct PendingConfigChoice {
@@ -205,7 +179,7 @@ impl Chat {
         self.requested = requested;
         self.model_refused = None;
         self.config_options = Vec::new();
-        self.status = AgentStatus::Loading;
+        self.status = ChatStatus::Loading;
         self.transcript = Transcript::new();
         self.active_turn = None;
         self.pending_config = Vec::new();
@@ -215,27 +189,27 @@ impl Chat {
         self.history_incomplete = false;
     }
 
-    pub(crate) fn status(&self) -> AgentStatus {
+    pub(crate) fn status(&self) -> ChatStatus {
         if self.switching {
-            return AgentStatus::Loading;
+            return ChatStatus::Loading;
         }
         self.status
     }
 
     pub(crate) fn submit_state(
         &mut self,
-        submission: Submission,
+        content: Vec<acp::ContentBlock>,
     ) -> Result<Transition, AgentError> {
         if let Some(error) = &self.model_refused {
             return Err(error.clone());
         }
         let refusal = match self.status {
-            AgentStatus::Loading => Some("the agent is loading a session"),
-            AgentStatus::Configuring if self.active_turn.is_some() => {
+            ChatStatus::Loading => Some("the agent is loading a session"),
+            ChatStatus::Configuring if self.active_turn.is_some() => {
                 Some("a configuration change is in flight")
             }
-            AgentStatus::Executing => Some("the agent is still answering"),
-            AgentStatus::Cancelling => Some("the agent is still stopping"),
+            ChatStatus::Executing => Some("the agent is still answering"),
+            ChatStatus::Cancelling => Some("the agent is still stopping"),
             _ => None,
         };
         if let Some(message) = refusal {
@@ -244,24 +218,20 @@ impl Chat {
         let unsupported = self.connection.as_ref().and_then(|connection| {
             let caps = connection.capabilities();
             let caps = &caps.prompt_capabilities;
-            submission
-                .input
-                .iter()
-                .chain(&submission.attachments)
-                .find_map(|block| match block {
-                    acp::ContentBlock::Image(_) if !caps.image => Some("image"),
-                    acp::ContentBlock::Audio(_) if !caps.audio => Some("audio"),
-                    acp::ContentBlock::Resource(_) if !caps.embedded_context => {
-                        Some("embedded resource")
-                    }
-                    _ => None,
-                })
+            content.iter().find_map(|block| match block {
+                acp::ContentBlock::Image(_) if !caps.image => Some("image"),
+                acp::ContentBlock::Audio(_) if !caps.audio => Some("audio"),
+                acp::ContentBlock::Resource(_) if !caps.embedded_context => {
+                    Some("embedded resource")
+                }
+                _ => None,
+            })
         });
         debug_assert!(self.active_turn.is_none());
         let id = TurnId::next();
         self.active_turn = Some(ActiveTurn {
             id,
-            unsent: Some(submission),
+            unsent: Some(content),
         });
         if let Some(kind) = unsupported {
             let error = AgentError::new(format!(
@@ -269,11 +239,11 @@ impl Chat {
             ));
             return Ok(self.reject_unsent(error));
         }
-        let transition = if self.status == AgentStatus::Disconnected {
+        let transition = if self.status == ChatStatus::Disconnected {
             let session = self.session_id.clone().expect("session id");
-            self.status_transition(AgentStatus::Loading)
+            self.status_transition(ChatStatus::Loading)
                 .reload_session(session)
-        } else if self.status == AgentStatus::Configuring {
+        } else if self.status == ChatStatus::Configuring {
             Transition::default()
         } else {
             self.prepare_prompt_for()
@@ -300,8 +270,8 @@ impl Chat {
         self.replace_options(config_options);
         self.error = None;
         self.model_refused = None;
-        self.pending_config = model_configuration_steps(&self.requested);
-        let mut transition = self.status_transition(AgentStatus::Idle);
+        self.pending_config = configuration_steps(&self.requested);
+        let mut transition = self.status_transition(ChatStatus::Idle);
         transition.merge(self.advance_model_configuration());
         transition
     }
@@ -315,16 +285,16 @@ impl Chat {
         self.replace_options(config_options);
         self.error = None;
         self.model_refused = None;
-        self.pending_config = if self.requested_model_is_applied() {
+        self.pending_config = if requested_model_is_applied(&self.requested, &self.config_options) {
             Vec::new()
         } else {
-            model_configuration_steps(&self.requested)
+            configuration_steps(&self.requested)
         };
     }
 
     pub(crate) fn finish_restore_state(&mut self) -> Transition {
         let mut transition = Transition::default().transcript_change(TranscriptChange::Reset);
-        transition.merge(self.status_transition(AgentStatus::Idle));
+        transition.merge(self.status_transition(ChatStatus::Idle));
         transition.merge(self.advance_model_configuration());
         transition
     }
@@ -333,13 +303,13 @@ impl Chat {
         let mut transition = Transition::default();
         loop {
             let Some(step) = self.pending_config.first().cloned() else {
-                if self.requested_model_is_applied() {
+                if requested_model_is_applied(&self.requested, &self.config_options) {
                     self.model_refused = None;
                 }
                 transition.merge(self.prepare_pending_prompt());
                 return transition;
             };
-            let current = self.reported_option_value(step.id);
+            let current = reported_option(&self.config_options, step.id);
             if current.as_deref() == Some(step.value.as_str()) {
                 self.pending_config.remove(0);
                 continue;
@@ -356,7 +326,7 @@ impl Chat {
                 }
                 continue;
             }
-            transition.merge(self.status_transition(AgentStatus::Configuring));
+            transition.merge(self.status_transition(ChatStatus::Configuring));
             transition = transition.command(SessionCommand::SetConfigOption {
                 config_id: acp::SessionConfigId::new(step.id),
                 value: acp::SessionConfigOptionValue::value_id(step.value),
@@ -365,45 +335,26 @@ impl Chat {
         }
     }
 
-    fn reported_option_value(&self, id: &str) -> Option<String> {
-        let option = self
-            .config_options
-            .iter()
-            .find(|option| option.id.to_string() == id)?;
-        Some(match &option.kind {
-            acp::SessionConfigKind::Select(select) => select.current_value.to_string(),
-            acp::SessionConfigKind::Boolean(boolean) => boolean.current_value.to_string(),
-            _ => String::new(),
-        })
-    }
-
-    fn requested_model_is_applied(&self) -> bool {
-        model_configuration_steps(&self.requested)
-            .iter()
-            .all(|step| {
-                !step.required
-                    || self.reported_option_value(step.id).as_deref() == Some(step.value.as_str())
-            })
-    }
-
     pub(crate) fn on_config_response_state(
         &mut self,
         options: Vec<acp::SessionConfigOption>,
     ) -> Transition {
         let step = self.pending_config.first().cloned();
         self.replace_options(options);
-        let mut transition = self.status_transition(AgentStatus::Idle);
-        if let Some(choice) = self.pending_config_choice.take() {
-            self.commit_config_choice(&choice.id);
+        let mut transition = self.status_transition(ChatStatus::Idle);
+        if let Some(choice) = self.pending_config_choice.take()
+            && let Err(message) =
+                commit_config_choice(&mut self.requested, &self.config_options, &choice.id)
+        {
+            self.error = Some(AgentError::new(message));
         }
         let Some(step) = step else {
             transition.merge(self.advance_model_configuration());
             return transition;
         };
         self.pending_config.remove(0);
-        if self.reported_option_value(step.id).as_deref() != Some(step.value.as_str()) {
-            let reported = self
-                .reported_option_value(step.id)
+        if reported_option(&self.config_options, step.id).as_deref() != Some(step.value.as_str()) {
+            let reported = reported_option(&self.config_options, step.id)
                 .unwrap_or_else(|| "nothing".to_owned());
             let error = AgentError::new(format!(
                 "the agent reports {} '{reported}' after being asked for '{}'",
@@ -423,7 +374,7 @@ impl Chat {
         self.pending_config_choice = None;
         let error = AgentError::new(message);
         self.error = Some(error.clone());
-        let mut transition = self.status_transition(AgentStatus::Idle);
+        let mut transition = self.status_transition(ChatStatus::Idle);
         let step = self.pending_config.first().cloned();
         if let Some(step) = step {
             self.pending_config.remove(0);
@@ -445,7 +396,7 @@ impl Chat {
         config_id: acp::SessionConfigId,
         value: acp::SessionConfigOptionValue,
     ) -> Result<Transition, AgentError> {
-        if self.status != AgentStatus::Idle {
+        if self.status != ChatStatus::Idle {
             return Err(AgentError::new("the agent is not idle"));
         }
         let id = config_id.to_string();
@@ -476,72 +427,27 @@ impl Chat {
         if matches!(id.as_str(), "provider" | "model" | "thinking_effort") {
             self.pending_config_choice = Some(PendingConfigChoice {
                 id: id.clone(),
-                recovery_model: self.model_before_config_choice(),
+                recovery_model: model_before_config_choice(&self.requested, &self.config_options),
             });
         }
         self.error = None;
         let transition = self
-            .status_transition(AgentStatus::Configuring)
+            .status_transition(ChatStatus::Configuring)
             .command(SessionCommand::SetConfigOption { config_id, value });
         Ok(transition)
-    }
-
-    fn model_before_config_choice(&self) -> ModelConfig {
-        let mut model = self.requested.clone();
-        if model.provider().is_none()
-            && let Some(provider) = self.reported_option_value("provider")
-        {
-            model.provider_id = provider;
-        }
-        if model.model().is_none()
-            && let Some(id) = self.reported_option_value("model")
-        {
-            model.model_id = id;
-        }
-        if model.effort().is_none() {
-            model.thinking_effort = self.reported_option_value("thinking_effort");
-        }
-        model
-    }
-
-    fn commit_config_choice(&mut self, id: &str) {
-        let Some(reported) = self.reported_option_value(id) else {
-            self.error = Some(AgentError::new(format!(
-                "the agent did not confirm option '{id}'"
-            )));
-            return;
-        };
-        match id {
-            "provider" => {
-                self.requested.provider_id = reported;
-                if let Some(model) = self.reported_option_value("model") {
-                    self.requested.model_id = model;
-                }
-            }
-            "model" => {
-                self.requested.model_id = reported;
-                if let Some(provider) = self.reported_option_value("provider") {
-                    self.requested.provider_id = provider;
-                }
-            }
-            "thinking_effort" => {
-                self.requested.thinking_effort = (!reported.is_empty()).then_some(reported);
-            }
-            _ => {}
-        }
     }
 
     pub(crate) fn abandon_load_state(&mut self, error: AgentError) -> Transition {
         self.error = Some(error.clone());
         self.pending_config.clear();
-        let mut transition = self.status_transition(AgentStatus::Disconnected);
+        let mut transition = self.status_transition(ChatStatus::Disconnected);
         transition.merge(self.reject_unsent(error));
         transition
     }
 
     pub(crate) fn disconnect_state(&mut self, error: Option<AgentError>) -> Transition {
-        let answer_in_flight = matches!(self.status, AgentStatus::Cancelling)
-            || (self.status == AgentStatus::Executing
+        let answer_in_flight = matches!(self.status, ChatStatus::Cancelling)
+            || (self.status == ChatStatus::Executing
                 && self
                     .active_turn
                     .as_ref()
@@ -554,7 +460,7 @@ impl Chat {
         }
         self.pending_config.clear();
         self.model_refused = None;
-        let mut transition = self.status_transition(AgentStatus::Disconnected);
+        let mut transition = self.status_transition(ChatStatus::Disconnected);
         if let Some(active) = &self.active_turn {
             let reason = error.unwrap_or_else(|| AgentError::new("the connection dropped"));
             let settlement = if active.unsent.is_some() {
@@ -571,7 +477,7 @@ impl Chat {
     }
 
     pub(crate) fn cancel_state(&mut self) -> Result<Transition, AgentError> {
-        if self.status != AgentStatus::Executing {
+        if self.status != ChatStatus::Executing {
             return Err(AgentError::new("the agent is not answering"));
         }
         let Some(turn) = self.active_turn_id() else {
@@ -579,7 +485,7 @@ impl Chat {
         };
         self.permission_queue.cancel();
         let transition = self
-            .status_transition(AgentStatus::Cancelling)
+            .status_transition(ChatStatus::Cancelling)
             .command(SessionCommand::Cancel { turn });
         Ok(transition)
     }
@@ -626,32 +532,31 @@ impl Chat {
             }
             Ok(_) => {}
         }
-        transition.merge(self.status_transition(AgentStatus::Idle));
+        transition.merge(self.status_transition(ChatStatus::Idle));
         transition.merge(self.settle());
         transition
     }
 
     pub(crate) fn cancel_failure_state(&mut self, error: AgentError, turn: TurnId) -> Transition {
-        if self.active_turn_id() != Some(turn) || self.status != AgentStatus::Cancelling {
+        if self.active_turn_id() != Some(turn) || self.status != ChatStatus::Cancelling {
             return Transition::default();
         }
         self.error = Some(error);
-        self.status_transition(AgentStatus::Executing)
+        self.status_transition(ChatStatus::Executing)
     }
 
     pub(crate) fn record_prompt_handoff_state(&mut self, turn: TurnId) -> Transition {
         let Some(active) = self.active_turn.as_mut().filter(|active| active.id == turn) else {
             return Transition::default();
         };
-        let Some(submission) = active.unsent.take() else {
+        let Some(content) = active.unsent.take() else {
             return Transition::default();
         };
-        let content = submission.assemble();
-        let change = self.transcript.push_submission(submission, &content);
+        let change = self.transcript.push_user(&content);
         Transition::default().transcript_change(change)
     }
 
-    fn status_transition(&mut self, status: AgentStatus) -> Transition {
+    fn status_transition(&mut self, status: ChatStatus) -> Transition {
         if self.status == status {
             return Transition::default();
         }
@@ -663,15 +568,15 @@ impl Chat {
         let Some(active) = &self.active_turn else {
             return Transition::default();
         };
-        let Some(submission) = &active.unsent else {
+        let Some(content) = &active.unsent else {
             return Transition::default();
         };
         let command = SessionCommand::Prompt {
             turn: active.id,
-            content: submission.assemble(),
+            content: content.clone(),
         };
         self.error = None;
-        self.status_transition(AgentStatus::Executing)
+        self.status_transition(ChatStatus::Executing)
             .command(command)
     }
 
@@ -683,20 +588,20 @@ impl Chat {
         self.pending_config.clear();
         self.model_refused = Some(error.clone());
         self.error = Some(error.clone());
-        let mut transition = self.status_transition(AgentStatus::Idle);
+        let mut transition = self.status_transition(ChatStatus::Idle);
         transition.merge(self.reject_unsent(error));
         transition
     }
 
     fn reject_unsent(&mut self, error: AgentError) -> Transition {
-        let Some(submission) = self
+        let Some(content) = self
             .active_turn
             .as_mut()
             .and_then(|turn| turn.unsent.take())
         else {
             return Transition::default();
         };
-        let draft = submission.input_text();
+        let draft = content_text(&content);
         self.error = Some(error);
         self.active_turn = None;
         let mut transition = Transition::default().state_changed();
@@ -712,7 +617,9 @@ impl Chat {
 
     fn replace_options(&mut self, options: Vec<acp::SessionConfigOption>) {
         self.config_options = options;
-        if self.model_refused.is_some() && self.requested_model_is_applied() {
+        if self.model_refused.is_some()
+            && requested_model_is_applied(&self.requested, &self.config_options)
+        {
             self.model_refused = None;
         }
     }
@@ -852,4 +759,263 @@ async fn collect_replay(
         }
     }
     Ok(items)
+}
+
+fn content_text(content: &[acp::ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            acp::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) enum DispatchItem {
+    Update(acp::SessionUpdate),
+    Permission(PendingPermission),
+}
+
+pub(crate) struct SessionTask {
+    pub(crate) session: ActiveSession<'static, AgentRole>,
+}
+
+impl SessionTask {
+    pub(crate) fn new(session: ActiveSession<'static, AgentRole>) -> Self {
+        Self { session }
+    }
+
+    pub(crate) fn session_id(&self) -> &acp::SessionId {
+        self.session.session_id()
+    }
+}
+
+type ConfigResult = Result<Vec<acp::SessionConfigOption>, Error>;
+type ConfigAck = async_channel::Sender<()>;
+
+enum Selected {
+    Message(Box<Result<SessionMessage, Error>>),
+    Config((ConfigResult, ConfigAck)),
+    Command(Option<SessionCommand>),
+    Terminated,
+}
+
+pub(crate) async fn run_session(
+    connection: Connection,
+    mut task: SessionTask,
+    commands_rx: Receiver<SessionCommand>,
+    chat: WeakEntity<Chat>,
+    generation: u64,
+    cx: &mut AsyncApp,
+) {
+    let (config_tx, config_rx) = async_channel::unbounded::<(ConfigResult, ConfigAck)>();
+    let session_id = task.session_id().clone();
+    loop {
+        let selected = {
+            let read = task.session.read_update().fuse();
+            futures::pin_mut!(read);
+            let config = config_rx.recv().fuse();
+            futures::pin_mut!(config);
+            let command = commands_rx.recv().fuse();
+            futures::pin_mut!(command);
+            let terminated = connection.terminated().fuse();
+            futures::pin_mut!(terminated);
+            futures::select_biased! {
+                message = read => Selected::Message(Box::new(message)),
+                received = config => Selected::Config(received.expect("config channel")),
+                command = command => Selected::Command(command.ok()),
+                _ = terminated => Selected::Terminated,
+            }
+        };
+        match selected {
+            Selected::Message(message) => {
+                if !handle_session_message(*message, &chat, generation, cx).await {
+                    return;
+                }
+            }
+            Selected::Config((result, ack)) => {
+                // The SDK holds the dispatch loop while this response is
+                // handled, so drain updates routed before it before
+                // releasing the event and acknowledging the response.
+                loop {
+                    let Some(message) = try_read_update(&mut task.session) else {
+                        break;
+                    };
+                    if !handle_session_message(message, &chat, generation, cx).await {
+                        return;
+                    }
+                }
+                if !update_chat(&chat, generation, cx, |chat, cx| match result {
+                    Ok(options) => {
+                        let transition = chat.on_config_response_state(options);
+                        chat.apply_transition(transition, cx);
+                    }
+                    Err(error) => {
+                        let transition = chat.on_config_failure_state(error.to_string());
+                        chat.apply_transition(transition, cx);
+                    }
+                }) {
+                    return;
+                }
+                let _ = ack.send(()).await;
+            }
+            Selected::Terminated => {
+                update_chat(&chat, generation, cx, |chat, cx| chat.on_disconnected(cx));
+                return;
+            }
+            Selected::Command(Some(SessionCommand::Prompt { turn, content })) => {
+                match task.session.send_prompt_blocks(content) {
+                    Ok(()) => {
+                        if !update_chat(&chat, generation, cx, |chat, cx| {
+                            let transition = chat.record_prompt_handoff_state(turn);
+                            chat.apply_transition(transition, cx);
+                        }) {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let error = AgentError::from_any(error);
+                        if !update_chat(&chat, generation, cx, |chat, cx| {
+                            if chat.active_turn_id() != Some(turn) {
+                                return;
+                            }
+                            let transition = chat.disconnect_state(Some(error));
+                            chat.apply_transition(transition, cx);
+                        }) {
+                            return;
+                        }
+                    }
+                }
+            }
+            Selected::Command(Some(SessionCommand::SetConfigOption { config_id, value })) => {
+                let request =
+                    acp::SetSessionConfigOptionRequest::new(session_id.clone(), config_id, value);
+                let connection = task.session.connection().clone();
+                let sender = config_tx.clone();
+                if let Err(error) =
+                    connection
+                        .prepare_request(request)
+                        .on_receiving_result(async move |result| {
+                            let result = result.map(|response| response.config_options);
+                            let (ack_tx, ack_rx) = async_channel::bounded(1);
+                            if sender.send((result, ack_tx)).await.is_ok() {
+                                let _ = ack_rx.recv().await;
+                            }
+                            Ok(())
+                        })
+                    && !update_chat(&chat, generation, cx, |chat, cx| {
+                        let transition = chat.on_config_failure_state(error.to_string());
+                        chat.apply_transition(transition, cx);
+                    })
+                {
+                    return;
+                }
+            }
+            Selected::Command(Some(SessionCommand::Cancel { turn })) => {
+                if let Err(error) = task
+                    .session
+                    .connection()
+                    .send_notification(acp::CancelNotification::new(session_id.clone()))
+                {
+                    let error = AgentError::from_any(error);
+                    if !update_chat(&chat, generation, cx, |chat, cx| {
+                        let transition = chat.cancel_failure_state(error, turn);
+                        chat.apply_transition(transition, cx);
+                    }) {
+                        return;
+                    }
+                }
+            }
+            Selected::Command(None) => return,
+        }
+    }
+}
+
+fn update_chat(
+    chat: &WeakEntity<Chat>,
+    generation: u64,
+    cx: &mut AsyncApp,
+    update: impl FnOnce(&mut Chat, &mut gpui_kit::Context<Chat>),
+) -> bool {
+    let Some(chat) = chat.upgrade() else {
+        return false;
+    };
+    let mut matched = false;
+    chat.update(cx, |chat, cx| {
+        if chat.runner_generation == generation {
+            matched = true;
+            update(chat, cx);
+        }
+    });
+    matched
+}
+
+async fn handle_session_message(
+    message: Result<SessionMessage, Error>,
+    chat: &WeakEntity<Chat>,
+    generation: u64,
+    cx: &mut AsyncApp,
+) -> bool {
+    match message {
+        Ok(SessionMessage::Message(dispatch)) => match dispatch_item(dispatch).await {
+            Ok(Some(item)) => update_chat(chat, generation, cx, |chat, cx| {
+                chat.apply_replay_item(item, cx);
+            }),
+            Ok(None) => true,
+            Err(_) => {
+                update_chat(chat, generation, cx, |chat, cx| chat.on_disconnected(cx));
+                false
+            }
+        },
+        Ok(SessionMessage::PromptResponse(result)) => {
+            update_chat(chat, generation, cx, |chat, cx| {
+                if let Some(turn) = chat.active_turn_id() {
+                    let transition = chat.finish_state(turn, result);
+                    chat.apply_transition(transition, cx);
+                }
+            })
+        }
+        Ok(_) => true,
+        Err(_) => {
+            update_chat(chat, generation, cx, |chat, cx| chat.on_disconnected(cx));
+            false
+        }
+    }
+}
+
+pub(crate) fn try_read_update(
+    session: &mut ActiveSession<'static, AgentRole>,
+) -> Option<Result<SessionMessage, Error>> {
+    let mut read = std::pin::pin!(session.read_update());
+    let mut cx = Context::from_waker(Waker::noop());
+    match read.as_mut().poll(&mut cx) {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending => None,
+    }
+}
+
+pub(crate) async fn dispatch_item(
+    dispatch: agent_client_protocol::v1::Dispatch,
+) -> Result<Option<DispatchItem>, Error> {
+    use agent_client_protocol::util::MatchDispatch;
+    let mut item = None;
+    MatchDispatch::new(dispatch.into_raw())
+        .if_notification(async |notification: acp::SessionNotification| {
+            item = Some(DispatchItem::Update(notification.update));
+            Ok::<_, Error>(())
+        })
+        .await
+        .if_request(
+            async |request: acp::RequestPermissionRequest,
+                   responder: agent_client_protocol::Responder<acp::RequestPermissionResponse>| {
+                item = Some(DispatchItem::Permission(PendingPermission::new(
+                    request, responder,
+                )));
+                Ok::<_, Error>(())
+            },
+        )
+        .await
+        .otherwise_ignore()?;
+    Ok(item)
 }

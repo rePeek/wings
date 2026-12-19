@@ -44,7 +44,7 @@ provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goos
 cargo test -- --ignored --nocapture
 ```
 
-被忽略的测试分两类配置要求：`an_agent_runs_on_the_configuration_goose_already_has` 只需要 Goose 已经配置好（`goose configure` 或环境变量），验证零覆盖、纯跟随后端默认配置；需要显式指定模型的那几条（`an_agent_runs_a_turn_on_a_real_goose` 等）则要求 `GOOSE_PROVIDER` 和 `GOOSE_MODEL`，缺失时会打印 `skipped` 而不是失败。其余 ignored 测试覆盖 agent 在 `session/new` 上报告的配置项和有请求挂起时的限时关闭。
+当前有两个 ignored 测试，都在 `src/acp.rs`：`goose_initializes_over_stdio` 只需要 Goose 已经配置好，验证 ACP 初始化和能力；`goose_runs_a_session_without_tokio_runtime` 使用本机 CPA 配置（`~/.pi/agent/models.json`）跑一个真实 prompt，验证无 Tokio Runtime 的会话路径。环境不满足时测试会失败，因此默认不运行。
 
 仍需人工验证：对真实工具调用的权限互操作、live turn 期间的取消、以及 turn 进行中 agent 崩溃。
 
@@ -52,7 +52,7 @@ cargo test -- --ignored --nocapture
 
 会话运行时都在 `src/chat/`，ACP 连接生命周期封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，向上提供 `Acp`——负责懒加载、重连与关闭的轻量连接服务。协议与进程管理直接由 SDK 提供，Wings 不再维护独立 agent crate 或自建运行时层。
 
-`Chat` 直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 自己启动并持有 `run_session()` 任务；每个活跃会话有一个独立 runner，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。runner 通过事件/命令通道与窗口侧交互；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
+`Chat` 是唯一的聊天 Entity，直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 自己启动并持有 `run_session()` 任务；每个活跃会话有一个 `SessionTask`，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。会话只通过命令通道接收 prompt/配置/取消，更新和权限通过 `WeakEntity<Chat>` 直接应用；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
 
 丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复。空闲期间断线且历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时优先 `session/load` 并回放历史，后端没有 Load 能力才回退 `session/resume` 并提示历史可能不完整。重新加载会恢复创建会话时保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
 
@@ -64,4 +64,4 @@ ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两�
 
 transcript 是共享的，不是整段复制的：`Chat` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`；同一条 ACP 消息的后续 chunk 按 ID 合并，没有 ID 时沿用角色相邻消息的回退规则。
 
-会启动真实 agent 的测试和应用的测试一样被忽略；用 `GOOSE_PATH_ROOT`（以及模型路径所需的 `GOOSE_PROVIDER`/`GOOSE_MODEL`）运行 `cargo test -- --ignored --nocapture`，如上所述。
+真实 agent 测试默认被忽略；用 `cargo test -- --ignored --nocapture` 显式运行，如上所述。

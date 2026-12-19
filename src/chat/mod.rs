@@ -1,58 +1,45 @@
-//! Chat business logic: the session the window is showing, the model a new
-//! conversation starts on, and the composer draft around it.
+//! Chat business logic and view: the session the window is showing, the model a
+//! new conversation starts on, and the composer draft around it.
 //!
 //! A blank conversation owns no agent session until its first prompt is sent.
 
-#[cfg(test)]
-pub(crate) mod api_tests;
-pub(crate) mod model;
-pub(crate) mod permission;
-pub(crate) mod runner;
+pub(crate) mod messages;
 pub(crate) mod session;
 #[cfg(test)]
-pub(crate) mod session_and_capabilities;
-pub(crate) mod submission;
-#[cfg(test)]
-pub(crate) mod testing;
-pub(crate) mod transcript;
+pub(crate) mod tests;
+mod view;
 
-pub use model::ModelConfig;
-pub use permission::{PermissionId, PermissionView};
-pub use session::{AgentError, AgentStatus};
-pub use submission::Submission;
+pub use crate::model::ModelConfig;
+pub use crate::permission::{PermissionId, PermissionView};
 #[cfg(test)]
-pub use transcript::MessageId;
-pub use transcript::{Message, MessageContent, Role, TranscriptChange};
+pub use messages::MessageId;
+pub use messages::{Message, MessageContent, Role, TranscriptChange};
+pub use session::{AgentError, ChatStatus};
 
 use crate::acp::{Acp, Connection};
-use crate::chat::permission::{PendingPermission, PermissionQueue};
-use crate::chat::runner::{DispatchItem, RunnerEvent, run_session};
+use crate::chat::messages::Transcript;
 use crate::chat::session::{
-    ActiveTurn, ConfigStep, PendingConfigChoice, SessionCommand, SessionKind, SessionSetup,
-    Transition,
+    ActiveTurn, DispatchItem, PendingConfigChoice, SessionCommand, SessionKind, SessionSetup,
+    SessionTask, Transition, run_session,
 };
-use crate::chat::submission::Submission as ChatSubmission;
-use crate::chat::transcript::Transcript;
+use crate::model::ConfigStep;
+use crate::permission::{PendingPermission, PermissionQueue};
+use crate::screen::message::MessageView;
 use agent_client_protocol::Agent as AgentRole;
+use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
     McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
+    SessionConfigOptionValue, SessionId,
+};
+use gpui_kit::component::{
+    input::{InputEvent, TextareaState},
+    message_scroller::MessageScrollerState,
 };
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::Arc;
-
-/// What Chat reports after the fact: a prompt that never reached the agent goes
-/// back to the composer, and a transcript change names the one message a screen
-/// has to touch.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ChatEvent {
-    RestoreDraft(String),
-    Transcript(TranscriptChange),
-}
-
-impl EventEmitter<ChatEvent> for Chat {}
 
 pub(crate) struct Chat {
     acp: Acp,
@@ -66,7 +53,7 @@ pub(crate) struct Chat {
     requested: ModelConfig,
     model_refused: Option<AgentError>,
     config_options: Vec<SessionConfigOption>,
-    status: AgentStatus,
+    status: ChatStatus,
     transcript: Transcript,
     active_turn: Option<ActiveTurn>,
     pending_config: Vec<ConfigStep>,
@@ -83,7 +70,12 @@ pub(crate) struct Chat {
     runner_generation: u64,
     session_epoch: u64,
     history_incomplete: bool,
-    _events: Option<Task<()>>,
+
+    input: Entity<TextareaState>,
+    views: Rc<Vec<Entity<MessageView>>>,
+    scroll: Entity<MessageScrollerState>,
+    window: AnyWindowHandle,
+    _input: Subscription,
 }
 
 impl Chat {
@@ -91,8 +83,22 @@ impl Chat {
         acp: Acp,
         model: ModelConfig,
         working_dir: PathBuf,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask anything…")
+                .submit_on_enter(true)
+                .auto_grow(1, 8)
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        let input_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.submit_input(window, cx);
+            }
+        });
+        let scroll = cx.new(|cx| MessageScrollerState::new(0, cx));
         Self {
             acp,
             model: model.clone(),
@@ -102,7 +108,7 @@ impl Chat {
             requested: model,
             model_refused: None,
             config_options: Vec::new(),
-            status: AgentStatus::Idle,
+            status: ChatStatus::Idle,
             transcript: Transcript::new(),
             active_turn: None,
             pending_config: Vec::new(),
@@ -117,7 +123,11 @@ impl Chat {
             runner_generation: 0,
             session_epoch: 0,
             history_incomplete: false,
-            _events: None,
+            input,
+            views: Rc::new(Vec::new()),
+            scroll,
+            window: window.window_handle(),
+            _input: input_subscription,
         }
     }
 
@@ -125,14 +135,14 @@ impl Chat {
     /// asynchronously; an agent that will not take the prompt says so, and the
     /// text comes back.
     pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.state(), AgentStatus::Idle | AgentStatus::Disconnected)
+        if !matches!(self.state(), ChatStatus::Idle | ChatStatus::Disconnected)
             || text.trim().is_empty()
             || self.configuring()
         {
             return false;
         }
         self.load_error = None;
-        let submission = ChatSubmission::from(text.clone());
+        let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text.clone()))];
 
         if self.session_id.is_none() {
             self.switching = true;
@@ -146,7 +156,7 @@ impl Chat {
                 let started = Chat::create_setup(&acp, working_dir, mcp_servers).await;
                 if let Some(chat) = chat.upgrade() {
                     chat.update(cx, |chat, cx| {
-                        chat.on_started(started, submission, text, epoch, cx);
+                        chat.on_started(started, content, text, epoch, cx);
                     });
                 }
             })
@@ -154,10 +164,10 @@ impl Chat {
             return true;
         }
 
-        match self.submit_state(submission) {
+        match self.submit_state(content) {
             Ok(transition) => self.apply_transition(transition, cx),
             Err(_) => {
-                cx.emit(ChatEvent::RestoreDraft(text));
+                self.restore_draft_text(text, cx);
                 cx.notify();
             }
         }
@@ -167,7 +177,7 @@ impl Chat {
     fn on_started(
         &mut self,
         started: Result<SessionSetup, AgentError>,
-        submission: ChatSubmission,
+        content: Vec<agent_client_protocol::v1::schema::ContentBlock>,
         text: String,
         epoch: u64,
         cx: &mut Context<Self>,
@@ -182,7 +192,7 @@ impl Chat {
         match started {
             Err(error) => {
                 self.load_error = Some(error);
-                cx.emit(ChatEvent::RestoreDraft(text));
+                self.restore_draft_text(text, cx);
                 cx.notify();
             }
             Ok(start) => {
@@ -204,11 +214,11 @@ impl Chat {
                 let activation = self.activate_state(config_options, Vec::new());
                 self.install_runner(connection, session, cx);
                 self.apply_transition(activation, cx);
-                match self.submit_state(submission) {
+                match self.submit_state(content) {
                     Ok(transition) => self.apply_transition(transition, cx),
                     Err(error) => {
                         self.error = Some(error);
-                        cx.emit(ChatEvent::RestoreDraft(text));
+                        self.restore_draft_text(text, cx);
                     }
                 }
                 cx.notify();
@@ -227,17 +237,14 @@ impl Chat {
 
     /// A new blank conversation on the model the agent is set to.
     pub(crate) fn new_conversation(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.state(),
-            AgentStatus::Executing | AgentStatus::Cancelling
-        ) {
+        if matches!(self.state(), ChatStatus::Executing | ChatStatus::Cancelling) {
             return;
         }
         self.model = self.next_model();
         self.stop_runner(None);
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.session_id = None;
-        self.status = AgentStatus::Idle;
+        self.status = ChatStatus::Idle;
         self.requested = self.model.clone();
         self.model_refused = None;
         self.config_options.clear();
@@ -252,9 +259,8 @@ impl Chat {
         self.connection = None;
         self.commands = None;
         self.session_task = None;
-        self._events = None;
         self.history_incomplete = false;
-        cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
+        self.reload_messages(cx);
         cx.notify();
     }
 
@@ -338,7 +344,7 @@ impl Chat {
         cx.notify();
     }
 
-    fn apply_replay_item(&mut self, item: DispatchItem, cx: &mut Context<Self>) {
+    pub(crate) fn apply_replay_item(&mut self, item: DispatchItem, cx: &mut Context<Self>) {
         match item {
             DispatchItem::Update(update) => {
                 let transition = self.apply_update_state(update);
@@ -348,18 +354,13 @@ impl Chat {
         }
     }
 
-    /// Model, thinking effort and whatever else the agent offers for this session.
-    pub(crate) fn config_options(&self) -> Rc<Vec<ConfigOption>> {
-        Rc::new(options(&self.config_options))
-    }
-
     pub(crate) fn set_config_choice(
         &mut self,
         config_id: String,
         value: String,
         cx: &mut Context<Self>,
     ) {
-        if self.state() != AgentStatus::Idle || self.session_id.is_none() {
+        if self.state() != ChatStatus::Idle || self.session_id.is_none() {
             return;
         }
         let option = self
@@ -381,6 +382,7 @@ impl Chat {
     }
 
     /// The transcript as the session published it.
+    #[cfg(test)]
     pub(crate) fn messages(&self) -> Arc<Vec<Arc<Message>>> {
         self.transcript.shared()
     }
@@ -402,7 +404,7 @@ impl Chat {
         resolved
     }
 
-    pub(crate) fn state(&self) -> AgentStatus {
+    pub(crate) fn state(&self) -> ChatStatus {
         self.status()
     }
 
@@ -426,14 +428,16 @@ impl Chat {
 
     /// True while a config change is on its way to the agent.
     pub(crate) fn configuring(&self) -> bool {
-        self.status == AgentStatus::Configuring
+        self.status == ChatStatus::Configuring
     }
 
     /// What a conversation created now would run on: the agent's confirmed
     /// choices when it reports them, otherwise the model Wings started with.
     fn next_model(&self) -> ModelConfig {
-        let choice =
-            |id: &str| current(&self.config_options, id).filter(|current| !current.is_empty());
+        let choice = |id: &str| {
+            crate::model::reported_option(&self.config_options, id)
+                .filter(|current| !current.is_empty())
+        };
         ModelConfig {
             provider_id: choice("provider").unwrap_or_else(|| self.model.provider_id.clone()),
             model_id: choice("model").unwrap_or_else(|| self.model.model_id.clone()),
@@ -442,12 +446,12 @@ impl Chat {
         }
     }
 
-    fn apply_transition(&mut self, mut transition: Transition, cx: &mut Context<Self>) {
+    pub(crate) fn apply_transition(&mut self, mut transition: Transition, cx: &mut Context<Self>) {
         for change in transition.transcript.drain(..) {
-            cx.emit(ChatEvent::Transcript(change));
+            self.apply_transcript_change(change, cx);
         }
         if let Some(text) = transition.restore_draft.take() {
-            cx.emit(ChatEvent::RestoreDraft(text));
+            self.restore_draft_text(text, cx);
         }
         if let Some(session) = transition.reload_session.take() {
             self.spawn_reload(session, cx);
@@ -455,9 +459,7 @@ impl Chat {
         if let Some(command) = transition.command.take() {
             self.dispatch_command(command, cx);
         }
-        if transition.state_changed {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
@@ -558,76 +560,25 @@ impl Chat {
         self.connection = Some(connection.clone());
         self.runner_generation = self.runner_generation.wrapping_add(1);
         let generation = self.runner_generation;
-        let (events_tx, events_rx) = async_channel::unbounded();
         let (commands_tx, commands_rx) = async_channel::unbounded();
         self.commands = Some(commands_tx);
-        self.session_task = Some(cx.background_executor().spawn(run_session(
-            connection,
-            session,
-            commands_rx,
-            events_tx,
-        )));
         let chat = cx.weak_entity();
-        self._events = Some(cx.spawn(async move |_, cx| {
-            while let Ok(event) = events_rx.recv().await {
-                let Some(chat) = chat.upgrade() else {
-                    return;
-                };
-                let mut stale = false;
-                chat.update(cx, |chat, cx| {
-                    if chat.runner_generation != generation {
-                        stale = true;
-                        return;
-                    }
-                    chat.on_runner_event(event, cx);
-                });
-                if stale {
-                    return;
-                }
-            }
+        self.session_task = Some(cx.spawn(async move |_, cx| {
+            run_session(
+                connection,
+                SessionTask::new(session),
+                commands_rx,
+                chat,
+                generation,
+                cx,
+            )
+            .await;
         }));
-    }
-
-    fn on_runner_event(&mut self, event: RunnerEvent, cx: &mut Context<Self>) {
-        match event {
-            RunnerEvent::Item(item) => {
-                self.apply_replay_item(*item, cx);
-            }
-            RunnerEvent::PromptAccepted { turn } => {
-                let transition = self.record_prompt_handoff_state(turn);
-                self.apply_transition(transition, cx);
-            }
-            RunnerEvent::PromptRejected { turn, error } => {
-                if self.active_turn_id() != Some(turn) {
-                    return;
-                }
-                let transition = self.disconnect_state(Some(error));
-                self.apply_transition(transition, cx);
-            }
-            RunnerEvent::PromptFinished(result) => {
-                if let Some(turn) = self.active_turn_id() {
-                    let transition = self.finish_state(turn, result);
-                    self.apply_transition(transition, cx);
-                }
-            }
-            RunnerEvent::ConfigFinished(result) => {
-                let transition = match result {
-                    Ok(options) => self.on_config_response_state(options),
-                    Err(error) => self.on_config_failure_state(error.to_string()),
-                };
-                self.apply_transition(transition, cx);
-            }
-            RunnerEvent::CancelFailed { turn, error } => {
-                let transition = self.cancel_failure_state(error, turn);
-                self.apply_transition(transition, cx);
-            }
-            RunnerEvent::Disconnected => self.on_disconnected(cx),
-        }
     }
 
     fn enqueue_permission(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
         if self.session_id.as_ref() != Some(permission.session())
-            || self.status == AgentStatus::Cancelling
+            || self.status == ChatStatus::Cancelling
         {
             permission.select(None);
             return;
@@ -639,22 +590,18 @@ impl Chat {
         }
     }
 
-    fn on_disconnected(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn on_disconnected(&mut self, cx: &mut Context<Self>) {
         self.permission_queue.cancel();
         self.connection = None;
         self.commands = None;
         self.session_task = None;
-        self._events = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
-        if matches!(
-            self.status,
-            AgentStatus::Executing | AgentStatus::Cancelling
-        ) {
+        if matches!(self.status, ChatStatus::Executing | ChatStatus::Cancelling) {
             self.history_incomplete = true;
         }
-        let transition = if self.status == AgentStatus::Loading {
+        let transition = if self.status == ChatStatus::Loading {
             self.abandon_load_state(AgentError::new("the connection dropped"))
-        } else if matches!(self.status, AgentStatus::Idle | AgentStatus::Disconnected) {
+        } else if matches!(self.status, ChatStatus::Idle | ChatStatus::Disconnected) {
             self.disconnect_state(None)
         } else {
             self.disconnect_state(Some(AgentError::new("the connection dropped")))
@@ -700,71 +647,6 @@ impl Chat {
         self.permission_queue.cancel();
         self.commands = None;
         self.session_task = None;
-        self._events = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
     }
-}
-
-/// One configuration option as the composer shows it: a name, the value in
-/// effect, and the choices the agent offers. This is presentation, so it lives
-/// with the composer rather than with the agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ConfigOption {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) current: String,
-    pub(crate) choices: Vec<(String, String)>,
-}
-
-fn options(config_options: &[SessionConfigOption]) -> Vec<ConfigOption> {
-    config_options
-        .iter()
-        .map(|option| {
-            let (current, choices) = match &option.kind {
-                SessionConfigKind::Select(select) => {
-                    let values = match &select.options {
-                        SessionConfigSelectOptions::Ungrouped(options) => options.clone(),
-                        SessionConfigSelectOptions::Grouped(groups) => groups
-                            .iter()
-                            .flat_map(|group| group.options.iter().cloned())
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    (
-                        select.current_value.to_string(),
-                        values
-                            .into_iter()
-                            .map(|value| (value.value.to_string(), value.name))
-                            .collect(),
-                    )
-                }
-                SessionConfigKind::Boolean(boolean) => (
-                    boolean.current_value.to_string(),
-                    vec![
-                        ("true".to_owned(), "On".to_owned()),
-                        ("false".to_owned(), "Off".to_owned()),
-                    ],
-                ),
-                _ => (String::new(), Vec::new()),
-            };
-            ConfigOption {
-                id: option.id.to_string(),
-                name: option.name.clone(),
-                current,
-                choices,
-            }
-        })
-        .collect()
-}
-
-/// The value an option is currently set to, by option id.
-fn current(config_options: &[SessionConfigOption], id: &str) -> Option<String> {
-    config_options
-        .iter()
-        .find(|option| option.id.to_string() == id)
-        .and_then(|option| match &option.kind {
-            SessionConfigKind::Select(select) => Some(select.current_value.to_string()),
-            SessionConfigKind::Boolean(boolean) => Some(boolean.current_value.to_string()),
-            _ => None,
-        })
 }

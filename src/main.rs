@@ -3,6 +3,7 @@ mod chat;
 mod config;
 mod keys;
 mod model;
+mod permission;
 mod screen;
 mod theme;
 

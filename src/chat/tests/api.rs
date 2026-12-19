@@ -1,7 +1,5 @@
 use crate::acp::Acp;
-use crate::chat::transcript::{Message, TranscriptChange};
-use crate::chat::{AgentStatus, ModelConfig, Submission};
-use agent_client_protocol::v1::schema::ContentBlock;
+use crate::chat::{ChatStatus, Message, ModelConfig, TranscriptChange};
 
 #[test]
 fn the_public_api_needs_no_runtime() {
@@ -11,15 +9,8 @@ fn the_public_api_needs_no_runtime() {
     assert!(!model.is_empty());
     assert!(ModelConfig::default().is_empty());
 
-    let submission =
-        Submission::text("hello").with_attachment(ContentBlock::from("context".to_owned()));
-    assert_eq!(submission.input_text(), "hello");
-    assert_eq!(submission.attachments.len(), 1);
-    assert_eq!(Submission::from("hello").input_text(), "hello");
-    assert_eq!(Submission::from("hello".to_owned()).input_text(), "hello");
-
-    let status = AgentStatus::default();
-    assert_eq!(status, AgentStatus::Idle);
+    let status = ChatStatus::default();
+    assert_eq!(status, ChatStatus::Idle);
     assert!(status.is_ready());
     assert!(!status.is_busy());
 

@@ -1,4 +1,4 @@
-use crate::chat::{Message, MessageContent, Role as MessageRole, Submission};
+use crate::chat::{Message, MessageContent, Role as MessageRole};
 use agent_client_protocol::v1::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
 use gpui_kit::{
     component::{
@@ -56,17 +56,19 @@ impl MessageView {
     }
 
     /// Shows input inline and keeps supporting material in a single disclosure.
-    fn submission_rows(
-        &mut self,
-        submission: &Submission,
-        id: &SharedString,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut rows = Vec::with_capacity(submission.input.len() + 1);
-        for (ix, block) in submission.input.iter().enumerate() {
+    fn user_rows(&mut self, id: &SharedString, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let content = self.message.content.clone();
+        let split = self
+            .message
+            .attachment_start
+            .unwrap_or(content.len())
+            .min(content.len());
+        let (input, attachments) = content.split_at(split);
+        let mut rows = Vec::with_capacity(input.len() + 1);
+        for (ix, block) in input.iter().enumerate() {
             let block_id = SharedString::from(format!("{id}-input-{ix}"));
             let element = match block {
-                Content::Text(text) => TextView::markdown(block_id, text.text.clone())
+                MessageContent::Text(text) => TextView::markdown(block_id, text.clone())
                     .selectable(true)
                     .w_full()
                     .min_w_0()
@@ -74,16 +76,17 @@ impl MessageView {
                 other => div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(block_label(other))
+                    .child(entry_label(other))
                     .into_any_element(),
             };
             rows.push(element);
         }
-        if !submission.attachments.is_empty() {
+        if !attachments.is_empty() {
             // Input has no folds, so the attachment disclosure owns this slot.
-            let open = self.is_open(0);
+            const ATTACHMENTS: usize = usize::MAX;
+            let open = self.is_open(ATTACHMENTS);
             let arrow = if open { "▾" } else { "▸" };
-            let count = submission.attachments.len();
+            let count = attachments.len();
             rows.push(
                 Collapsible::new()
                     .open(open)
@@ -93,19 +96,23 @@ impl MessageView {
                             .text_color(cx.theme().muted_foreground)
                             .label(format!("{arrow} Attachments · {count}"))
                             .aria_expanded(open)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle(0, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle(ATTACHMENTS, cx))),
                     )
-                    .content(div().flex().flex_col().gap_1().children(
-                        submission.attachments.iter().map(|block| {
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(match block {
-                                    Content::Text(text) => text.text.clone(),
-                                    other => block_label(other),
-                                })
-                        }),
-                    ))
+                    .content(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(attachments.iter().map(|block| {
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(match block {
+                                        MessageContent::Text(text) => text.clone(),
+                                        other => entry_label(other),
+                                    })
+                            })),
+                    )
                     .into_any_element(),
             );
         }
@@ -181,6 +188,13 @@ fn label(content: &MessageContent) -> Option<String> {
     }
 }
 
+fn entry_label(content: &MessageContent) -> String {
+    match content {
+        MessageContent::Text(text) => text.clone(),
+        other => label(other).unwrap_or_else(|| markdown(other)),
+    }
+}
+
 /// What kind of block this is, for content the transcript keeps whole.
 fn block_label(block: &Content) -> String {
     match block {
@@ -241,14 +255,12 @@ impl Render for MessageView {
         let id = SharedString::from(format!("{}-message", self.message.id));
         // A local user turn splits input from attachments; everything
         // else — an answer, a restored history — renders the transcript blocks.
-        let blocks = if self.message.role == MessageRole::User {
-            match self.message.submission.clone() {
-                Some(submission) => self.submission_rows(&submission, &id, cx),
-                None => self.content_rows(cx),
-            }
-        } else {
-            self.content_rows(cx)
-        };
+        let blocks =
+            if self.message.role == MessageRole::User && self.message.attachment_start.is_some() {
+                self.user_rows(&id, cx)
+            } else {
+                self.content_rows(cx)
+            };
         let body = div().flex().flex_col().gap_2().children(blocks);
         let message = if self.message.role == MessageRole::User {
             Bubble::new()
@@ -271,10 +283,9 @@ impl Render for MessageView {
 #[cfg(test)]
 mod tests {
     use super::MessageView;
-    use crate::chat::{Message, MessageId, Role, Submission};
+    use crate::chat::{Message, MessageContent, MessageId, Role};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-    use std::sync::Arc;
 
     #[gpui_kit::test]
     fn attachments_can_be_expanded_and_collapsed(cx: &mut TestAppContext) {
@@ -286,11 +297,12 @@ mod tests {
                         id: MessageId::new(1),
                         acp_id: None,
                         role: Role::User,
-                        content: Vec::new(),
-                        submission: Some(Arc::new(Submission {
-                            input: vec!["Summarize this".to_owned().into()],
-                            attachments: vec!["A document excerpt".to_owned().into()],
-                        })),
+                        content: vec![
+                            MessageContent::Text("Summarize this".to_owned()),
+                            MessageContent::Text("A document excerpt".to_owned()),
+                        ],
+                        attachment_start: Some(1),
+                        local: true,
                     },
                     open: Default::default(),
                     remeasure: None,

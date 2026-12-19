@@ -1,4 +1,3 @@
-use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
 use super::settings::SettingsScreen;
 use crate::acp::Acp;
@@ -16,7 +15,6 @@ use gpui_kit::{component::WindowExt, *};
 pub(crate) struct MainScreen {
     config: Entity<Config>,
     chat: Entity<Chat>,
-    chat_screen: Entity<ChatScreen>,
     settings: Option<Entity<SettingsScreen>>,
     permission: Option<Entity<PermissionDialog>>,
     /// The request the open dialog belongs to, so a stale answer is ignored.
@@ -40,8 +38,7 @@ impl MainScreen {
         // Appearance is applied before anything draws, then remembered.
         config.update(cx, |config, cx| config.apply(window, cx));
 
-        let chat = cx.new(|cx| Chat::new(acp, model, working_dir, cx));
-        let chat_screen = cx.new(|cx| ChatScreen::new(chat.clone(), window, cx));
+        let chat = cx.new(|cx| Chat::new(acp, model, working_dir, window, cx));
 
         let permission_listener = cx.observe_in(&chat, window, |screen, _, window, cx| {
             screen.sync_permission(window, cx);
@@ -50,7 +47,6 @@ impl MainScreen {
         Self {
             config,
             chat,
-            chat_screen,
             settings: None,
             permission: None,
             permission_id: None,
@@ -222,18 +218,22 @@ impl Render for MainScreen {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
-            .child(self.chat_screen.clone())
+            .child(self.chat.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::MainScreen;
-    use crate::chat::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use crate::chat::{AgentStatus, Message, ModelConfig};
+    use crate::chat::tests::testing::{
+        BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient,
+    };
+    use crate::chat::{ChatStatus, Message, ModelConfig};
     use crate::config::Config;
     use agent_client_protocol::v1::schema::{
-        AgentCapabilities, SessionCapabilities, SessionId, SessionResumeCapabilities,
+        AgentCapabilities, ContentChunk, SessionCapabilities, SessionConfigOption,
+        SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
+        SessionUpdate,
     };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
@@ -252,6 +252,14 @@ mod tests {
     }
 
     fn open_with_agents(cx: &mut TestAppContext, agents: TestClient) -> Harness {
+        open_with_agents_and_model(cx, agents, ModelConfig::default())
+    }
+
+    fn open_with_agents_and_model(
+        cx: &mut TestAppContext,
+        agents: TestClient,
+        model: ModelConfig,
+    ) -> Harness {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::keys::bind_keys(cx);
@@ -270,7 +278,7 @@ mod tests {
                             std::path::PathBuf::from("/tmp/wings-project"),
                             quit,
                             config,
-                            ModelConfig::default(),
+                            model,
                             window,
                             cx,
                         )
@@ -305,7 +313,7 @@ mod tests {
             self.wait(cx, |_| true);
         }
 
-        fn state(&self, cx: &mut TestAppContext) -> AgentStatus {
+        fn state(&self, cx: &mut TestAppContext) -> ChatStatus {
             self.wait(cx, |_| true);
             cx.update(|cx| self.app.read(cx).chat.read(cx).state())
         }
@@ -337,7 +345,7 @@ mod tests {
         }
 
         fn draft(&self, cx: &mut TestAppContext) -> String {
-            cx.update(|cx| self.app.read(cx).chat_screen.read(cx).draft(cx))
+            cx.update(|cx| self.app.read(cx).chat.read(cx).draft(cx))
         }
 
         fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
@@ -384,7 +392,7 @@ mod tests {
             }
         }
 
-        fn wait_for_status(&self, cx: &mut TestAppContext, status: AgentStatus) {
+        fn wait_for_status(&self, cx: &mut TestAppContext, status: ChatStatus) {
             self.wait(cx, |cx| {
                 cx.update(|cx| self.app.read(cx).chat.read(cx).state()) == status
             });
@@ -394,7 +402,7 @@ mod tests {
             let chat = cx.update(|cx| self.app.read(cx).chat.clone());
             chat.update(cx, |chat, cx| chat.load_conversation(id.to_owned(), cx));
             self.wait(cx, |cx| {
-                cx.update(|cx| self.app.read(cx).chat.read(cx).state()) == AgentStatus::Loading
+                cx.update(|cx| self.app.read(cx).chat.read(cx).state()) == ChatStatus::Loading
             });
             let Command::Load { .. } = self.next(cx) else {
                 panic!("expected a load request");
@@ -410,7 +418,7 @@ mod tests {
                 }),
                 cx,
             );
-            self.wait_for_status(cx, AgentStatus::Idle);
+            self.wait_for_status(cx, ChatStatus::Idle);
         }
     }
 
@@ -426,7 +434,117 @@ mod tests {
     }
 
     fn prompt_text(content: &[agent_client_protocol::v1::schema::ContentBlock]) -> String {
-        crate::chat::testing::prompt_text(content)
+        crate::chat::tests::testing::prompt_text(content)
+    }
+
+    fn config_option(id: &'static str, value: &'static str) -> SessionConfigOption {
+        SessionConfigOption::select(
+            id,
+            id,
+            value,
+            vec![SessionConfigSelectOption::new(value, value)],
+        )
+    }
+
+    #[gpui_kit::test]
+    fn model_configuration_finishes_before_the_first_prompt(cx: &mut TestAppContext) {
+        let agents = TestClient::start(cx.background_executor.clone());
+        let harness = open_with_agents_and_model(
+            cx,
+            agents,
+            ModelConfig::new("openai", "gpt-5").with_thinking_effort("high"),
+        );
+        harness.type_and_send(cx, "hello");
+        let Command::New { .. } = harness.next(cx) else {
+            panic!("the first prompt creates the session");
+        };
+        let initial = vec![
+            config_option("provider", "other"),
+            config_option("model", "old"),
+            config_option("thinking_effort", "low"),
+        ];
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("session-1"),
+                options: initial,
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Configuring);
+
+        let expect_config = |harness: &Harness, cx: &mut TestAppContext, id: &str| {
+            let Command::SetConfigOption {
+                session,
+                id: actual,
+                ..
+            } = harness.next(cx)
+            else {
+                panic!("expected a config command for {id}");
+            };
+            assert_eq!(session, SessionId::new("session-1"));
+            assert_eq!(actual.to_string(), id);
+        };
+        expect_config(&harness, cx, "provider");
+        harness.send(
+            BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                SessionId::new("session-1"),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new("before".into())),
+            )))),
+            cx,
+        );
+        harness.send(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("session-1"),
+                options: vec![
+                    config_option("provider", "openai"),
+                    config_option("model", "old"),
+                    config_option("thinking_effort", "low"),
+                ],
+            }),
+            cx,
+        );
+        expect_config(&harness, cx, "model");
+        harness.send(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("session-1"),
+                options: vec![
+                    config_option("provider", "openai"),
+                    config_option("model", "gpt-5"),
+                    config_option("thinking_effort", "low"),
+                ],
+            }),
+            cx,
+        );
+        expect_config(&harness, cx, "thinking_effort");
+        harness.send(
+            BackendEvent::Session(SessionEvent::ConfigOptions {
+                id: SessionId::new("session-1"),
+                options: vec![
+                    config_option("provider", "openai"),
+                    config_option("model", "gpt-5"),
+                    config_option("thinking_effort", "high"),
+                ],
+            }),
+            cx,
+        );
+        let Command::Prompt { session, content } = harness.next(cx) else {
+            panic!("config must finish before the prompt");
+        };
+        assert_eq!(session, SessionId::new("session-1"));
+        assert_eq!(prompt_text(&content), "hello");
+        harness.send(
+            BackendEvent::Session(SessionEvent::Finished {
+                id: session,
+                result: Ok(agent_client_protocol::v1::schema::PromptResponse::new(
+                    agent_client_protocol::v1::schema::StopReason::EndTurn,
+                )),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Idle);
+        let messages = harness.messages(cx);
+        assert!(messages.iter().any(|message| message.text() == "before"));
+        assert!(messages.iter().any(|message| message.text() == "hello"));
     }
 
     #[gpui_kit::test]
@@ -434,7 +552,7 @@ mod tests {
         let harness = open(cx);
         cx.update_window(harness.handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        assert_eq!(harness.state(cx), AgentStatus::Idle);
+        assert_eq!(harness.state(cx), ChatStatus::Idle);
         assert!(harness.no_commands());
         assert_eq!(harness.session_id(cx), None);
     }
@@ -446,7 +564,7 @@ mod tests {
             window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
         .unwrap();
-        assert_eq!(harness.state(cx), AgentStatus::Idle);
+        assert_eq!(harness.state(cx), ChatStatus::Idle);
         assert!(harness.no_commands());
         assert_eq!(harness.session_id(cx), None);
 
@@ -461,7 +579,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt after creating the session");
         };
@@ -476,7 +594,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
     }
 
     #[gpui_kit::test]
@@ -493,7 +611,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -509,7 +627,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
     }
 
     #[gpui_kit::test]
@@ -518,10 +636,10 @@ mod tests {
         harness.open_session(SESSION, cx);
 
         harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
-        harness.wait_for_status(cx, AgentStatus::Disconnected);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
 
         harness.type_and_send(cx, "again");
-        harness.wait_for_status(cx, AgentStatus::Loading);
+        harness.wait_for_status(cx, ChatStatus::Loading);
         let Command::Resume { session: id, .. } = harness.next(cx) else {
             panic!("expected a resume request");
         };
@@ -533,7 +651,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -546,14 +664,14 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
         harness.wait_messages(cx, 1);
 
         harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
-        harness.wait_for_status(cx, AgentStatus::Disconnected);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
         harness.type_and_send(cx, "again");
-        harness.wait_for_status(cx, AgentStatus::Loading);
+        harness.wait_for_status(cx, ChatStatus::Loading);
         let Command::Load { session: id, .. } = harness.next(cx) else {
             panic!("expected load after an interrupted answer")
         };
@@ -566,7 +684,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected the new prompt after loading")
         };
@@ -595,14 +713,14 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
         harness.wait_messages(cx, 1);
 
         harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
-        harness.wait_for_status(cx, AgentStatus::Disconnected);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
         harness.type_and_send(cx, "again");
-        harness.wait_for_status(cx, AgentStatus::Loading);
+        harness.wait_for_status(cx, ChatStatus::Loading);
         let Command::Resume { session: id, .. } = harness.next(cx) else {
             panic!("expected resume when load is unavailable")
         };
@@ -614,7 +732,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected the new prompt after resuming")
         };
@@ -637,7 +755,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
-        harness.wait_for_status(cx, AgentStatus::Disconnected);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
         harness.type_and_send(cx, "keep me");
 
         let Command::Resume { session: id, .. } = harness.next(cx) else {
@@ -659,7 +777,7 @@ mod tests {
         })
         .unwrap();
         assert!(harness.no_commands());
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
         assert_eq!(harness.session_id(cx), None);
         assert_eq!(harness.draft(cx), "keep me");
     }
@@ -669,7 +787,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "first");
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { .. } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -690,13 +808,13 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("enter", cx);
         })
         .unwrap();
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         let Command::Prompt { session, content } = harness.next(cx) else {
             panic!("expected a prompt");
         };
@@ -709,7 +827,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -726,7 +844,7 @@ mod tests {
         let Command::New { .. } = harness.next(cx) else {
             panic!("expected a new session request");
         };
-        harness.wait_for_status(cx, AgentStatus::Loading);
+        harness.wait_for_status(cx, ChatStatus::Loading);
         cx.update_window(harness.handle, |_, window, cx| {
             window.dispatch_action(Box::new(crate::keys::NewSession), cx);
         })
@@ -738,7 +856,7 @@ mod tests {
             }),
             cx,
         );
-        assert_eq!(harness.state(cx), AgentStatus::Idle);
+        assert_eq!(harness.state(cx), ChatStatus::Idle);
         assert_eq!(harness.session_id(cx), None);
         assert!(harness.messages(cx).is_empty());
         let Command::Close(id) = harness.next_raw(cx) else {
@@ -756,7 +874,7 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.load_conversation(SESSION.to_owned(), cx);
         });
-        harness.wait_for_status(cx, AgentStatus::Loading);
+        harness.wait_for_status(cx, ChatStatus::Loading);
         let Command::Load { .. } = harness.next_raw(cx) else {
             panic!("expected a load request");
         };
@@ -767,7 +885,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
         assert!(
             harness.agents.commands().try_recv().is_err(),
             "reopening the same session must not close it"
@@ -779,9 +897,9 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
-        let (permission, mut reply) = crate::chat::testing::fixtures::permission(SESSION);
+        let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).permission.is_some())
@@ -804,16 +922,16 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.type_and_send(cx, "hello");
-        harness.wait_for_status(cx, AgentStatus::Executing);
+        harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
         harness.wait_messages(cx, 1);
 
         let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
         chat.update(cx, |chat, cx| chat.cancel(cx));
         assert_eq!(harness.next(cx), Command::Cancel(SESSION.into()));
-        harness.wait_for_status(cx, AgentStatus::Cancelling);
+        harness.wait_for_status(cx, ChatStatus::Cancelling);
 
-        let (permission, mut reply) = crate::chat::testing::fixtures::permission(SESSION);
+        let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
         assert!(cx.update(|cx| {
@@ -826,7 +944,7 @@ mod tests {
     fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (permission, mut reply) = crate::chat::testing::fixtures::permission(SESSION);
+        let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).permission.is_some())
@@ -847,7 +965,8 @@ mod tests {
     fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (permission, mut reply) = crate::chat::testing::fixtures::permission("other-session");
+        let (permission, mut reply) =
+            crate::chat::tests::testing::fixtures::permission("other-session");
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
         assert!(harness.no_commands());
@@ -870,7 +989,7 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
         let messages = harness.messages(cx);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "current answer");
@@ -892,13 +1011,13 @@ mod tests {
             }),
             cx,
         );
-        harness.wait_for_status(cx, AgentStatus::Idle);
+        harness.wait_for_status(cx, ChatStatus::Idle);
         harness.wait_messages(cx, 1);
         let messages = harness.messages(cx);
         assert_eq!(messages[0].text(), "loaded history");
         // The screen replaced the previous conversation instead of keeping it.
         harness.wait(cx, |cx| {
-            cx.update(|cx| harness.app.read(cx).chat_screen.read(cx).views() == 1)
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).views() == 1)
         });
         assert_eq!(harness.session_id(cx), Some("session-b".to_owned()));
     }

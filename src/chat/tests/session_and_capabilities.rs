@@ -1,11 +1,10 @@
 use crate::chat::Chat;
-use crate::chat::runner::{DispatchItem, RunnerEvent, run_session};
-use crate::chat::session::{SessionCommand, SessionKind};
-use crate::chat::testing::{BackendEvent, Command, SessionEvent, TestClient};
+use crate::chat::session::DispatchItem;
+use crate::chat::session::SessionKind;
+use crate::chat::tests::testing::{BackendEvent, Command, SessionEvent, TestClient};
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, McpServer, SessionCapabilities,
-    SessionConfigOptionValue, SessionId, SessionNotification, SessionResumeCapabilities,
-    SessionUpdate,
+    AgentCapabilities, ContentBlock, ContentChunk, McpServer, SessionCapabilities, SessionId,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate,
 };
 use std::path::PathBuf;
 
@@ -248,7 +247,7 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend(
     _cx: &mut gpui_kit::TestAppContext,
 ) {
     let executor = _cx.background_executor.clone();
-    use crate::chat::testing::prompt_text;
+    use crate::chat::tests::testing::prompt_text;
     let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
     let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
@@ -270,72 +269,5 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend(
         "hello"
     );
     assert_eq!(started.session.session_id(), &SessionId::new("one"));
-    backend.client().shutdown().await;
-}
-
-#[gpui_kit::test]
-async fn an_update_arriving_before_a_config_response_is_applied_first(
-    _cx: &mut gpui_kit::TestAppContext,
-) {
-    let executor = _cx.background_executor.clone();
-    let backend = TestClient::start(executor.clone());
-    let client = backend.client().clone();
-    let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
-    let created = executor.clone().spawn({
-        let client = client.clone();
-        async move { Chat::create_setup(&client, dir, Vec::new()).await.unwrap() }
-    });
-    backend.create_request().await;
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Created {
-            id: SessionId::new("one"),
-            options: vec![],
-        }))
-        .await;
-    let setup = created.await;
-    let (events_tx, events_rx) = async_channel::unbounded();
-    let (commands, commands_rx) = async_channel::unbounded();
-    let task = executor.clone().spawn(run_session(
-        setup.connection,
-        setup.session,
-        commands_rx,
-        events_tx,
-    ));
-    commands
-        .try_send(SessionCommand::SetConfigOption {
-            config_id: "model".into(),
-            value: SessionConfigOptionValue::value_id("next"),
-        })
-        .unwrap();
-    let Command::SetConfigOption { .. } = backend.next().await else {
-        panic!("expected a config request");
-    };
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Update(Box::new(
-            SessionNotification::new(
-                SessionId::new("one"),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new("before".into())),
-            ),
-        ))))
-        .await;
-    backend
-        .feed(BackendEvent::Session(SessionEvent::ConfigOptions {
-            id: SessionId::new("one"),
-            options: vec![],
-        }))
-        .await;
-    let RunnerEvent::Item(item) = events_rx.recv().await.unwrap() else {
-        panic!("expected update")
-    };
-    assert!(matches!(
-        *item,
-        DispatchItem::Update(SessionUpdate::AgentMessageChunk(_))
-    ));
-    assert!(matches!(
-        events_rx.recv().await.unwrap(),
-        RunnerEvent::ConfigFinished(Ok(_))
-    ));
-    drop(commands);
-    drop(task);
     backend.client().shutdown().await;
 }

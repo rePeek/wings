@@ -1,4 +1,3 @@
-use crate::chat::submission::Submission;
 use agent_client_protocol::v1::schema as acp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +36,12 @@ pub struct Message {
     pub acp_id: Option<acp::MessageId>,
     pub role: Role,
     pub content: Vec<MessageContent>,
-    pub submission: Option<Arc<Submission>>,
+    /// Local user input stays inline; content from this index on is shown as
+    /// collapsible attachments.
+    pub attachment_start: Option<usize>,
+    /// A locally submitted message already has its content; an ACP echo of it
+    /// only adopts the protocol id.
+    pub local: bool,
 }
 
 impl Message {
@@ -89,22 +93,20 @@ impl Transcript {
         self.messages.clone()
     }
 
-    pub(crate) fn push_submission(
-        &mut self,
-        submission: Submission,
-        content: &[acp::ContentBlock],
-    ) -> TranscriptChange {
+    pub(crate) fn push_user(&mut self, content: &[acp::ContentBlock]) -> TranscriptChange {
         let mut blocks: Vec<_> = content.iter().cloned().filter_map(display).collect();
         if blocks.is_empty() {
             blocks.push(MessageContent::Text(String::new()));
         }
+        let attachment_start = (content.len() > 1).then_some(blocks.len().min(1));
         let messages = Arc::make_mut(&mut self.messages);
         messages.push(Arc::new(Message {
             id: next_message_id(),
             acp_id: None,
             role: Role::User,
             content: blocks,
-            submission: Some(Arc::new(submission)),
+            attachment_start,
+            local: true,
         }));
         TranscriptChange::Appended {
             index: messages.len() - 1,
@@ -130,7 +132,7 @@ impl Transcript {
                 chunk.message_id,
             ),
             acp::SessionUpdate::UserMessageChunk(chunk) => {
-                self.append(Role::User, Block::Text, chunk.content, chunk.message_id)
+                self.append_user_chunk(chunk.content, chunk.message_id)
             }
             acp::SessionUpdate::ToolCall(call) => {
                 let (index, opened) = self.blocks(Role::Assistant, None);
@@ -169,7 +171,8 @@ impl Transcript {
             acp_id: None,
             role,
             content: vec![content],
-            submission: None,
+            attachment_start: None,
+            local: false,
         }));
         TranscriptChange::Appended {
             index: messages.len() - 1,
@@ -184,10 +187,11 @@ impl Transcript {
             }) {
                 return (index, false);
             }
-            if let Some(last) = messages.last_mut()
-                && last.role == role
+            if role == Role::User
+                && let Some(last) = messages.last_mut()
+                && last.role == Role::User
                 && last.acp_id.is_none()
-                && last.submission.is_some()
+                && last.local
             {
                 let last = Arc::make_mut(last);
                 last.acp_id = Some(acp_id.clone());
@@ -205,7 +209,8 @@ impl Transcript {
             acp_id: acp_id.cloned(),
             role,
             content: Vec::new(),
-            submission: None,
+            attachment_start: None,
+            local: false,
         }));
         (index, true)
     }
@@ -213,6 +218,33 @@ impl Transcript {
     fn message_blocks(&mut self, index: usize) -> &mut Vec<MessageContent> {
         let messages = Arc::make_mut(&mut self.messages);
         &mut Arc::make_mut(&mut messages[index]).content
+    }
+
+    fn append_user_chunk(
+        &mut self,
+        content: acp::ContentBlock,
+        message_id: Option<acp::MessageId>,
+    ) -> Vec<TranscriptChange> {
+        let messages = Arc::make_mut(&mut self.messages);
+        let matches_local = messages.last().is_some_and(|last| {
+            last.role == Role::User
+                && last.local
+                && match (&message_id, &last.acp_id) {
+                    (Some(_), None) => true,
+                    (Some(id), Some(existing)) => id == existing,
+                    (None, _) => true,
+                }
+        });
+        if matches_local {
+            if let Some(last) = messages.last_mut()
+                && last.acp_id.is_none()
+                && let Some(id) = message_id
+            {
+                Arc::make_mut(last).acp_id = Some(id);
+            }
+            return Vec::new();
+        }
+        self.append(Role::User, Block::Text, content, message_id)
     }
 
     fn append(
@@ -325,9 +357,7 @@ mod tests {
             acp::ContentChunk::new("hi".into()),
         ));
         conversation.apply(chunk("hello"));
-        let submission = crate::chat::Submission::text("second");
-        let content = submission.assemble();
-        conversation.push_submission(submission, &content);
+        conversation.push_user(&[acp::ContentBlock::from("second".to_owned())]);
         let messages = conversation.shared();
         assert_eq!(messages.len(), 3);
         assert_eq!(
@@ -339,13 +369,9 @@ mod tests {
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
         let mut first = Transcript::new();
-        let submission = crate::chat::Submission::text("one");
-        let content = submission.assemble();
-        first.push_submission(submission, &content);
+        first.push_user(&[acp::ContentBlock::from("one".to_owned())]);
         let mut second = Transcript::new();
-        let submission = crate::chat::Submission::text("two");
-        let content = submission.assemble();
-        second.push_submission(submission, &content);
+        second.push_user(&[acp::ContentBlock::from("two".to_owned())]);
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
     }
 }
@@ -407,9 +433,7 @@ mod change_tests {
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
-        let submission = crate::chat::Submission::text("next");
-        let content = submission.assemble();
-        conversation.push_submission(submission, &content);
+        conversation.push_user(&[acp::ContentBlock::from("next".to_owned())]);
         assert_eq!(
             conversation.apply(text("again")),
             [TranscriptChange::Appended { index: 2 }]
@@ -507,9 +531,7 @@ mod message_id_tests {
     #[test]
     fn a_submission_adopts_the_agents_message_id() {
         let mut transcript = Transcript::new();
-        let submission = crate::chat::Submission::text("hello");
-        let content = submission.assemble();
-        transcript.push_submission(submission, &content);
+        transcript.push_user(&[acp::ContentBlock::from("hello".to_owned())]);
         transcript.apply(acp::SessionUpdate::UserMessageChunk(chunk(
             "hello",
             Some("u1"),
@@ -520,6 +542,20 @@ mod message_id_tests {
         assert_eq!(messages[0].role, Role::User);
         assert_eq!(messages[0].acp_id.as_ref().unwrap().0.as_ref(), "u1");
         assert!(matches!(messages[0].content[0], MessageContent::Text(_)));
+        assert_eq!(messages[0].text(), "hello");
+    }
+
+    #[test]
+    fn an_echoed_local_user_message_does_not_duplicate_its_text() {
+        let mut transcript = Transcript::new();
+        transcript.push_user(&[acp::ContentBlock::from("hello".to_owned())]);
+        transcript.apply(acp::SessionUpdate::UserMessageChunk(chunk(
+            "hello",
+            Some("u1"),
+        )));
+        let messages = transcript.shared();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), "hello");
     }
 }
 
@@ -531,9 +567,7 @@ mod first_block_tests {
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
         let mut conversation = Transcript::new();
-        let submission = crate::chat::Submission::text("please read this");
-        let content = submission.assemble();
-        conversation.push_submission(submission, &content);
+        conversation.push_user(&[acp::ContentBlock::from("please read this".to_owned())]);
         assert_eq!(
             conversation.apply(acp::SessionUpdate::ToolCall(acp::ToolCall::new(
                 "read", "Read"
