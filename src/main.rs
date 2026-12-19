@@ -19,11 +19,15 @@ fn main() {
         theme::init(cx);
         keys::bind_keys(cx);
         // The agent service belongs to the application, not to a window: it runs
-        // on its own thread and stops when the application quits.
-        let client = AcpConnection::start_with(Launch {
-            goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
-            working_dir: std::env::current_dir().ok(),
-        })
+        // in background tasks and stops when the application quits.
+        let executor = cx.background_executor().clone();
+        let client = AcpConnection::start_with(
+            executor,
+            Launch {
+                goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
+                working_dir: std::env::current_dir().ok(),
+            },
+        )
         .expect("start the agent client");
         // The first conversation is blank; its agent is created on first submit.
         let quit = cx.on_app_quit({

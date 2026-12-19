@@ -539,7 +539,7 @@ impl Chat {
         let generation = self.runner_generation;
         let (events_tx, events_rx) = async_channel::unbounded();
         self.runner = Some(spawn_runner(
-            self.client.runtime().clone(),
+            cx.background_executor().clone(),
             connection,
             session,
             events_tx,
@@ -567,12 +567,8 @@ impl Chat {
 
     fn on_runner_event(&mut self, event: RunnerEvent, cx: &mut Context<Self>) {
         match event {
-            RunnerEvent::Update(update) => {
-                let transition = self.apply_update_state(update);
-                self.apply_transition(transition, cx);
-            }
-            RunnerEvent::Permission(permission) => {
-                self.enqueue_permission(permission, cx);
+            RunnerEvent::Item(item) => {
+                self.apply_replay_item(*item, cx);
             }
             RunnerEvent::PromptAccepted { turn } => {
                 let transition = self.record_prompt_handoff_state(turn);

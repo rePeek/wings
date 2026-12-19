@@ -23,7 +23,7 @@ wings/
 | `src/config.rs`、`keys.rs`、`theme.rs` | 设置、action、排版 | agent 或聊天逻辑 |
 | `src/screen/` | 绘制、用户输入 | 连接、会话生命周期 |
 
-- `src/acp.rs`：`AcpConnection` 是应用只启动一次的服务，拥有后台线程、Tokio 运行时和可重连的连接槽。启动时不连接后端；第一次需要创建、打开、恢复或列出会话时才建立连接并拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 包装 SDK 的 `ConnectionTo<Agent>` 与能力；`create_session()`、`open_session()`、`reload_session()`、`list_sessions()`、`shutdown()` 都直接走 SDK。`reload_session()` 优先 `session/resume`，后端不支持或无法恢复时回退 `session/load`；加载重放的通知通过 `collect_replay()` 取出。权限请求由 `dispatch_items()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
+- `src/acp.rs`：`AcpConnection` 是应用只启动一次的服务，拥有可重连的连接槽，连接与 ACP 会话任务运行在 GPUI `BackgroundExecutor`上。启动时不连接后端；第一次需要创建、打开、恢复或列出会话时才建立连接并拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 包装 SDK 的 `ConnectionTo<Agent>` 与能力；`create_session()`、`open_session()`、`reload_session()`、`list_sessions()`、`shutdown()` 都直接走 SDK。`reload_session()` 优先 `session/resume`，后端不支持或无法恢复时回退 `session/load`；加载重放的通知通过 `collect_replay()` 取出。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
 - `src/chat/runner.rs`：每个活跃会话一个 runner。它独占 SDK 的 `ActiveSession`，在 `read_update()`、命令通道和连接终止之间选择，处理 prompt、`session/set_config_option`、取消与权限请求，再通过事件通道把更新、权限、prompt/config/cancel 结果和断线报告给 `Chat`。runner 不持有 UI 状态。
 - `src/chat/mod.rs`：`Chat`，聊天的业务对象。它直接持有一个 `AcpConnection`、当前会话 id、`AgentStatus`、transcript、活动 turn、待应用模型配置和权限队列；它按需创建/打开/恢复会话并安装 runner。`send()` 返回提交是否被接受，屏幕据此清空草稿；未投递成功的输入通过 `ChatEvent::RestoreDraft` 回来。`Chat` 仍不依赖 GPUI 绘制，只持有 GPUI 实体上下文来发任务与事件。
 - `src/chat/session.rs`：会话状态转换辅助函数与 `AgentStatus`：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。状态转换返回至多一个 `Request`、transcript 增量、状态变化和可选的草稿恢复，由 `Chat` 统一应用。
@@ -68,11 +68,11 @@ wings/
 
 `AgentStatus` 描述当前会话的连接/turn 状态：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。取消是一种状态，不是一条通知：`Cancelling` 挡住第二次 Cancel 和第二个 prompt，只有 agent 确认该 turn 结束之后才回到 `Idle`。取消失败会报告错误并把会话当作已断开，而不是假定它停了。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
 
-屏幕只持有自己的 UI 状态（草稿、滚动、折叠），并观察 `Chat`。会话运行在后台 Tokio 运行时，窗口通过事件通道和 `cx.background_spawn` 接收结果；GPUI 任务只做唤醒与状态应用，从不阻塞窗口线程。
+屏幕只持有自己的 UI 状态（草稿、滚动、折叠），并观察 `Chat`。ACP 连接与会话 runner 运行在 GPUI `BackgroundExecutor`的后台任务上，窗口通过事件通道和 `cx.background_spawn` 接收结果；GPUI 任务只做唤醒与状态应用，从不阻塞窗口线程。
 
 ## 传输与生命周期
 
-ACP 启动与初始化有 15 秒上限；关闭时要求 agent 取消正在运行的 turn、停止连接，并最多等 SDK 任务两秒，超时则 abort，避免残留任务挂住窗口。子进程随连接一起清理。连接失败或协议失败只影响当前操作或当前会话，下次需要时重新连接；会话列表查询失败不会改变会话状态。
+ACP 启动与初始化有 15 秒上限；关闭时要求 agent 取消正在运行的 turn、停止连接，并最多等 SDK 任务两秒，超时则取消任务，避免残留任务挂住窗口。子进程随连接一起清理。连接失败或协议失败只影响当前操作或当前会话，下次需要时重新连接；会话列表查询失败不会改变会话状态。
 
 Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。Goose 自己的配置目录用于 provider 与默认模型，Wings 只通过标准 ACP 消费会话级配置。
 

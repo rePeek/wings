@@ -1,5 +1,7 @@
 use agent_client_protocol::Responder;
 use agent_client_protocol::v1::schema as acp;
+#[cfg(test)]
+use futures::channel::oneshot;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,7 +23,7 @@ pub struct PermissionView {
 enum PermissionReply {
     Responder(Box<Responder<acp::RequestPermissionResponse>>),
     #[cfg(test)]
-    Test(tokio::sync::oneshot::Sender<acp::RequestPermissionResponse>),
+    Test(oneshot::Sender<acp::RequestPermissionResponse>),
 }
 
 pub(crate) struct PendingPermission {
@@ -59,7 +61,7 @@ impl PendingPermission {
         self,
     ) -> (
         acp::RequestPermissionRequest,
-        tokio::sync::oneshot::Sender<acp::RequestPermissionResponse>,
+        oneshot::Sender<acp::RequestPermissionResponse>,
     ) {
         let PermissionReply::Test(reply) = self.reply else {
             panic!("test permission must use a test reply");
@@ -70,7 +72,7 @@ impl PendingPermission {
     #[cfg(test)]
     pub(crate) fn for_testing(
         request: acp::RequestPermissionRequest,
-        reply: tokio::sync::oneshot::Sender<acp::RequestPermissionResponse>,
+        reply: oneshot::Sender<acp::RequestPermissionResponse>,
     ) -> Self {
         Self {
             id: PermissionId::next(),

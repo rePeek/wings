@@ -35,15 +35,17 @@ fn the_public_api_needs_no_runtime() {
     send::<Message>();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn managed_client_shutdown_does_not_deadlock() {
+#[gpui_kit::test]
+async fn managed_client_shutdown_does_not_deadlock(_cx: &mut gpui_kit::TestAppContext) {
     use crate::acp::Connect;
     use std::sync::Arc;
     use std::time::Duration;
 
+    let executor = _cx.background_executor.clone();
     let connect: Connect = Arc::new(|| Box::pin(async { Err("unused".to_owned()) }));
-    let client = AcpConnection::start_with_connect(connect).expect("managed client");
-    tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+    let client =
+        AcpConnection::start_with_connect(executor.clone(), connect).expect("managed client");
+    crate::acp::timeout(&executor, Duration::from_secs(5), client.shutdown())
         .await
         .expect("shutdown deadlocked")
         .expect("shutdown succeeds");

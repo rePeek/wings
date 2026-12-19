@@ -9,9 +9,10 @@ use crate::chat::session::{SessionCommand, SessionKind};
 use crate::chat::testing::{BackendEvent, Command, SessionEvent, TestClient};
 use std::path::PathBuf;
 
-#[tokio::test]
-async fn capabilities_and_create_session_use_options() {
-    let backend = TestClient::start();
+#[gpui_kit::test]
+async fn capabilities_and_create_session_use_options(_cx: &mut gpui_kit::TestAppContext) {
+    let executor = _cx.background_executor.clone();
+    let backend = TestClient::start(executor.clone());
     let caps = backend.client().capabilities().await.unwrap();
     assert!(caps.prompt_capabilities.image);
     assert!(backend.commands().is_empty());
@@ -27,7 +28,9 @@ async fn capabilities_and_create_session_use_options() {
         mcp_servers: vec![server.clone()],
         ..Default::default()
     };
-    let created = tokio::spawn(async move { client.create_session(options).await });
+    let created = executor
+        .clone()
+        .spawn(async move { client.create_session(options).await });
     let Command::New {
         working_dir: dir,
         mcp_servers,
@@ -43,16 +46,19 @@ async fn capabilities_and_create_session_use_options() {
             options: vec![],
         }))
         .await;
-    let started = created.await.unwrap().unwrap();
+    let started = created.await.unwrap();
     assert_eq!(started.session.session_id(), &SessionId::new("created"));
     backend.client().shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn open_session_loads_and_collects_replay() {
-    let backend = TestClient::start();
+#[gpui_kit::test]
+async fn open_session_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppContext) {
+    let executor = _cx.background_executor.clone();
+    let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
-    let opened = tokio::spawn(async move { client.open_session(SessionId::new("one")).await });
+    let opened = executor
+        .clone()
+        .spawn(async move { client.open_session(SessionId::new("one")).await });
     let Command::Load { session, .. } = backend.next().await else {
         panic!("expected load")
     };
@@ -71,7 +77,7 @@ async fn open_session_loads_and_collects_replay() {
             options: vec![],
         }))
         .await;
-    let reloaded = opened.await.unwrap().unwrap();
+    let reloaded = opened.await.unwrap();
     assert_eq!(reloaded.kind, SessionKind::Loaded);
     assert!(reloaded.replay.iter().any(|item| matches!(
         item,
@@ -80,9 +86,10 @@ async fn open_session_loads_and_collects_replay() {
     backend.client().shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn open_session_reports_missing_load_capability() {
-    let backend = TestClient::with_capabilities(AgentCapabilities::new());
+#[gpui_kit::test]
+async fn open_session_reports_missing_load_capability(_cx: &mut gpui_kit::TestAppContext) {
+    let executor = _cx.background_executor.clone();
+    let backend = TestClient::with_capabilities(executor.clone(), AgentCapabilities::new());
     let error = backend
         .client()
         .open_session(SessionId::new("one"))
@@ -93,12 +100,15 @@ async fn open_session_reports_missing_load_capability() {
     assert!(backend.commands().is_empty());
 }
 
-#[tokio::test]
-async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing() {
-    let backend = TestClient::start();
+#[gpui_kit::test]
+async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing(
+    _cx: &mut gpui_kit::TestAppContext,
+) {
+    let executor = _cx.background_executor.clone();
+    let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
     let cwd = PathBuf::from("/tmp/wings-project");
-    let reloaded = tokio::spawn({
+    let reloaded = executor.clone().spawn({
         let cwd = cwd.clone();
         async move {
             client
@@ -116,14 +126,17 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing() {
             options: vec![],
         }))
         .await;
-    let reloaded = reloaded.await.unwrap().unwrap();
+    let reloaded = reloaded.await.unwrap();
     assert_eq!(reloaded.kind, SessionKind::Resumed);
     assert!(reloaded.replay.is_empty());
 
-    let load_only = TestClient::with_capabilities(AgentCapabilities::new().load_session(true));
+    let load_only = TestClient::with_capabilities(
+        executor.clone(),
+        AgentCapabilities::new().load_session(true),
+    );
     let client = load_only.client().clone();
     let cwd = PathBuf::from("/tmp/wings-project");
-    let reloaded = tokio::spawn({
+    let reloaded = executor.clone().spawn({
         let cwd = cwd.clone();
         async move {
             client
@@ -149,23 +162,25 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing() {
             options: vec![],
         }))
         .await;
-    let reloaded = reloaded.await.unwrap().unwrap();
+    let reloaded = reloaded.await.unwrap();
     assert_eq!(reloaded.kind, SessionKind::Loaded);
     assert_eq!(reloaded.replay.len(), 1);
     backend.client().shutdown().await.unwrap();
     load_only.client().shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn listing_checks_capabilities_and_directory() {
-    let backend = TestClient::start();
+#[gpui_kit::test]
+async fn listing_checks_capabilities_and_directory(_cx: &mut gpui_kit::TestAppContext) {
+    let executor = _cx.background_executor.clone();
+    let backend = TestClient::start(executor.clone());
     let relative = ListSessionsRequest::new().cwd(PathBuf::from("relative"));
     assert!(backend.client().list_sessions(relative).await.is_err());
     assert!(backend.commands().is_empty());
 
     let client = backend.client().clone();
-    let listed =
-        tokio::spawn(async move { client.list_sessions(ListSessionsRequest::new()).await });
+    let listed = executor
+        .clone()
+        .spawn(async move { client.list_sessions(ListSessionsRequest::new()).await });
     let Command::List(request) = backend.next().await else {
         panic!("expected list")
     };
@@ -176,11 +191,11 @@ async fn listing_checks_capabilities_and_directory() {
             ListSessionsResponse::new(vec![info.clone()]),
         )))
         .await;
-    let response = listed.await.unwrap().unwrap();
+    let response = listed.await.unwrap();
     assert_eq!(response.sessions, vec![info]);
     backend.client().shutdown().await.unwrap();
 
-    let no_list = TestClient::with_capabilities(AgentCapabilities::new());
+    let no_list = TestClient::with_capabilities(executor.clone(), AgentCapabilities::new());
     let error = no_list
         .client()
         .list_sessions(ListSessionsRequest::new())
@@ -189,12 +204,15 @@ async fn listing_checks_capabilities_and_directory() {
     assert!(error.message().contains("listing"), "{error}");
 }
 
-#[tokio::test]
-async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend() {
+#[gpui_kit::test]
+async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend(
+    _cx: &mut gpui_kit::TestAppContext,
+) {
+    let executor = _cx.background_executor.clone();
     use crate::chat::testing::prompt_text;
-    let backend = TestClient::start();
+    let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
-    let created = tokio::spawn(async move {
+    let created = executor.clone().spawn(async move {
         client
             .create_session(AgentOptions::default())
             .await
@@ -207,7 +225,7 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend() {
             options: vec![],
         }))
         .await;
-    let started = created.await.unwrap();
+    let started = created.await;
     assert_eq!(
         prompt_text(&[ContentBlock::from("hello".to_owned())]),
         "hello"
@@ -216,11 +234,14 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend() {
     backend.client().shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn an_update_arriving_before_a_config_response_is_applied_first() {
-    let backend = TestClient::start();
+#[gpui_kit::test]
+async fn an_update_arriving_before_a_config_response_is_applied_first(
+    _cx: &mut gpui_kit::TestAppContext,
+) {
+    let executor = _cx.background_executor.clone();
+    let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
-    let created = tokio::spawn({
+    let created = executor.clone().spawn({
         let client = client.clone();
         async move {
             client
@@ -236,14 +257,9 @@ async fn an_update_arriving_before_a_config_response_is_applied_first() {
             options: vec![],
         }))
         .await;
-    let setup = created.await.unwrap();
+    let setup = created.await;
     let (events_tx, events_rx) = async_channel::unbounded();
-    let commands = spawn_runner(
-        client.runtime().clone(),
-        setup.connection,
-        setup.session,
-        events_tx,
-    );
+    let commands = spawn_runner(executor.clone(), setup.connection, setup.session, events_tx);
     commands
         .try_send(SessionCommand::SetConfigOption {
             config_id: "model".into(),
@@ -267,9 +283,12 @@ async fn an_update_arriving_before_a_config_response_is_applied_first() {
             options: vec![],
         }))
         .await;
+    let RunnerEvent::Item(item) = events_rx.recv().await.unwrap() else {
+        panic!("expected update")
+    };
     assert!(matches!(
-        events_rx.recv().await.unwrap(),
-        RunnerEvent::Update(SessionUpdate::AgentMessageChunk(_))
+        *item,
+        DispatchItem::Update(SessionUpdate::AgentMessageChunk(_))
     ));
     assert!(matches!(
         events_rx.recv().await.unwrap(),

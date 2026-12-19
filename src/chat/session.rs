@@ -2,7 +2,7 @@ use crate::acp::{AcpConnection, Connection};
 use crate::chat::Chat;
 use crate::chat::model::ModelConfig;
 use crate::chat::options::AgentOptions;
-use crate::chat::runner::{DispatchItem, dispatch_items};
+use crate::chat::runner::{DispatchItem, dispatch_item, try_read_update};
 use crate::chat::submission::Submission;
 use crate::chat::transcript::{Role, Transcript, TranscriptChange};
 use agent_client_protocol::v1::schema as acp;
@@ -713,8 +713,8 @@ impl AcpConnection {
         options: AgentOptions,
     ) -> Result<SessionSetup, AgentError> {
         let manager = self.clone();
-        let runtime = self.runtime().clone();
-        runtime
+        manager
+            .executor()
             .spawn(async move {
                 let working_dir = manager.working_dir().to_path_buf();
                 let options = options.resolved(&working_dir);
@@ -738,7 +738,6 @@ impl AcpConnection {
                 })
             })
             .await
-            .map_err(AgentError::from_any)?
     }
 
     pub(crate) async fn open_session(
@@ -746,8 +745,8 @@ impl AcpConnection {
         session: acp::SessionId,
     ) -> Result<SessionSetup, AgentError> {
         let manager = self.clone();
-        let runtime = self.runtime().clone();
-        runtime
+        manager
+            .executor()
             .spawn(async move {
                 let connection = manager.ensure_connection().await?;
                 if !connection.supports_load() {
@@ -775,7 +774,6 @@ impl AcpConnection {
                 })
             })
             .await
-            .map_err(AgentError::from_any)?
     }
 
     pub(crate) async fn reload_session(
@@ -785,8 +783,8 @@ impl AcpConnection {
         mcp_servers: Vec<acp::McpServer>,
     ) -> Result<SessionSetup, AgentError> {
         let manager = self.clone();
-        let runtime = self.runtime().clone();
-        runtime
+        manager
+            .executor()
             .spawn(async move {
                 let connection = manager.ensure_connection().await?;
                 let resume = connection.supports_resume();
@@ -846,7 +844,6 @@ impl AcpConnection {
                 })
             })
             .await
-            .map_err(AgentError::from_any)?
     }
 
     pub(crate) async fn list_sessions(
@@ -859,8 +856,8 @@ impl AcpConnection {
             ));
         }
         let manager = self.clone();
-        let runtime = self.runtime().clone();
-        runtime
+        manager
+            .executor()
             .spawn(async move {
                 let connection = manager.ensure_connection().await?;
                 if !connection.supports_list() {
@@ -876,7 +873,6 @@ impl AcpConnection {
                     .map_err(AgentError::from_any)
             })
             .await
-            .map_err(AgentError::from_any)?
     }
 }
 
@@ -884,17 +880,12 @@ async fn collect_replay(
     session: &mut ActiveSession<'static, AgentRole>,
 ) -> Result<Vec<DispatchItem>, Error> {
     let mut items = Vec::new();
-    loop {
-        let next = tokio::select! {
-            biased;
-            message = session.read_update() => Some(message),
-            _ = tokio::task::yield_now() => None,
-        };
-        let Some(message) = next else {
-            return Ok(items);
-        };
-        if let SessionMessage::Message(dispatch) = message? {
-            items.extend(dispatch_items(dispatch).await?);
+    while let Some(message) = try_read_update(session) {
+        if let SessionMessage::Message(dispatch) = message?
+            && let Some(item) = dispatch_item(dispatch).await?
+        {
+            items.push(item);
         }
     }
+    Ok(items)
 }

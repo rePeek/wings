@@ -404,10 +404,8 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::keys::bind_keys(cx);
-            // The agent runtime is its own thread; let the test wait for it.
-            cx.background_executor().allow_parking();
         });
-        let agents = TestClient::start();
+        let agents = TestClient::start(cx.background_executor.clone());
         let client = agents.client().clone();
         let (handle, app) = cx
             .update(|cx| {

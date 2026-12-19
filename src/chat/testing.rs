@@ -4,14 +4,14 @@ use crate::chat::permission::PendingPermission;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
+use futures::channel::oneshot;
+use gpui_kit::{BackgroundExecutor, Task};
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -133,16 +133,17 @@ pub struct TestClient {
     client: AcpConnection,
     calls: async_channel::Receiver<Command>,
     answers: Arc<Mutex<Answers>>,
-    fake: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    fake: Arc<Mutex<Vec<Task<()>>>>,
     server: Server,
     sessions: Arc<Mutex<HashSet<SessionId>>>,
     close_error: Arc<Mutex<Option<String>>>,
-    runtime: Option<Runtime>,
+    executor: BackgroundExecutor,
 }
 
 impl TestClient {
-    pub fn start() -> Self {
+    pub fn start(executor: BackgroundExecutor) -> Self {
         Self::with_capabilities(
+            executor,
             AgentCapabilities::new()
                 .load_session(true)
                 .prompt_capabilities(
@@ -160,29 +161,21 @@ impl TestClient {
         )
     }
 
-    pub fn with_capabilities(capabilities: AgentCapabilities) -> Self {
-        let runtime = tokio::runtime::Handle::try_current().is_err().then(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime for the test client")
-        });
-        let handle = match &runtime {
-            Some(runtime) => runtime.handle().clone(),
-            None => tokio::runtime::Handle::current(),
-        };
-
+    pub fn with_capabilities(
+        executor: BackgroundExecutor,
+        capabilities: AgentCapabilities,
+    ) -> Self {
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
-        let fake: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+        let fake: Arc<Mutex<Vec<Task<()>>>> = Arc::default();
         let server: Server = Arc::new(Mutex::new(None));
         let sessions: Arc<Mutex<HashSet<SessionId>>> = Arc::new(Mutex::new(HashSet::new()));
         let close_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let connect: Connect = {
+            let connect_executor = executor.clone();
             let calls = calls.clone();
             let answers = answers.clone();
             let tasks = fake.clone();
-            let spawned = handle.clone();
             let server = server.clone();
             let sessions = sessions.clone();
             let close_error = close_error.clone();
@@ -191,14 +184,14 @@ impl TestClient {
                 let connection_answers = Answers::default();
                 *answers.lock().expect("connection answers") = connection_answers.clone();
                 let tasks = tasks.clone();
-                let spawned = spawned.clone();
+                let executor = connect_executor.clone();
                 let capabilities = capabilities.clone();
                 let server = server.clone();
                 let server_sessions = sessions.clone();
                 let close_error = close_error.clone();
                 Box::pin(async move {
                     let (client_side, agent_side) = Channel::duplex();
-                    let fake_task = spawned.spawn(async move {
+                    let fake_task = executor.clone().spawn(async move {
                         let _ = serve(
                             agent_side,
                             calls,
@@ -211,20 +204,20 @@ impl TestClient {
                         .await;
                     });
                     tasks.lock().expect("fake task").push(fake_task);
-                    Connection::open_with(client_side).await
+                    Connection::open_with(executor, client_side).await
                 })
             })
         };
 
         Self {
-            client: AcpConnection::from_parts(handle, connect),
+            client: AcpConnection::from_parts(executor.clone(), connect),
             calls: call_rx,
             answers,
             fake,
             server,
             sessions,
             close_error,
-            runtime,
+            executor,
         }
     }
 
@@ -243,7 +236,7 @@ impl TestClient {
                 if let Some(connection) = connection {
                     let _ = connection.send_notification(*notification);
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.executor.timer(Duration::from_millis(5)).await;
             }
             BackendEvent::Connection(ConnectionEvent::Disconnected) => self.disconnect(),
             BackendEvent::Permission(permission) => {
@@ -260,17 +253,21 @@ impl TestClient {
                 let (request, reply) = permission.into_test_parts();
                 let connection = self.server.lock().expect("server").clone();
                 if let Some(connection) = connection {
-                    tokio::spawn(async move {
-                        let response = match connection.send_request(request).block_task().await {
-                            Ok(response) => response,
-                            Err(_) => {
-                                RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
-                            }
-                        };
-                        let _ = reply.send(response);
-                    });
+                    self.executor
+                        .clone()
+                        .spawn(async move {
+                            let response = match connection.send_request(request).block_task().await
+                            {
+                                Ok(response) => response,
+                                Err(_) => RequestPermissionResponse::new(
+                                    RequestPermissionOutcome::Cancelled,
+                                ),
+                            };
+                            let _ = reply.send(response);
+                        })
+                        .detach();
                 }
-                tokio::task::yield_now().await;
+                yield_now().await;
             }
             BackendEvent::Session(event) => self.feed_session(event),
         }
@@ -337,7 +334,7 @@ impl TestClient {
 
     fn disconnect(&self) {
         for fake in self.fake.lock().expect("fake task").drain(..) {
-            fake.abort();
+            drop(fake);
         }
     }
 
@@ -346,7 +343,7 @@ impl TestClient {
     }
 
     pub async fn next(&self) -> Command {
-        tokio::time::timeout(Duration::from_secs(2), self.calls.recv())
+        crate::acp::timeout(&self.executor, Duration::from_secs(2), self.calls.recv())
             .await
             .expect("a command within 2s")
             .expect("the command channel is open")
@@ -371,11 +368,30 @@ impl TestClient {
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        let Some(runtime) = &self.runtime else {
-            panic!("this test client shares the test's runtime; use the async form");
-        };
-        runtime.block_on(future)
+        let mut future = std::pin::pin!(future);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            self.executor.advance_clock(Duration::from_millis(1));
+        }
     }
+}
+
+async fn yield_now() {
+    let mut yielded = false;
+    futures::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 async fn serve(
@@ -647,22 +663,29 @@ pub mod fixtures {
     impl PermissionReply {
         pub fn assert_selected(&mut self, id: &str) {
             assert_eq!(
-                self.0.try_recv().expect("an answer").outcome,
+                self.0
+                    .try_recv()
+                    .expect("the question channel is open")
+                    .expect("an answer")
+                    .outcome,
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_owned()))
             );
         }
 
         pub fn assert_pending(&mut self) {
-            assert_eq!(
-                self.0.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty),
+            assert!(
+                matches!(self.0.try_recv(), Ok(None)),
                 "the agent must still be waiting"
             );
         }
 
         pub fn assert_cancelled(&mut self) {
             assert_eq!(
-                self.0.try_recv().expect("an answer").outcome,
+                self.0
+                    .try_recv()
+                    .expect("the question channel is open")
+                    .expect("an answer")
+                    .outcome,
                 RequestPermissionOutcome::Cancelled
             );
         }

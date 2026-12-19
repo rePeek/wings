@@ -419,10 +419,8 @@ mod tests {
     ) -> (gpui_kit::AnyWindowHandle, Entity<ChatScreen>, TestClient) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            // The agent lives on its own thread; let the test wait for it.
-            cx.background_executor().allow_parking();
         });
-        let agents = TestClient::start();
+        let agents = TestClient::start(cx.background_executor.clone());
         let client = agents.client().clone();
         let chat = cx.new(|cx| Chat::new(client, ModelConfig::default(), cx));
         let (handle, screen) = cx
