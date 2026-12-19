@@ -208,7 +208,11 @@ impl Chat {
         for item in replay {
             self.apply_replay_item(item, cx);
         }
-        self.config_options = config_options;
+        if let Some(options) = config_options {
+            self.config_options = options;
+        } else if kind == SessionKind::New {
+            self.config_options.clear();
+        }
         self.install_runner(connection, session, cx);
         self.apply_transcript_change(TranscriptChange::Reset, cx);
         self.status = ChatStatus::Idle;
@@ -255,6 +259,18 @@ impl Chat {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn config_value(&self, id: &str) -> Option<String> {
+        self.config_options
+            .iter()
+            .find(|option| option.id.to_string() == id)
+            .and_then(|option| match &option.kind {
+                acp::SessionConfigKind::Select(select) => Some(select.current_value.to_string()),
+                acp::SessionConfigKind::Boolean(boolean) => Some(boolean.current_value.to_string()),
+                _ => None,
+            })
+    }
+
     pub(crate) fn permission(&self) -> Option<PermissionView> {
         self.permission_queue.view()
     }
@@ -297,26 +313,12 @@ impl Chat {
     }
 
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
-        let mut is_config = false;
-        let mut cancel_turn = None;
-        match &command {
-            SessionCommand::SetConfigOption { .. } => is_config = true,
-            SessionCommand::Cancel { turn } => cancel_turn = Some(*turn),
-            SessionCommand::Prompt { .. } => {}
-        }
         if let Some(commands) = &self.commands
             && commands.try_send(command).is_ok()
         {
             return;
         }
-        let error = AgentError::new("the agent is not connected");
-        if is_config {
-            self.on_config_failure(error.message().to_owned(), cx);
-        } else if let Some(turn) = cancel_turn {
-            self.cancel_failure(error, turn, cx);
-        } else {
-            self.on_disconnected(Some(error), cx);
-        }
+        self.on_disconnected(Some(AgentError::new("the agent is not connected")), cx);
     }
 
     fn spawn_reload(&mut self, session: SessionId, cx: &mut Context<Self>) {

@@ -72,7 +72,7 @@ async fn reload_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppContext) {
     backend
         .feed(BackendEvent::Session(SessionEvent::Loaded {
             id: SessionId::new("one"),
-            options: vec![],
+            options: Some(vec![]),
         }))
         .await;
     let reloaded = reloaded.await.unwrap();
@@ -160,7 +160,7 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing(
     load_only
         .feed(BackendEvent::Session(SessionEvent::Loaded {
             id: SessionId::new("two"),
-            options: vec![],
+            options: Some(vec![]),
         }))
         .await;
     let reloaded = reloaded.await.unwrap();
@@ -204,7 +204,7 @@ async fn reload_loads_history_when_an_answer_was_interrupted_and_resumes_without
     .await;
     both.feed(BackendEvent::Session(SessionEvent::Loaded {
         id: SessionId::new("interrupted"),
-        options: vec![],
+        options: Some(vec![]),
     }))
     .await;
     let reloaded = reloaded.await.unwrap();

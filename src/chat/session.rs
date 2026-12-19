@@ -97,7 +97,7 @@ pub(crate) enum SessionKind {
 pub(crate) struct SessionSetup {
     pub(crate) session: ActiveSession<'static, AgentRole>,
     pub(crate) connection: Connection,
-    pub(crate) config_options: Vec<acp::SessionConfigOption>,
+    pub(crate) config_options: Option<Vec<acp::SessionConfigOption>>,
     pub(crate) kind: SessionKind,
     pub(crate) replay: Vec<DispatchItem>,
 }
@@ -352,7 +352,7 @@ impl Chat {
         Ok(SessionSetup {
             session: setup.session,
             connection,
-            config_options: setup.response.config_options.unwrap_or_default(),
+            config_options: setup.response.config_options,
             kind: SessionKind::New,
             replay: Vec::new(),
         })
@@ -384,10 +384,7 @@ impl Chat {
                 .start_session()
                 .await
                 .map_err(AgentError::from_any)?;
-            (
-                setup.session,
-                setup.response.config_options.unwrap_or_default(),
-            )
+            (setup.session, setup.response.config_options)
         } else {
             let setup = connection
                 .to()
@@ -398,10 +395,7 @@ impl Chat {
                 .start_session()
                 .await
                 .map_err(AgentError::from_any)?;
-            (
-                setup.session,
-                setup.response.config_options.unwrap_or_default(),
-            )
+            (setup.session, setup.response.config_options)
         };
         let replay = if resume {
             Vec::new()

@@ -48,7 +48,7 @@ enum Reply {
         options: Vec<SessionConfigOption>,
     },
     Loaded {
-        options: Vec<SessionConfigOption>,
+        options: Option<Vec<SessionConfigOption>>,
     },
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
@@ -88,7 +88,7 @@ pub enum SessionEvent {
     },
     Loaded {
         id: SessionId,
-        options: Vec<SessionConfigOption>,
+        options: Option<Vec<SessionConfigOption>>,
     },
     LoadFailed {
         id: SessionId,
@@ -297,9 +297,12 @@ impl TestClient {
                 self.answer(Kind::Load, Reply::Loaded { options })
             }
             SessionEvent::LoadFailed { id: _, message } => self.fail(Kind::Load, message),
-            SessionEvent::Resumed { id: _, options } => {
-                self.answer(Kind::Resume, Reply::Loaded { options })
-            }
+            SessionEvent::Resumed { id: _, options } => self.answer(
+                Kind::Resume,
+                Reply::Loaded {
+                    options: Some(options),
+                },
+            ),
             SessionEvent::ResumeFailed { id: _, message } => self.fail(Kind::Resume, message),
             SessionEvent::Finished { id: _, result } => {
                 self.answer(Kind::Prompt, Reply::Prompt(result))
@@ -491,8 +494,13 @@ async fn serve(
                     match reply.await {
                         Ok(Reply::Loaded { options }) => {
                             sessions.lock().expect("sessions").insert(session_id);
+                            let response = LoadSessionResponse::new();
+                            let response = match options {
+                                Some(options) => response.config_options(options),
+                                None => response,
+                            };
                             responder
-                                .respond(LoadSessionResponse::new().config_options(options))
+                                .respond(response)
                                 .map_err(Error::into_internal_error)
                         }
                         Ok(Reply::Failed(message)) => {
@@ -519,8 +527,13 @@ async fn serve(
                     match reply.await {
                         Ok(Reply::Loaded { options }) => {
                             sessions.lock().expect("sessions").insert(session_id);
+                            let response = ResumeSessionResponse::new();
+                            let response = match options {
+                                Some(options) => response.config_options(options),
+                                None => response,
+                            };
                             responder
-                                .respond(ResumeSessionResponse::new().config_options(options))
+                                .respond(response)
                                 .map_err(Error::into_internal_error)
                         }
                         Ok(Reply::Failed(message)) => {

@@ -343,6 +343,11 @@ mod tests {
             cx.update(|cx| self.app.read(cx).chat.read(cx).config_ids())
         }
 
+        fn config_value(&self, cx: &mut TestAppContext, id: &str) -> Option<String> {
+            self.wait(cx, |_| true);
+            cx.update(|cx| self.app.read(cx).chat.read(cx).config_value(id))
+        }
+
         fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
             cx.update_window(self.handle, |_, window, cx| {
                 window.render_frame(cx);
@@ -632,7 +637,7 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
                 id: SessionId::new(SESSION),
-                options: Vec::new(),
+                options: Some(Vec::new()),
             }),
             cx,
         );
@@ -838,7 +843,7 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
                 id: SessionId::new(SESSION),
-                options: Vec::new(),
+                options: Some(Vec::new()),
             }),
             cx,
         );
@@ -997,12 +1002,57 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
                 id: session,
-                options: vec![config_option("provider", "final")],
+                options: Some(vec![config_option("provider", "final")]),
             }),
             cx,
         );
         harness.wait_for_status(cx, ChatStatus::Executing);
         assert_eq!(harness.config_ids(cx), vec!["provider".to_owned()]);
+        assert_eq!(
+            harness.config_value(cx, "provider"),
+            Some("final".to_owned())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_loaded_session_keeps_replayed_config_when_response_omits_it(cx: &mut TestAppContext) {
+        let harness = open_with_agents(
+            cx,
+            TestClient::with_capabilities(
+                cx.background_executor.clone(),
+                AgentCapabilities::new().load_session(true),
+            ),
+        );
+        harness.open_session_with_options(SESSION, vec![config_option("provider", "other")], cx);
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, ChatStatus::Loading);
+        let Command::Load { session, .. } = harness.next(cx) else {
+            panic!("expected a load request");
+        };
+        harness.send(
+            BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                session.clone(),
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(vec![config_option(
+                    "provider", "replayed",
+                )])),
+            )))),
+            cx,
+        );
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                id: session,
+                options: None,
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Executing);
+        assert_eq!(harness.config_ids(cx), vec!["provider".to_owned()]);
+        assert_eq!(
+            harness.config_value(cx, "provider"),
+            Some("replayed".to_owned())
+        );
     }
 
     #[gpui_kit::test]
@@ -1030,7 +1080,7 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Loaded {
                 id: SessionId::new(SESSION),
-                options: Vec::new(),
+                options: Some(Vec::new()),
             }),
             cx,
         );
