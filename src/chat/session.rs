@@ -1,7 +1,6 @@
-use crate::acp::{AcpConnection, Connection};
+use crate::acp::{Acp, Connection};
 use crate::chat::Chat;
 use crate::chat::model::ModelConfig;
-use crate::chat::options::AgentOptions;
 use crate::chat::runner::{DispatchItem, dispatch_item, try_read_update};
 use crate::chat::submission::Submission;
 use crate::chat::transcript::{Role, Transcript, TranscriptChange};
@@ -191,11 +190,17 @@ impl Chat {
         self.active_turn.as_ref().map(|turn| turn.id)
     }
 
-    pub(crate) fn init_state(&mut self, session_id: acp::SessionId, options: AgentOptions) {
+    pub(crate) fn init_state(
+        &mut self,
+        session_id: acp::SessionId,
+        requested: ModelConfig,
+        working_dir: std::path::PathBuf,
+        mcp_servers: Vec<acp::McpServer>,
+    ) {
         self.session_id = Some(session_id);
-        self.working_dir = options.working_dir.unwrap_or_default();
-        self.mcp_servers = options.mcp_servers;
-        self.requested = options.model;
+        self.working_dir = working_dir;
+        self.mcp_servers = mcp_servers;
+        self.requested = requested;
         self.model_refused = None;
         self.config_options = Vec::new();
         self.status = AgentStatus::Loading;
@@ -694,185 +699,122 @@ impl Chat {
     }
 }
 
-impl AcpConnection {
-    #[cfg(test)]
-    pub(crate) async fn connection(&self) -> Result<Connection, AgentError> {
-        self.ensure_connection().await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn capabilities(
-        &self,
-    ) -> Result<std::sync::Arc<acp::AgentCapabilities>, AgentError> {
-        let connection = self.connection().await?;
-        Ok(connection.capabilities())
-    }
-
-    pub(crate) async fn create_session(
-        &self,
-        options: AgentOptions,
+impl Chat {
+    pub(crate) async fn create_setup(
+        acp: &Acp,
+        working_dir: std::path::PathBuf,
+        mcp_servers: Vec<acp::McpServer>,
     ) -> Result<SessionSetup, AgentError> {
-        let manager = self.clone();
-        manager
-            .executor()
-            .spawn(async move {
-                let working_dir = manager.working_dir().to_path_buf();
-                let options = options.resolved(&working_dir);
-                let connection = manager.ensure_connection().await?;
-                let request =
-                    acp::NewSessionRequest::new(options.working_dir.unwrap_or(working_dir))
-                        .mcp_servers(options.mcp_servers);
-                let setup = connection
-                    .to()
-                    .build_session_from(request)
-                    .block_task()
-                    .start_session()
-                    .await
-                    .map_err(AgentError::from_any)?;
-                Ok(SessionSetup {
-                    session: setup.session,
-                    connection,
-                    config_options: setup.response.config_options.unwrap_or_default(),
-                    kind: SessionKind::New,
-                    replay: Vec::new(),
-                })
-            })
+        let connection = acp.connection().await.map_err(AgentError::new)?;
+        let request = acp::NewSessionRequest::new(working_dir).mcp_servers(mcp_servers);
+        let setup = connection
+            .to()
+            .build_session_from(request)
+            .block_task()
+            .start_session()
             .await
+            .map_err(AgentError::from_any)?;
+        Ok(SessionSetup {
+            session: setup.session,
+            connection,
+            config_options: setup.response.config_options.unwrap_or_default(),
+            kind: SessionKind::New,
+            replay: Vec::new(),
+        })
     }
 
-    pub(crate) async fn open_session(
-        &self,
+    #[cfg(test)]
+    pub(crate) async fn open_setup(
+        acp: &Acp,
         session: acp::SessionId,
+        working_dir: std::path::PathBuf,
     ) -> Result<SessionSetup, AgentError> {
-        let manager = self.clone();
-        manager
-            .executor()
-            .spawn(async move {
-                let connection = manager.ensure_connection().await?;
-                if !connection.supports_load() {
-                    return Err(AgentError::new(
-                        "the backend does not advertise session loading",
-                    ));
-                }
-                let setup = connection
-                    .to()
-                    .load_session(session, manager.working_dir())
-                    .block_task()
-                    .start_session()
-                    .await
-                    .map_err(AgentError::from_any)?;
-                let mut active = setup.session;
-                let replay = collect_replay(&mut active)
-                    .await
-                    .map_err(AgentError::from_any)?;
-                Ok(SessionSetup {
-                    session: active,
-                    connection,
-                    config_options: setup.response.config_options.unwrap_or_default(),
-                    kind: SessionKind::Loaded,
-                    replay,
-                })
-            })
+        let connection = acp.connection().await.map_err(AgentError::new)?;
+        if !connection.supports_load() {
+            return Err(AgentError::new(
+                "the backend does not advertise session loading",
+            ));
+        }
+        let setup = connection
+            .to()
+            .load_session_from(acp::LoadSessionRequest::new(session, working_dir))
+            .block_task()
+            .start_session()
             .await
+            .map_err(AgentError::from_any)?;
+        let mut active = setup.session;
+        let replay = collect_replay(&mut active)
+            .await
+            .map_err(AgentError::from_any)?;
+        Ok(SessionSetup {
+            session: active,
+            connection,
+            config_options: setup.response.config_options.unwrap_or_default(),
+            kind: SessionKind::Loaded,
+            replay,
+        })
     }
 
-    pub(crate) async fn reload_session(
-        &self,
+    pub(crate) async fn reload_setup(
+        acp: &Acp,
         session: acp::SessionId,
         working_dir: std::path::PathBuf,
         mcp_servers: Vec<acp::McpServer>,
     ) -> Result<SessionSetup, AgentError> {
-        let manager = self.clone();
-        manager
-            .executor()
-            .spawn(async move {
-                let connection = manager.ensure_connection().await?;
-                let resume = connection.supports_resume();
-                if !resume && !connection.supports_load() {
-                    return Err(AgentError::new(
-                        "the backend does not advertise session loading",
-                    ));
-                }
-                let (mut active, config_options) = if resume {
-                    let setup = connection
-                        .to()
-                        .resume_session_from(
-                            acp::ResumeSessionRequest::new(session, working_dir)
-                                .mcp_servers(mcp_servers),
-                        )
-                        .block_task()
-                        .start_session()
-                        .await
-                        .map_err(AgentError::from_any)?;
-                    (
-                        setup.session,
-                        setup.response.config_options.unwrap_or_default(),
-                    )
-                } else {
-                    let setup = connection
-                        .to()
-                        .load_session_from(
-                            acp::LoadSessionRequest::new(session, working_dir)
-                                .mcp_servers(mcp_servers),
-                        )
-                        .block_task()
-                        .start_session()
-                        .await
-                        .map_err(AgentError::from_any)?;
-                    (
-                        setup.session,
-                        setup.response.config_options.unwrap_or_default(),
-                    )
-                };
-                let replay = if resume {
-                    Vec::new()
-                } else {
-                    collect_replay(&mut active)
-                        .await
-                        .map_err(AgentError::from_any)?
-                };
-                Ok(SessionSetup {
-                    session: active,
-                    connection,
-                    config_options,
-                    kind: if resume {
-                        SessionKind::Resumed
-                    } else {
-                        SessionKind::Loaded
-                    },
-                    replay,
-                })
-            })
-            .await
-    }
-
-    pub(crate) async fn list_sessions(
-        &self,
-        request: acp::ListSessionsRequest,
-    ) -> Result<acp::ListSessionsResponse, AgentError> {
-        if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+        let connection = acp.connection().await.map_err(AgentError::new)?;
+        let resume = connection.supports_resume();
+        if !resume && !connection.supports_load() {
             return Err(AgentError::new(
-                "the session listing directory must be absolute",
+                "the backend does not advertise session loading",
             ));
         }
-        let manager = self.clone();
-        manager
-            .executor()
-            .spawn(async move {
-                let connection = manager.ensure_connection().await?;
-                if !connection.supports_list() {
-                    return Err(AgentError::new(
-                        "the backend does not advertise session listing",
-                    ));
-                }
-                connection
-                    .to()
-                    .send_request(request)
-                    .block_task()
-                    .await
-                    .map_err(AgentError::from_any)
-            })
-            .await
+        let (mut active, config_options) = if resume {
+            let setup = connection
+                .to()
+                .resume_session_from(
+                    acp::ResumeSessionRequest::new(session, working_dir).mcp_servers(mcp_servers),
+                )
+                .block_task()
+                .start_session()
+                .await
+                .map_err(AgentError::from_any)?;
+            (
+                setup.session,
+                setup.response.config_options.unwrap_or_default(),
+            )
+        } else {
+            let setup = connection
+                .to()
+                .load_session_from(
+                    acp::LoadSessionRequest::new(session, working_dir).mcp_servers(mcp_servers),
+                )
+                .block_task()
+                .start_session()
+                .await
+                .map_err(AgentError::from_any)?;
+            (
+                setup.session,
+                setup.response.config_options.unwrap_or_default(),
+            )
+        };
+        let replay = if resume {
+            Vec::new()
+        } else {
+            collect_replay(&mut active)
+                .await
+                .map_err(AgentError::from_any)?
+        };
+        Ok(SessionSetup {
+            session: active,
+            connection,
+            config_options,
+            kind: if resume {
+                SessionKind::Resumed
+            } else {
+                SessionKind::Loaded
+            },
+            replay,
+        })
     }
 }
 

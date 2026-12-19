@@ -26,17 +26,17 @@ provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goos
 
 ## 已实现的基线
 
-初始化、新建会话、prompt、取消、文本与推理流、工具卡片、通过弹窗批准/拒绝权限、通过分页的 `session/list` 列出会话（如果后端声明支持）、从选择器按会话 ID 加载，以及输入区里的会话配置项（模型、思考强度）。执行 prompt 期间不会阻塞接收 Cancel 或权限选择；被拒绝的命令会报错，但不会断开连接。
+初始化、新建会话、prompt、取消、文本与推理流、工具卡片、通过弹窗批准/拒绝权限，以及输入区里的会话配置项（模型、思考强度）。会话选择器与 `session/list` 功能已移除；`Chat` 仍保留内部按会话 ID 加载与恢复的路径，暂未暴露 UI。执行 prompt 期间不会阻塞接收 Cancel 或权限选择；被拒绝的命令会报错，但不会断开连接。
 
 关闭时要求 agent 取消正在运行的 turn、断开连接，并把等待上限压在两秒，避免残留任务挂住窗口；子进程随连接一起清理。
 
 空闲时按 `Ctrl+,`（macOS 上是 `Cmd+,`）打开原生设置对话框。外观设置切换浅色/深色和字号，不会启动 agent，并会被记住供下次运行使用。设置里没有模型或 provider 页：这些配置只属于 Goose。
 
-未实现：重命名或删除已存会话、搜索 agent 尚未列出的会话、同时存在多个会话、切换不同的 agent。会话切换只在 agent 空闲时允许：turn 运行、取消或配置期间选择器会拒绝，并说明原因。连接断开后会话保留：下一条消息会重新加载它，并且绝不重放丢失的那条 prompt，因为 Goose 可能已经执行了该轮的一部分。
+未实现：会话选择器与已存会话浏览、重命名或删除已存会话、同时存在多个会话、切换不同的 agent。连接断开后会话保留：下一条消息会重新加载它，并且绝不重放丢失的那条 prompt，因为 Goose 可能已经执行了该轮的一部分。
 
 ## 验证
 
-`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并发送、输入区提交、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、列出并重新打开已存会话、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
+`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并发送、输入区提交、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
 
 下面这些会启动真正的 `goose acp` 二进制，默认被忽略：
 
@@ -50,13 +50,13 @@ cargo test -- --ignored --nocapture
 
 ## 会话运行时
 
-会话运行时都在 `src/chat/`，ACP 连接与查询封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，向上提供 `AcpConnection`——可重连的连接服务，以及创建会话、打开/加载会话、恢复会话和列出会话的方法。协议与进程管理直接由 SDK 提供，Wings 不再维护独立 agent crate 或自建运行时层。
+会话运行时都在 `src/chat/`，ACP 连接生命周期封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，向上提供 `Acp`——负责懒加载、重连与关闭的轻量连接服务。协议与进程管理直接由 SDK 提供，Wings 不再维护独立 agent crate 或自建运行时层。
 
-`Chat` 直接持有 `AcpConnection`、当前会话状态、transcript、活动 turn、模型配置与权限队列。每个活跃会话有一个独立 runner，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。runner 通过事件/命令通道与窗口侧交互；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
+`Chat` 直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 自己启动并持有 `run_session()` 任务；每个活跃会话有一个独立 runner，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。runner 通过事件/命令通道与窗口侧交互；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
 
 丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复，优先 `session/resume`（保留后端上下文、不重传历史），后端不支持时回退 `session/load` 并回放历史。重新加载会恢复会话保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
 
-`AcpConnection::list_sessions()` 发送标准 `ListSessionsRequest` 并返回 `ListSessionsResponse`；`cwd` 过滤、首页 cursor 与翻页条件都由调用方原样携带。ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
+ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
 
 模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的会话恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求保留用于恢复草稿。
 

@@ -1,7 +1,7 @@
-use crate::chat::options::AgentOptions;
-use crate::chat::schema::ContentBlock;
+use crate::acp::Acp;
 use crate::chat::transcript::{Message, TranscriptChange};
-use crate::chat::{AcpConnection, AgentStatus, Launch, ModelConfig, Submission};
+use crate::chat::{AgentStatus, ModelConfig, Submission};
+use agent_client_protocol::v1::schema::ContentBlock;
 
 #[test]
 fn the_public_api_needs_no_runtime() {
@@ -23,14 +23,8 @@ fn the_public_api_needs_no_runtime() {
     assert!(status.is_ready());
     assert!(!status.is_busy());
 
-    let launch = Launch::default();
-    assert!(launch.goose_root.is_none());
-    let options = AgentOptions::default();
-    assert!(options.working_dir.is_none());
-    assert!(options.mcp_servers.is_empty());
-
     fn send<T: Send>() {}
-    send::<AcpConnection>();
+    send::<Acp>();
     send::<TranscriptChange>();
     send::<Message>();
 }
@@ -43,10 +37,8 @@ async fn managed_client_shutdown_does_not_deadlock(_cx: &mut gpui_kit::TestAppCo
 
     let executor = _cx.background_executor.clone();
     let connect: Connect = Arc::new(|| Box::pin(async { Err("unused".to_owned()) }));
-    let client =
-        AcpConnection::start_with_connect(executor.clone(), connect).expect("managed client");
+    let client = Acp::with_connect(executor.clone(), connect);
     crate::acp::timeout(&executor, Duration::from_secs(5), client.shutdown())
         .await
-        .expect("shutdown deadlocked")
-        .expect("shutdown succeeds");
+        .expect("shutdown deadlocked");
 }

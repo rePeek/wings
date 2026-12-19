@@ -4,9 +4,8 @@ use crate::chat::session::{AgentError, SessionCommand, TurnId};
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};
 use agent_client_protocol::{Agent as AgentRole, Error};
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use futures::FutureExt;
-use gpui_kit::BackgroundExecutor;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
@@ -35,121 +34,111 @@ enum Selected {
     Terminated,
 }
 
-pub(crate) fn spawn_runner(
-    executor: BackgroundExecutor,
+pub(crate) async fn run_session(
     connection: Connection,
     mut session: ActiveSession<'static, AgentRole>,
+    commands_rx: Receiver<SessionCommand>,
     events: Sender<RunnerEvent>,
-) -> Sender<SessionCommand> {
-    let (commands_tx, commands_rx) = async_channel::unbounded();
+) {
     let (config_tx, config_rx) = async_channel::unbounded::<(ConfigResult, ConfigAck)>();
     let session_id = session.session_id().clone();
-    executor
-        .spawn(async move {
-            loop {
-                let selected = {
-                    let read = session.read_update().fuse();
-                    futures::pin_mut!(read);
-                    let config = config_rx.recv().fuse();
-                    futures::pin_mut!(config);
-                    let command = commands_rx.recv().fuse();
-                    futures::pin_mut!(command);
-                    let terminated = connection.terminated().fuse();
-                    futures::pin_mut!(terminated);
-                    futures::select_biased! {
-                        message = read => Selected::Message(Box::new(message)),
-                        received = config => Selected::Config(received.expect("config channel")),
-                        command = command => Selected::Command(command.ok()),
-                        _ = terminated => Selected::Terminated,
-                    }
-                };
-                match selected {
-                    Selected::Message(message) => {
-                        if !handle_session_message(*message, &events).await {
-                            return;
-                        }
-                    }
-                    Selected::Config((result, ack)) => {
-                        // The SDK holds the dispatch loop while this response is
-                        // handled, so drain updates routed before it before
-                        // releasing the event and acknowledging the response.
-                        loop {
-                            let Some(message) = try_read_update(&mut session) else {
-                                break;
-                            };
-                            if !handle_session_message(message, &events).await {
-                                return;
-                            }
-                        }
-                        if events
-                            .send(RunnerEvent::ConfigFinished(result))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        let _ = ack.send(()).await;
-                    }
-                    Selected::Terminated => {
-                        let _ = events.send(RunnerEvent::Disconnected).await;
-                        return;
-                    }
-                    Selected::Command(Some(SessionCommand::Prompt { turn, content })) => {
-                        let event = match session.send_prompt_blocks(content) {
-                            Ok(()) => RunnerEvent::PromptAccepted { turn },
-                            Err(error) => RunnerEvent::PromptRejected {
-                                turn,
-                                error: AgentError::from_any(error),
-                            },
-                        };
-                        if events.send(event).await.is_err() {
-                            return;
-                        }
-                    }
-                    Selected::Command(Some(SessionCommand::SetConfigOption {
-                        config_id,
-                        value,
-                    })) => {
-                        let request = SetSessionConfigOptionRequest::new(
-                            session_id.clone(),
-                            config_id,
-                            value,
-                        );
-                        let connection = session.connection().clone();
-                        let sender = config_tx.clone();
-                        if let Err(error) = connection.prepare_request(request).on_receiving_result(
-                            async move |result| {
-                                let result = result.map(|response| response.config_options);
-                                let (ack_tx, ack_rx) = async_channel::bounded(1);
-                                if sender.send((result, ack_tx)).await.is_ok() {
-                                    let _ = ack_rx.recv().await;
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            let event = RunnerEvent::ConfigFinished(Err(error));
-                            if events.send(event).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Selected::Command(Some(SessionCommand::Cancel)) => {
-                        if let Err(error) = session
-                            .connection()
-                            .send_notification(CancelNotification::new(session_id.clone()))
-                        {
-                            let event = RunnerEvent::CancelFailed(AgentError::from_any(error));
-                            if events.send(event).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Selected::Command(None) => return,
+    loop {
+        let selected = {
+            let read = session.read_update().fuse();
+            futures::pin_mut!(read);
+            let config = config_rx.recv().fuse();
+            futures::pin_mut!(config);
+            let command = commands_rx.recv().fuse();
+            futures::pin_mut!(command);
+            let terminated = connection.terminated().fuse();
+            futures::pin_mut!(terminated);
+            futures::select_biased! {
+                message = read => Selected::Message(Box::new(message)),
+                received = config => Selected::Config(received.expect("config channel")),
+                command = command => Selected::Command(command.ok()),
+                _ = terminated => Selected::Terminated,
+            }
+        };
+        match selected {
+            Selected::Message(message) => {
+                if !handle_session_message(*message, &events).await {
+                    return;
                 }
             }
-        })
-        .detach();
-    commands_tx
+            Selected::Config((result, ack)) => {
+                // The SDK holds the dispatch loop while this response is
+                // handled, so drain updates routed before it before
+                // releasing the event and acknowledging the response.
+                loop {
+                    let Some(message) = try_read_update(&mut session) else {
+                        break;
+                    };
+                    if !handle_session_message(message, &events).await {
+                        return;
+                    }
+                }
+                if events
+                    .send(RunnerEvent::ConfigFinished(result))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = ack.send(()).await;
+            }
+            Selected::Terminated => {
+                let _ = events.send(RunnerEvent::Disconnected).await;
+                return;
+            }
+            Selected::Command(Some(SessionCommand::Prompt { turn, content })) => {
+                let event = match session.send_prompt_blocks(content) {
+                    Ok(()) => RunnerEvent::PromptAccepted { turn },
+                    Err(error) => RunnerEvent::PromptRejected {
+                        turn,
+                        error: AgentError::from_any(error),
+                    },
+                };
+                if events.send(event).await.is_err() {
+                    return;
+                }
+            }
+            Selected::Command(Some(SessionCommand::SetConfigOption { config_id, value })) => {
+                let request =
+                    SetSessionConfigOptionRequest::new(session_id.clone(), config_id, value);
+                let connection = session.connection().clone();
+                let sender = config_tx.clone();
+                if let Err(error) =
+                    connection
+                        .prepare_request(request)
+                        .on_receiving_result(async move |result| {
+                            let result = result.map(|response| response.config_options);
+                            let (ack_tx, ack_rx) = async_channel::bounded(1);
+                            if sender.send((result, ack_tx)).await.is_ok() {
+                                let _ = ack_rx.recv().await;
+                            }
+                            Ok(())
+                        })
+                {
+                    let event = RunnerEvent::ConfigFinished(Err(error));
+                    if events.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Selected::Command(Some(SessionCommand::Cancel)) => {
+                if let Err(error) = session
+                    .connection()
+                    .send_notification(CancelNotification::new(session_id.clone()))
+                {
+                    let event = RunnerEvent::CancelFailed(AgentError::from_any(error));
+                    if events.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Selected::Command(None) => return,
+        }
+    }
 }
 
 async fn handle_session_message(

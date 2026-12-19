@@ -6,7 +6,7 @@ mod model;
 mod screen;
 mod theme;
 
-use self::chat::{AcpConnection, Launch};
+use self::acp::Acp;
 use gpui_kit::*;
 
 fn main() {
@@ -21,21 +21,18 @@ fn main() {
         // The agent service belongs to the application, not to a window: it runs
         // in background tasks and stops when the application quits.
         let executor = cx.background_executor().clone();
-        let client = AcpConnection::start_with(
+        let acp = Acp::new(
             executor,
-            Launch {
-                goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
-                working_dir: std::env::current_dir().ok(),
-            },
-        )
-        .expect("start the agent client");
+            std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
+        );
+        let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
         // The first conversation is blank; its agent is created on first submit.
         let quit = cx.on_app_quit({
-            let client = client.clone();
+            let acp = acp.clone();
             move |_| {
-                let client = client.clone();
+                let acp = acp.clone();
                 async move {
-                    let _ = client.shutdown().await;
+                    acp.shutdown().await;
                 }
             }
         });
@@ -50,12 +47,13 @@ fn main() {
             cx,
             move |window, cx| {
                 let config = cx.new(|_| config);
-                let client = client.clone();
+                let acp = acp.clone();
+                let working_dir = working_dir.clone();
                 let model = model.clone();
                 let quit = std::cell::RefCell::new(Some(quit));
                 cx.new(|cx| {
                     let quit = quit.borrow_mut().take().expect("one window");
-                    screen::main::MainScreen::new(client, quit, config, model, window, cx)
+                    screen::main::MainScreen::new(acp, working_dir, quit, config, model, window, cx)
                 })
             },
         )

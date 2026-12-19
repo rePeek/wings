@@ -1,19 +1,18 @@
-use crate::chat::options::AgentOptions;
-use crate::chat::runner::{DispatchItem, RunnerEvent, spawn_runner};
-use crate::chat::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, ListSessionsRequest, ListSessionsResponse,
-    McpServer, SessionConfigOptionValue, SessionId, SessionInfo, SessionNotification,
-    SessionUpdate,
-};
+use crate::chat::Chat;
+use crate::chat::runner::{DispatchItem, RunnerEvent, run_session};
 use crate::chat::session::{SessionCommand, SessionKind};
 use crate::chat::testing::{BackendEvent, Command, SessionEvent, TestClient};
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, ContentBlock, ContentChunk, McpServer, SessionConfigOptionValue, SessionId,
+    SessionNotification, SessionUpdate,
+};
 use std::path::PathBuf;
 
 #[gpui_kit::test]
 async fn capabilities_and_create_session_use_options(_cx: &mut gpui_kit::TestAppContext) {
     let executor = _cx.background_executor.clone();
     let backend = TestClient::start(executor.clone());
-    let caps = backend.client().capabilities().await.unwrap();
+    let caps = backend.client().connection().await.unwrap().capabilities();
     assert!(caps.prompt_capabilities.image);
     assert!(backend.commands().is_empty());
 
@@ -23,14 +22,11 @@ async fn capabilities_and_create_session_use_options(_cx: &mut gpui_kit::TestApp
     }))
     .unwrap();
     let client = backend.client().clone();
-    let options = AgentOptions {
-        working_dir: Some(working_dir.clone()),
-        mcp_servers: vec![server.clone()],
-        ..Default::default()
-    };
+    let dir = working_dir.clone();
+    let servers = vec![server.clone()];
     let created = executor
         .clone()
-        .spawn(async move { client.create_session(options).await });
+        .spawn(async move { Chat::create_setup(&client, dir, servers).await });
     let Command::New {
         working_dir: dir,
         mcp_servers,
@@ -48,7 +44,7 @@ async fn capabilities_and_create_session_use_options(_cx: &mut gpui_kit::TestApp
         .await;
     let started = created.await.unwrap();
     assert_eq!(started.session.session_id(), &SessionId::new("created"));
-    backend.client().shutdown().await.unwrap();
+    backend.client().shutdown().await;
 }
 
 #[gpui_kit::test]
@@ -56,9 +52,10 @@ async fn open_session_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppConte
     let executor = _cx.background_executor.clone();
     let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
+    let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let opened = executor
         .clone()
-        .spawn(async move { client.open_session(SessionId::new("one")).await });
+        .spawn(async move { Chat::open_setup(&client, SessionId::new("one"), dir).await });
     let Command::Load { session, .. } = backend.next().await else {
         panic!("expected load")
     };
@@ -83,16 +80,15 @@ async fn open_session_loads_and_collects_replay(_cx: &mut gpui_kit::TestAppConte
         item,
         DispatchItem::Update(SessionUpdate::AgentMessageChunk(_))
     )));
-    backend.client().shutdown().await.unwrap();
+    backend.client().shutdown().await;
 }
 
 #[gpui_kit::test]
 async fn open_session_reports_missing_load_capability(_cx: &mut gpui_kit::TestAppContext) {
     let executor = _cx.background_executor.clone();
     let backend = TestClient::with_capabilities(executor.clone(), AgentCapabilities::new());
-    let error = backend
-        .client()
-        .open_session(SessionId::new("one"))
+    let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let error = Chat::open_setup(backend.client(), SessionId::new("one"), dir)
         .await
         .err()
         .expect("load is unavailable");
@@ -110,11 +106,7 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing(
     let cwd = PathBuf::from("/tmp/wings-project");
     let reloaded = executor.clone().spawn({
         let cwd = cwd.clone();
-        async move {
-            client
-                .reload_session(SessionId::new("one"), cwd, Vec::new())
-                .await
-        }
+        async move { Chat::reload_setup(&client, SessionId::new("one"), cwd, Vec::new()).await }
     });
     let Command::Resume { session, .. } = backend.next().await else {
         panic!("expected resume")
@@ -138,11 +130,7 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing(
     let cwd = PathBuf::from("/tmp/wings-project");
     let reloaded = executor.clone().spawn({
         let cwd = cwd.clone();
-        async move {
-            client
-                .reload_session(SessionId::new("two"), cwd, Vec::new())
-                .await
-        }
+        async move { Chat::reload_setup(&client, SessionId::new("two"), cwd, Vec::new()).await }
     });
     let Command::Load { session, .. } = load_only.next().await else {
         panic!("expected load fallback")
@@ -165,43 +153,8 @@ async fn reload_prefers_resume_and_loads_with_replay_when_resume_is_missing(
     let reloaded = reloaded.await.unwrap();
     assert_eq!(reloaded.kind, SessionKind::Loaded);
     assert_eq!(reloaded.replay.len(), 1);
-    backend.client().shutdown().await.unwrap();
-    load_only.client().shutdown().await.unwrap();
-}
-
-#[gpui_kit::test]
-async fn listing_checks_capabilities_and_directory(_cx: &mut gpui_kit::TestAppContext) {
-    let executor = _cx.background_executor.clone();
-    let backend = TestClient::start(executor.clone());
-    let relative = ListSessionsRequest::new().cwd(PathBuf::from("relative"));
-    assert!(backend.client().list_sessions(relative).await.is_err());
-    assert!(backend.commands().is_empty());
-
-    let client = backend.client().clone();
-    let listed = executor
-        .clone()
-        .spawn(async move { client.list_sessions(ListSessionsRequest::new()).await });
-    let Command::List(request) = backend.next().await else {
-        panic!("expected list")
-    };
-    assert_eq!(request, ListSessionsRequest::new());
-    let info = SessionInfo::new(SessionId::new("one"), PathBuf::from("/tmp/wings-project"));
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Listed(
-            ListSessionsResponse::new(vec![info.clone()]),
-        )))
-        .await;
-    let response = listed.await.unwrap();
-    assert_eq!(response.sessions, vec![info]);
-    backend.client().shutdown().await.unwrap();
-
-    let no_list = TestClient::with_capabilities(executor.clone(), AgentCapabilities::new());
-    let error = no_list
-        .client()
-        .list_sessions(ListSessionsRequest::new())
-        .await
-        .expect_err("listing is unavailable");
-    assert!(error.message().contains("listing"), "{error}");
+    backend.client().shutdown().await;
+    load_only.client().shutdown().await;
 }
 
 #[gpui_kit::test]
@@ -212,9 +165,9 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend(
     use crate::chat::testing::prompt_text;
     let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
+    let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let created = executor.clone().spawn(async move {
-        client
-            .create_session(AgentOptions::default())
+        Chat::create_setup(&client, dir, Vec::new())
             .await
             .expect("session")
     });
@@ -231,7 +184,7 @@ async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend(
         "hello"
     );
     assert_eq!(started.session.session_id(), &SessionId::new("one"));
-    backend.client().shutdown().await.unwrap();
+    backend.client().shutdown().await;
 }
 
 #[gpui_kit::test]
@@ -241,14 +194,10 @@ async fn an_update_arriving_before_a_config_response_is_applied_first(
     let executor = _cx.background_executor.clone();
     let backend = TestClient::start(executor.clone());
     let client = backend.client().clone();
+    let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let created = executor.clone().spawn({
         let client = client.clone();
-        async move {
-            client
-                .create_session(AgentOptions::default())
-                .await
-                .unwrap()
-        }
+        async move { Chat::create_setup(&client, dir, Vec::new()).await.unwrap() }
     });
     backend.create_request().await;
     backend
@@ -259,7 +208,13 @@ async fn an_update_arriving_before_a_config_response_is_applied_first(
         .await;
     let setup = created.await;
     let (events_tx, events_rx) = async_channel::unbounded();
-    let commands = spawn_runner(executor.clone(), setup.connection, setup.session, events_tx);
+    let (commands, commands_rx) = async_channel::unbounded();
+    let task = executor.clone().spawn(run_session(
+        setup.connection,
+        setup.session,
+        commands_rx,
+        events_tx,
+    ));
     commands
         .try_send(SessionCommand::SetConfigOption {
             config_id: "model".into(),
@@ -295,5 +250,6 @@ async fn an_update_arriving_before_a_config_response_is_applied_first(
         RunnerEvent::ConfigFinished(Ok(_))
     ));
     drop(commands);
-    backend.client().shutdown().await.unwrap();
+    drop(task);
+    backend.client().shutdown().await;
 }

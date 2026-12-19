@@ -17,23 +17,21 @@ fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
     config
 }
 
+#[derive(Clone)]
 pub(crate) struct Connection {
-    inner: Arc<ConnectionInner>,
-}
-
-struct ConnectionInner {
     to: agent_client_protocol::v1::ConnectionTo<Agent>,
     caps: Arc<AgentCapabilities>,
-    stop: std::sync::Mutex<Option<oneshot::Sender<()>>>,
-    task: futures::lock::Mutex<Option<Task<Result<(), Error>>>>,
-    executor: BackgroundExecutor,
 }
 
-impl Clone for Connection {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+pub(crate) struct RunningConnection {
+    connection: Connection,
+    stop: Option<oneshot::Sender<()>>,
+    driver: Option<Task<Result<(), Error>>>,
+}
+
+impl RunningConnection {
+    async fn end(mut self, executor: &BackgroundExecutor) {
+        stop_connection(executor, self.stop.take(), self.driver.take()).await;
     }
 }
 
@@ -41,14 +39,14 @@ impl Connection {
     pub(crate) async fn open(
         executor: BackgroundExecutor,
         goose_root: Option<std::path::PathBuf>,
-    ) -> Result<Self, String> {
+    ) -> Result<RunningConnection, String> {
         Self::open_with(executor, AcpAgent::new(agent_config(goose_root.as_deref()))).await
     }
 
     pub(crate) async fn open_with(
         executor: BackgroundExecutor,
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
-    ) -> Result<Self, String> {
+    ) -> Result<RunningConnection, String> {
         Self::open_with_timeout(executor, transport, Duration::from_secs(15)).await
     }
 
@@ -56,7 +54,7 @@ impl Connection {
         executor: BackgroundExecutor,
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
         deadline: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<RunningConnection, String> {
         let (ready, ready_rx) = oneshot::channel();
         let (stop, stop_rx) = oneshot::channel::<()>();
 
@@ -110,56 +108,44 @@ impl Connection {
             }
         };
 
-        Ok(Self {
-            inner: Arc::new(ConnectionInner {
+        Ok(RunningConnection {
+            connection: Self {
                 to,
                 caps: Arc::new(caps),
-                stop: std::sync::Mutex::new(Some(stop)),
-                task: futures::lock::Mutex::new(Some(task)),
-                executor,
-            }),
+            },
+            stop: Some(stop),
+            driver: Some(task),
         })
     }
 
     pub(crate) fn to(&self) -> &agent_client_protocol::v1::ConnectionTo<Agent> {
-        &self.inner.to
+        &self.to
     }
 
     pub(crate) fn capabilities(&self) -> Arc<AgentCapabilities> {
-        self.inner.caps.clone()
+        self.caps.clone()
     }
 
     pub(crate) fn supports_load(&self) -> bool {
-        self.inner.caps.load_session
+        self.caps.load_session
     }
 
     pub(crate) fn supports_resume(&self) -> bool {
-        self.inner.caps.session_capabilities.resume.is_some()
-    }
-
-    pub(crate) fn supports_list(&self) -> bool {
-        self.inner.caps.session_capabilities.list.is_some()
+        self.caps.session_capabilities.resume.is_some()
     }
 
     pub(crate) fn supports_close(&self) -> bool {
-        self.inner.caps.session_capabilities.close.is_some()
+        self.caps.session_capabilities.close.is_some()
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        !self.inner.to.is_incoming_closed() && self.inner.to.termination().is_none()
+        !self.to.is_incoming_closed() && self.to.termination().is_none()
     }
 
     pub(crate) async fn terminated(&self) {
-        let to = &self.inner.to;
-        let incoming = std::pin::pin!(to.incoming_closed());
-        let terminated = std::pin::pin!(to.terminated());
+        let incoming = std::pin::pin!(self.to.incoming_closed());
+        let terminated = std::pin::pin!(self.to.terminated());
         let _ = select(incoming, terminated).await;
-    }
-
-    pub(crate) async fn end(&self) {
-        let stop = self.inner.stop.lock().expect("connection stop").take();
-        let task = self.inner.task.lock().await.take();
-        stop_connection(&self.inner.executor, stop, task).await;
     }
 }
 
@@ -197,113 +183,80 @@ fn finished(result: Result<(), Error>) -> String {
 }
 
 pub(crate) type Connect = Arc<
-    dyn Fn() -> agent_client_protocol::BoxFuture<'static, Result<Connection, String>> + Send + Sync,
+    dyn Fn() -> agent_client_protocol::BoxFuture<'static, Result<RunningConnection, String>>
+        + Send
+        + Sync,
 >;
 
-#[derive(Clone, Debug, Default)]
-pub struct Launch {
-    pub goose_root: Option<std::path::PathBuf>,
-    pub working_dir: Option<std::path::PathBuf>,
+#[derive(Default)]
+struct AcpState {
+    running: Option<RunningConnection>,
+    closed: bool,
 }
 
-struct ManagerInner {
+struct AcpInner {
     connect: Connect,
-    working_dir: std::path::PathBuf,
-    connection: futures::lock::Mutex<Option<Connection>>,
     executor: BackgroundExecutor,
+    state: futures::lock::Mutex<AcpState>,
 }
 
 #[derive(Clone)]
-pub(crate) struct AcpConnection {
-    inner: Arc<ManagerInner>,
+pub(crate) struct Acp {
+    inner: Arc<AcpInner>,
 }
 
-impl AcpConnection {
-    pub(crate) fn start_with(
+impl Acp {
+    pub(crate) fn new(
         executor: BackgroundExecutor,
-        launch: Launch,
-    ) -> Result<Self, crate::chat::AgentError> {
-        let working_dir = launch
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
-        let goose_root = launch.goose_root.clone();
+        goose_root: Option<std::path::PathBuf>,
+    ) -> Self {
         let connect_executor = executor.clone();
         let connect: Connect = Arc::new(move || {
             let goose_root = goose_root.clone();
             let executor = connect_executor.clone();
             Box::pin(async move { Connection::open(executor, goose_root).await })
         });
-        Self::start_connect(executor, connect, working_dir)
+        Self::with_connect(executor, connect)
     }
 
-    #[cfg(test)]
-    pub(crate) fn start_with_connect(
-        executor: BackgroundExecutor,
-        connect: Connect,
-    ) -> Result<Self, crate::chat::AgentError> {
-        Self::start_connect(
-            executor,
-            connect,
-            std::env::current_dir().unwrap_or_else(|_| ".".into()),
-        )
-    }
-
-    fn start_connect(
-        executor: BackgroundExecutor,
-        connect: Connect,
-        working_dir: std::path::PathBuf,
-    ) -> Result<Self, crate::chat::AgentError> {
-        Ok(Self {
-            inner: Arc::new(ManagerInner {
-                connect,
-                working_dir,
-                connection: futures::lock::Mutex::new(None),
-                executor,
-            }),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_parts(executor: BackgroundExecutor, connect: Connect) -> Self {
+    pub(crate) fn with_connect(executor: BackgroundExecutor, connect: Connect) -> Self {
         Self {
-            inner: Arc::new(ManagerInner {
+            inner: Arc::new(AcpInner {
                 connect,
-                working_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
-                connection: futures::lock::Mutex::new(None),
                 executor,
+                state: futures::lock::Mutex::new(AcpState::default()),
             }),
         }
     }
 
-    pub(crate) fn executor(&self) -> BackgroundExecutor {
-        self.inner.executor.clone()
-    }
-
-    pub(crate) fn working_dir(&self) -> &std::path::Path {
-        &self.inner.working_dir
-    }
-
-    pub(crate) async fn ensure_connection(&self) -> Result<Connection, crate::chat::AgentError> {
-        let mut slot = self.inner.connection.lock().await;
-        if let Some(connection) = slot.as_ref()
-            && connection.is_alive()
-        {
-            return Ok(connection.clone());
+    pub(crate) async fn connection(&self) -> Result<Connection, String> {
+        let mut state = self.inner.state.lock().await;
+        if state.closed {
+            return Err("the agent client is shut down".to_owned());
         }
-        let connection = (self.inner.connect)()
-            .await
-            .map_err(crate::chat::AgentError::new)?;
-        *slot = Some(connection.clone());
+        if let Some(running) = state.running.as_ref()
+            && running.connection.is_alive()
+        {
+            return Ok(running.connection.clone());
+        }
+        if let Some(stale) = state.running.take() {
+            stale.end(&self.inner.executor).await;
+        }
+        let running = (self.inner.connect)().await?;
+        let connection = running.connection.clone();
+        state.running = Some(running);
         Ok(connection)
     }
 
-    pub(crate) async fn shutdown(&self) -> Result<(), crate::chat::AgentError> {
-        let connection = self.inner.connection.lock().await.take();
-        if let Some(connection) = connection {
-            connection.end().await;
+    pub(crate) async fn shutdown(&self) {
+        let running = {
+            let mut state = self.inner.state.lock().await;
+            state.closed = true;
+            state.running.take()
+        };
+        if let Some(running) = running {
+            running.end(&self.inner.executor).await;
         }
-        Ok(())
     }
 }
 
@@ -453,34 +406,5 @@ mod goose_tests {
                 .await
         });
         result.unwrap();
-    }
-
-    #[test]
-    #[ignore = "spawns goose acp; lists sessions over stdio"]
-    fn goose_lists_sessions_over_stdio() {
-        block_on_without_tokio(async {
-            Client
-                .v1()
-                .connect_with(
-                    AcpAgent::new(agent_config(None)),
-                    |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
-                        let init = connection
-                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                            .block_task()
-                            .await?;
-                        if init.agent_capabilities.session_capabilities.list.is_none() {
-                            return Ok(());
-                        }
-                        let listed = connection
-                            .send_request(ListSessionsRequest::new())
-                            .block_task()
-                            .await?;
-                        println!("sessions: {}", listed.sessions.len());
-                        Ok(())
-                    },
-                )
-                .await
-                .unwrap();
-        });
     }
 }

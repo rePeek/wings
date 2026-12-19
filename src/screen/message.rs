@@ -1,5 +1,5 @@
-use crate::chat::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
 use crate::chat::{Message, MessageContent, Role as MessageRole, Submission};
+use agent_client_protocol::v1::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
 use gpui_kit::{
     component::{
         ActiveTheme,

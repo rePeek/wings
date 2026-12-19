@@ -6,7 +6,6 @@
 #[cfg(test)]
 pub(crate) mod api_tests;
 pub(crate) mod model;
-pub(crate) mod options;
 pub(crate) mod permission;
 pub(crate) mod runner;
 pub(crate) mod session;
@@ -17,8 +16,6 @@ pub(crate) mod submission;
 pub(crate) mod testing;
 pub(crate) mod transcript;
 
-pub(crate) use crate::acp::{AcpConnection, Launch};
-pub use agent_client_protocol::v1::schema;
 pub use model::ModelConfig;
 pub use permission::{PermissionId, PermissionView};
 pub use session::{AgentError, AgentStatus};
@@ -27,14 +24,9 @@ pub use submission::Submission;
 pub use transcript::MessageId;
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 
-use crate::acp::Connection;
-use crate::chat::options::AgentOptions;
+use crate::acp::{Acp, Connection};
 use crate::chat::permission::{PendingPermission, PermissionQueue};
-use crate::chat::runner::{DispatchItem, RunnerEvent, spawn_runner};
-use crate::chat::schema::{
-    McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
-};
+use crate::chat::runner::{DispatchItem, RunnerEvent, run_session};
 use crate::chat::session::{
     ActiveTurn, ConfigStep, PendingConfigChoice, SessionCommand, SessionKind, SessionSetup,
     Transition,
@@ -42,6 +34,10 @@ use crate::chat::session::{
 use crate::chat::submission::Submission as ChatSubmission;
 use crate::chat::transcript::Transcript;
 use agent_client_protocol::Agent as AgentRole;
+use agent_client_protocol::v1::schema::{
+    McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
+};
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -59,7 +55,7 @@ pub(crate) enum ChatEvent {
 impl EventEmitter<ChatEvent> for Chat {}
 
 pub(crate) struct Chat {
-    client: AcpConnection,
+    acp: Acp,
     /// The model the next conversation starts on when the agent reports no
     /// options of its own: what `model.json` said.
     model: ModelConfig,
@@ -82,7 +78,8 @@ pub(crate) struct Chat {
     /// Why the last picked session or created session could not be shown.
     load_error: Option<AgentError>,
     connection: Option<Connection>,
-    runner: Option<async_channel::Sender<SessionCommand>>,
+    commands: Option<async_channel::Sender<SessionCommand>>,
+    session_task: Option<Task<()>>,
     runner_generation: u64,
     session_epoch: u64,
     _events: Option<Task<()>>,
@@ -90,10 +87,14 @@ pub(crate) struct Chat {
 }
 
 impl Chat {
-    pub(crate) fn new(client: AcpConnection, model: ModelConfig, _cx: &mut Context<Self>) -> Self {
-        let working_dir = client.working_dir().to_path_buf();
+    pub(crate) fn new(
+        acp: Acp,
+        model: ModelConfig,
+        working_dir: PathBuf,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
-            client,
+            acp,
             model: model.clone(),
             session_id: None,
             working_dir,
@@ -111,7 +112,8 @@ impl Chat {
             switching: false,
             load_error: None,
             connection: None,
-            runner: None,
+            commands: None,
+            session_task: None,
             runner_generation: 0,
             session_epoch: 0,
             _events: None,
@@ -136,16 +138,12 @@ impl Chat {
             self.switching = true;
             let epoch = self.session_epoch;
             cx.notify();
-            let client = self.client.clone();
-            let model = self.next_model();
-            let options = AgentOptions {
-                model,
-                working_dir: Some(self.working_dir.clone()),
-                mcp_servers: Vec::new(),
-            };
+            let acp = self.acp.clone();
+            let working_dir = self.working_dir.clone();
+            let mcp_servers = self.mcp_servers.clone();
             let chat = cx.weak_entity();
             cx.spawn(async move |_, cx| {
-                let started = client.create_session(options).await;
+                let started = Chat::create_setup(&acp, working_dir, mcp_servers).await;
                 if let Some(chat) = chat.upgrade() {
                     chat.update(cx, |chat, cx| {
                         chat.on_started(started, submission, text, epoch, cx);
@@ -194,12 +192,12 @@ impl Chat {
                 self.stop_runner(Some(session.session_id()));
                 self.session_epoch = self.session_epoch.wrapping_add(1);
                 let model = self.next_model();
-                let options = AgentOptions {
+                self.init_state(
+                    session.session_id().clone(),
                     model,
-                    working_dir: Some(self.working_dir.clone()),
-                    mcp_servers: Vec::new(),
-                };
-                self.init_state(session.session_id().clone(), options);
+                    self.working_dir.clone(),
+                    Vec::new(),
+                );
                 self.connection = Some(connection.clone());
                 let activation = self.activate_state(config_options, Vec::new());
                 self.install_runner(connection, session, cx);
@@ -250,6 +248,8 @@ impl Chat {
         self.switching = false;
         self.load_error = None;
         self.connection = None;
+        self.commands = None;
+        self.session_task = None;
         self._events = None;
         self._loading = None;
         cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
@@ -258,18 +258,20 @@ impl Chat {
 
     /// Shows a stored session. It keeps the model and directory Goose saved with
     /// it, and replaces what is shown only once its history is there.
+    #[cfg(test)]
     pub(crate) fn load_conversation(&mut self, session: String, cx: &mut Context<Self>) {
         if !self.state().is_ready() {
             return;
         }
         self.switching = true;
         self.session_epoch = self.session_epoch.wrapping_add(1);
-        let client = self.client.clone();
+        let acp = self.acp.clone();
         let session = SessionId::new(session);
+        let working_dir = self.working_dir.clone();
         let epoch = self.session_epoch;
         let chat = cx.weak_entity();
         self._loading = Some(cx.spawn(async move |_, cx| {
-            let opened = client.open_session(session).await;
+            let opened = Chat::open_setup(&acp, session, working_dir).await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
                     chat.on_opened(opened, epoch, cx);
@@ -279,6 +281,7 @@ impl Chat {
         cx.notify();
     }
 
+    #[cfg(test)]
     fn on_opened(
         &mut self,
         opened: Result<SessionSetup, AgentError>,
@@ -301,6 +304,7 @@ impl Chat {
         }
     }
 
+    #[cfg(test)]
     fn adopt_opened(&mut self, reload: SessionSetup, cx: &mut Context<Self>) {
         let SessionSetup {
             session,
@@ -313,13 +317,7 @@ impl Chat {
         self.stop_runner(Some(&session_id));
         self.session_epoch = self.session_epoch.wrapping_add(1);
         let working_dir = self.working_dir.clone();
-        self.init_state(
-            session_id,
-            AgentOptions {
-                working_dir: Some(working_dir),
-                ..Default::default()
-            },
-        );
+        self.init_state(session_id, ModelConfig::default(), working_dir, Vec::new());
         self.switching = false;
         self.load_error = None;
         self.connection = Some(connection.clone());
@@ -449,8 +447,8 @@ impl Chat {
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
         let is_config = matches!(&command, SessionCommand::SetConfigOption { .. });
         let is_cancel = matches!(&command, SessionCommand::Cancel);
-        if let Some(runner) = &self.runner
-            && runner.try_send(command).is_ok()
+        if let Some(commands) = &self.commands
+            && commands.try_send(command).is_ok()
         {
             return;
         }
@@ -466,15 +464,13 @@ impl Chat {
     }
 
     fn spawn_reload(&mut self, session: SessionId, cx: &mut Context<Self>) {
-        let client = self.client.clone();
+        let acp = self.acp.clone();
         let working_dir = self.working_dir.clone();
         let mcp_servers = self.mcp_servers.clone();
         let epoch = self.session_epoch;
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let reloaded = client
-                .reload_session(session, working_dir, mcp_servers)
-                .await;
+            let reloaded = Chat::reload_setup(&acp, session, working_dir, mcp_servers).await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
                     chat.on_reloaded(reloaded, epoch, cx);
@@ -538,12 +534,14 @@ impl Chat {
         self.runner_generation = self.runner_generation.wrapping_add(1);
         let generation = self.runner_generation;
         let (events_tx, events_rx) = async_channel::unbounded();
-        self.runner = Some(spawn_runner(
-            cx.background_executor().clone(),
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        self.commands = Some(commands_tx);
+        self.session_task = Some(cx.background_executor().spawn(run_session(
             connection,
             session,
+            commands_rx,
             events_tx,
-        ));
+        )));
         let chat = cx.weak_entity();
         self._events = Some(cx.spawn(async move |_, cx| {
             while let Ok(event) = events_rx.recv().await {
@@ -617,7 +615,8 @@ impl Chat {
     fn on_disconnected(&mut self, cx: &mut Context<Self>) {
         self.permission_queue.cancel();
         self.connection = None;
-        self.runner = None;
+        self.commands = None;
+        self.session_task = None;
         self._events = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
         let transition = if self.status == AgentStatus::Loading {
@@ -642,11 +641,14 @@ impl Chat {
         {
             connection
                 .to()
-                .send_request(crate::chat::schema::CloseSessionRequest::new(session))
+                .send_request(agent_client_protocol::v1::schema::CloseSessionRequest::new(
+                    session,
+                ))
                 .detach();
         }
         self.permission_queue.cancel();
-        self.runner = None;
+        self.commands = None;
+        self.session_task = None;
         self._events = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
     }

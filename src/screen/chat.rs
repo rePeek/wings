@@ -407,9 +407,9 @@ impl Render for ChatScreen {
 mod tests {
     use super::ChatScreen;
     use crate::chat::Chat;
-    use crate::chat::schema::SessionId;
     use crate::chat::testing::{Command, SessionEvent, TestClient};
     use crate::chat::{Message, MessageContent, MessageId, ModelConfig, Role};
+    use agent_client_protocol::v1::schema::SessionId;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
@@ -422,7 +422,14 @@ mod tests {
         });
         let agents = TestClient::start(cx.background_executor.clone());
         let client = agents.client().clone();
-        let chat = cx.new(|cx| Chat::new(client, ModelConfig::default(), cx));
+        let chat = cx.new(|cx| {
+            Chat::new(
+                client,
+                ModelConfig::default(),
+                std::path::PathBuf::from("/tmp/wings-project"),
+                cx,
+            )
+        });
         let (handle, screen) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

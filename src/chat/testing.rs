@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use crate::acp::{AcpConnection, Connect, Connection};
+use crate::acp::{Acp, Connect, Connection};
 use crate::chat::permission::PendingPermission;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
@@ -29,7 +29,6 @@ pub enum Command {
         working_dir: PathBuf,
         mcp_servers: Vec<McpServer>,
     },
-    List(ListSessionsRequest),
     Prompt {
         session: SessionId,
         content: Vec<ContentBlock>,
@@ -51,7 +50,6 @@ enum Reply {
     Loaded {
         options: Vec<SessionConfigOption>,
     },
-    Listed(ListSessionsResponse),
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
     PromptStream {
@@ -66,7 +64,6 @@ enum Kind {
     New,
     Load,
     Resume,
-    List,
     Prompt,
     Config,
 }
@@ -114,10 +111,6 @@ pub enum SessionEvent {
         id: SessionId,
         message: String,
     },
-    Listed(ListSessionsResponse),
-    ListFailed {
-        message: String,
-    },
 }
 
 pub enum BackendEvent {
@@ -130,7 +123,7 @@ type Server =
     Arc<Mutex<Option<agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>>>>;
 
 pub struct TestClient {
-    client: AcpConnection,
+    client: Acp,
     calls: async_channel::Receiver<Command>,
     answers: Arc<Mutex<Answers>>,
     fake: Arc<Mutex<Vec<Task<()>>>>,
@@ -154,7 +147,6 @@ impl TestClient {
                 )
                 .session_capabilities(
                     SessionCapabilities::new()
-                        .list(SessionListCapabilities::new())
                         .resume(SessionResumeCapabilities::new())
                         .close(SessionCloseCapabilities::new()),
                 ),
@@ -210,7 +202,7 @@ impl TestClient {
         };
 
         Self {
-            client: AcpConnection::from_parts(executor.clone(), connect),
+            client: Acp::with_connect(executor.clone(), connect),
             calls: call_rx,
             answers,
             fake,
@@ -221,7 +213,7 @@ impl TestClient {
         }
     }
 
-    pub fn client(&self) -> &AcpConnection {
+    pub fn client(&self) -> &Acp {
         &self.client
     }
 
@@ -308,8 +300,6 @@ impl TestClient {
                 self.answer(Kind::Config, Reply::Config(Ok(options)))
             }
             SessionEvent::ConfigFailed { id: _, message } => self.fail(Kind::Config, message),
-            SessionEvent::Listed(response) => self.answer(Kind::List, Reply::Listed(response)),
-            SessionEvent::ListFailed { message } => self.fail(Kind::List, message),
             SessionEvent::Update(_) => unreachable!("updates are delivered through the async feed"),
         }
     }
@@ -426,8 +416,6 @@ async fn serve(
     let load_answers = answers.clone();
     let resume_calls = calls.clone();
     let resume_answers = answers.clone();
-    let list_calls = calls.clone();
-    let list_answers = answers.clone();
     let prompt_calls = calls.clone();
     let prompt_answers = answers.clone();
     let config_calls = calls.clone();
@@ -528,25 +516,6 @@ async fn serve(
                             responder.respond_with_error(refused(message))
                         }
                         _ => responder.respond_with_error(refused("no session".to_owned())),
-                    }
-                })?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: ListSessionsRequest, responder, cx| {
-                let reply = slot(&list_answers, Kind::List);
-                let _ = list_calls.try_send(Command::List(request));
-                cx.spawn(async move {
-                    match reply.await {
-                        Ok(Reply::Listed(response)) => responder
-                            .respond(response)
-                            .map_err(Error::into_internal_error),
-                        Ok(Reply::Failed(message)) => {
-                            responder.respond_with_error(refused(message))
-                        }
-                        _ => responder.respond_with_error(refused("no listing".to_owned())),
                     }
                 })?;
                 Ok(())
