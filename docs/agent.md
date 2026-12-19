@@ -54,7 +54,7 @@ cargo test -- --ignored --nocapture
 
 `Chat` 直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 自己启动并持有 `run_session()` 任务；每个活跃会话有一个独立 runner，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。runner 通过事件/命令通道与窗口侧交互；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
 
-丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复，优先 `session/resume`（保留后端上下文、不重传历史），后端不支持时回退 `session/load` 并回放历史。重新加载会恢复会话保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
+丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复。空闲期间断线且历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时优先 `session/load` 并回放历史，后端没有 Load 能力才回退 `session/resume` 并提示历史可能不完整。重新加载会恢复创建会话时保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
 
 ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
 

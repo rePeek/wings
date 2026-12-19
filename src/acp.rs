@@ -25,13 +25,13 @@ pub(crate) struct Connection {
 
 pub(crate) struct RunningConnection {
     connection: Connection,
-    stop: Option<oneshot::Sender<()>>,
-    driver: Option<Task<Result<(), Error>>>,
+    stop: oneshot::Sender<()>,
+    driver: Task<Result<(), Error>>,
 }
 
 impl RunningConnection {
-    async fn end(mut self, executor: &BackgroundExecutor) {
-        stop_connection(executor, self.stop.take(), self.driver.take()).await;
+    async fn end(self, executor: &BackgroundExecutor) {
+        stop_connection(executor, self.stop, self.driver).await;
     }
 }
 
@@ -103,7 +103,7 @@ impl Connection {
         let (to, caps) = match result {
             Ok(ready) => ready,
             Err(error) => {
-                stop_connection(&executor, Some(stop), Some(task)).await;
+                stop_connection(&executor, stop, task).await;
                 return Err(error);
             }
         };
@@ -113,8 +113,8 @@ impl Connection {
                 to,
                 caps: Arc::new(caps),
             },
-            stop: Some(stop),
-            driver: Some(task),
+            stop,
+            driver: task,
         })
     }
 
@@ -151,15 +151,11 @@ impl Connection {
 
 async fn stop_connection(
     executor: &BackgroundExecutor,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<Task<Result<(), Error>>>,
+    stop: oneshot::Sender<()>,
+    task: Task<Result<(), Error>>,
 ) {
-    if let Some(stop) = stop {
-        let _ = stop.send(());
-    }
-    if let Some(task) = task {
-        let _ = timeout(executor, Duration::from_secs(2), task).await;
-    }
+    let _ = stop.send(());
+    let _ = timeout(executor, Duration::from_secs(2), task).await;
 }
 
 pub(crate) async fn timeout<F: Future>(

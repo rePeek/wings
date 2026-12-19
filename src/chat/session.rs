@@ -79,7 +79,9 @@ pub(crate) enum SessionCommand {
         config_id: acp::SessionConfigId,
         value: acp::SessionConfigOptionValue,
     },
-    Cancel,
+    Cancel {
+        turn: TurnId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +212,7 @@ impl Chat {
         self.pending_config_choice = None;
         self.error = None;
         self.permission_queue = Default::default();
+        self.history_incomplete = false;
     }
 
     pub(crate) fn status(&self) -> AgentStatus {
@@ -537,6 +540,15 @@ impl Chat {
     }
 
     pub(crate) fn disconnect_state(&mut self, error: Option<AgentError>) -> Transition {
+        let answer_in_flight = matches!(self.status, AgentStatus::Cancelling)
+            || (self.status == AgentStatus::Executing
+                && self
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.unsent.is_none()));
+        if answer_in_flight {
+            self.history_incomplete = true;
+        }
         if let Some(choice) = self.pending_config_choice.take() {
             self.requested = choice.recovery_model;
         }
@@ -562,10 +574,13 @@ impl Chat {
         if self.status != AgentStatus::Executing {
             return Err(AgentError::new("the agent is not answering"));
         }
+        let Some(turn) = self.active_turn_id() else {
+            return Err(AgentError::new("the agent is not answering"));
+        };
         self.permission_queue.cancel();
         let transition = self
             .status_transition(AgentStatus::Cancelling)
-            .command(SessionCommand::Cancel);
+            .command(SessionCommand::Cancel { turn });
         Ok(transition)
     }
 
@@ -597,6 +612,7 @@ impl Chat {
         let mut transition = Transition::default();
         match result {
             Err(error) => {
+                self.history_incomplete = true;
                 self.error = Some(AgentError::from_any(error));
             }
             Ok(response) if response.stop_reason == acp::StopReason::Cancelled => {
@@ -615,7 +631,10 @@ impl Chat {
         transition
     }
 
-    pub(crate) fn cancel_failure_state(&mut self, error: AgentError) -> Transition {
+    pub(crate) fn cancel_failure_state(&mut self, error: AgentError, turn: TurnId) -> Transition {
+        if self.active_turn_id() != Some(turn) || self.status != AgentStatus::Cancelling {
+            return Transition::default();
+        }
         self.error = Some(error);
         self.status_transition(AgentStatus::Executing)
     }
@@ -760,14 +779,17 @@ impl Chat {
         session: acp::SessionId,
         working_dir: std::path::PathBuf,
         mcp_servers: Vec<acp::McpServer>,
+        history_incomplete: bool,
     ) -> Result<SessionSetup, AgentError> {
         let connection = acp.connection().await.map_err(AgentError::new)?;
-        let resume = connection.supports_resume();
-        if !resume && !connection.supports_load() {
+        let can_load = connection.supports_load();
+        let can_resume = connection.supports_resume();
+        if !can_load && !can_resume {
             return Err(AgentError::new(
                 "the backend does not advertise session loading",
             ));
         }
+        let resume = can_resume && (!history_incomplete || !can_load);
         let (mut active, config_options) = if resume {
             let setup = connection
                 .to()

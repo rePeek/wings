@@ -82,8 +82,8 @@ pub(crate) struct Chat {
     session_task: Option<Task<()>>,
     runner_generation: u64,
     session_epoch: u64,
+    history_incomplete: bool,
     _events: Option<Task<()>>,
-    _loading: Option<Task<()>>,
 }
 
 impl Chat {
@@ -116,8 +116,8 @@ impl Chat {
             session_task: None,
             runner_generation: 0,
             session_epoch: 0,
+            history_incomplete: false,
             _events: None,
-            _loading: None,
         }
     }
 
@@ -173,6 +173,9 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if epoch != self.session_epoch {
+            if let Ok(start) = started {
+                self.close_abandoned_setup(start);
+            }
             return;
         }
         self.switching = false;
@@ -196,9 +199,8 @@ impl Chat {
                     session.session_id().clone(),
                     model,
                     self.working_dir.clone(),
-                    Vec::new(),
+                    self.mcp_servers.clone(),
                 );
-                self.connection = Some(connection.clone());
                 let activation = self.activate_state(config_options, Vec::new());
                 self.install_runner(connection, session, cx);
                 self.apply_transition(activation, cx);
@@ -251,7 +253,7 @@ impl Chat {
         self.commands = None;
         self.session_task = None;
         self._events = None;
-        self._loading = None;
+        self.history_incomplete = false;
         cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
         cx.notify();
     }
@@ -270,14 +272,15 @@ impl Chat {
         let working_dir = self.working_dir.clone();
         let epoch = self.session_epoch;
         let chat = cx.weak_entity();
-        self._loading = Some(cx.spawn(async move |_, cx| {
+        cx.spawn(async move |_, cx| {
             let opened = Chat::open_setup(&acp, session, working_dir).await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
                     chat.on_opened(opened, epoch, cx);
                 });
             }
-        }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -317,10 +320,14 @@ impl Chat {
         self.stop_runner(Some(&session_id));
         self.session_epoch = self.session_epoch.wrapping_add(1);
         let working_dir = self.working_dir.clone();
-        self.init_state(session_id, ModelConfig::default(), working_dir, Vec::new());
+        self.init_state(
+            session_id,
+            ModelConfig::default(),
+            working_dir,
+            self.mcp_servers.clone(),
+        );
         self.switching = false;
         self.load_error = None;
-        self.connection = Some(connection.clone());
         self.begin_restore_state(config_options, Transcript::new());
         for item in replay {
             self.apply_replay_item(item, cx);
@@ -405,7 +412,16 @@ impl Chat {
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
-        self.load_error.clone().or_else(|| self.error.clone())
+        self.load_error
+            .clone()
+            .or_else(|| self.error.clone())
+            .or_else(|| {
+                self.history_incomplete.then(|| {
+                    AgentError::new(
+                        "the connection dropped while the agent was answering; the saved history may be incomplete",
+                    )
+                })
+            })
     }
 
     /// True while a config change is on its way to the agent.
@@ -446,7 +462,10 @@ impl Chat {
 
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
         let is_config = matches!(&command, SessionCommand::SetConfigOption { .. });
-        let is_cancel = matches!(&command, SessionCommand::Cancel);
+        let cancel_turn = match &command {
+            SessionCommand::Cancel { turn } => Some(*turn),
+            _ => None,
+        };
         if let Some(commands) = &self.commands
             && commands.try_send(command).is_ok()
         {
@@ -455,8 +474,8 @@ impl Chat {
         let error = AgentError::new("the agent is not connected");
         let transition = if is_config {
             self.on_config_failure_state(error.message().to_owned())
-        } else if is_cancel {
-            self.cancel_failure_state(error)
+        } else if let Some(turn) = cancel_turn {
+            self.cancel_failure_state(error, turn)
         } else {
             self.disconnect_state(Some(error))
         };
@@ -467,10 +486,13 @@ impl Chat {
         let acp = self.acp.clone();
         let working_dir = self.working_dir.clone();
         let mcp_servers = self.mcp_servers.clone();
+        let history_incomplete = self.history_incomplete;
         let epoch = self.session_epoch;
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let reloaded = Chat::reload_setup(&acp, session, working_dir, mcp_servers).await;
+            let reloaded =
+                Chat::reload_setup(&acp, session, working_dir, mcp_servers, history_incomplete)
+                    .await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
                     chat.on_reloaded(reloaded, epoch, cx);
@@ -507,13 +529,16 @@ impl Chat {
             replay,
         } = reloaded;
         let session_id = session.session_id().clone();
-        let transcript = if kind == SessionKind::Resumed {
+        let resumed = kind == SessionKind::Resumed;
+        if !resumed {
+            self.history_incomplete = false;
+        }
+        let transcript = if resumed {
             self.transcript.clone()
         } else {
             Transcript::new()
         };
         self.stop_runner(Some(&session_id));
-        self.connection = Some(connection.clone());
         self.begin_restore_state(config_options, transcript);
         for item in replay {
             self.apply_replay_item(item, cx);
@@ -592,8 +617,8 @@ impl Chat {
                 };
                 self.apply_transition(transition, cx);
             }
-            RunnerEvent::CancelFailed(error) => {
-                let transition = self.cancel_failure_state(error);
+            RunnerEvent::CancelFailed { turn, error } => {
+                let transition = self.cancel_failure_state(error, turn);
                 self.apply_transition(transition, cx);
             }
             RunnerEvent::Disconnected => self.on_disconnected(cx),
@@ -601,7 +626,9 @@ impl Chat {
     }
 
     fn enqueue_permission(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
-        if self.session_id.as_ref() != Some(permission.session()) {
+        if self.session_id.as_ref() != Some(permission.session())
+            || self.status == AgentStatus::Cancelling
+        {
             permission.select(None);
             return;
         }
@@ -619,6 +646,12 @@ impl Chat {
         self.session_task = None;
         self._events = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
+        if matches!(
+            self.status,
+            AgentStatus::Executing | AgentStatus::Cancelling
+        ) {
+            self.history_incomplete = true;
+        }
         let transition = if self.status == AgentStatus::Loading {
             self.abandon_load_state(AgentError::new("the connection dropped"))
         } else if matches!(self.status, AgentStatus::Idle | AgentStatus::Disconnected) {
@@ -627,6 +660,24 @@ impl Chat {
             self.disconnect_state(Some(AgentError::new("the connection dropped")))
         };
         self.apply_transition(transition, cx);
+    }
+
+    fn close_abandoned_setup(&self, setup: SessionSetup) {
+        if setup.kind != SessionKind::New {
+            return;
+        }
+        let session = setup.session.session_id().clone();
+        if self.session_id.as_ref() == Some(&session) || !setup.connection.supports_close() {
+            return;
+        }
+        let connection = setup.connection.clone();
+        drop(setup);
+        connection
+            .to()
+            .send_request(agent_client_protocol::v1::schema::CloseSessionRequest::new(
+                session,
+            ))
+            .detach();
     }
 
     fn stop_runner(&mut self, keep_session: Option<&SessionId>) {

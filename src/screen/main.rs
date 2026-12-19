@@ -232,7 +232,9 @@ mod tests {
     use crate::chat::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
     use crate::chat::{AgentStatus, Message, ModelConfig};
     use crate::config::Config;
-    use agent_client_protocol::v1::schema::SessionId;
+    use agent_client_protocol::v1::schema::{
+        AgentCapabilities, SessionCapabilities, SessionId, SessionResumeCapabilities,
+    };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
     use std::time::{Duration, Instant};
@@ -246,11 +248,14 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> Harness {
+        open_with_agents(cx, TestClient::start(cx.background_executor.clone()))
+    }
+
+    fn open_with_agents(cx: &mut TestAppContext, agents: TestClient) -> Harness {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::keys::bind_keys(cx);
         });
-        let agents = TestClient::start(cx.background_executor.clone());
         let client = agents.client().clone();
         let (handle, app) = cx
             .update(|cx| {
@@ -537,6 +542,97 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_message_after_a_drop_while_answering_loads_history(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_session(SESSION, cx);
+        harness.type_and_send(cx, "hello");
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        assert!(matches!(harness.next(cx), Command::Prompt { .. }));
+        harness.wait_messages(cx, 1);
+
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, AgentStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, AgentStatus::Loading);
+        let Command::Load { session: id, .. } = harness.next(cx) else {
+            panic!("expected load after an interrupted answer")
+        };
+        assert_eq!(id, SessionId::new(SESSION));
+        harness.send(history(SESSION, "saved history"), cx);
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new(SESSION),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        let Command::Prompt { session, content } = harness.next(cx) else {
+            panic!("expected the new prompt after loading")
+        };
+        assert_eq!(session, SessionId::new(SESSION));
+        assert_eq!(prompt_text(&content), "again");
+        harness.wait_messages(cx, 2);
+    }
+
+    #[gpui_kit::test]
+    fn resuming_without_load_keeps_the_incomplete_history_notice(cx: &mut TestAppContext) {
+        let capabilities = AgentCapabilities::new().session_capabilities(
+            SessionCapabilities::new().resume(SessionResumeCapabilities::new()),
+        );
+        let harness = open_with_agents(
+            cx,
+            TestClient::with_capabilities(cx.background_executor.clone(), capabilities),
+        );
+        harness.type_and_send(cx, "hello");
+        let Command::New { .. } = harness.next(cx) else {
+            panic!("expected a create request")
+        };
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new(SESSION),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        assert!(matches!(harness.next(cx), Command::Prompt { .. }));
+        harness.wait_messages(cx, 1);
+
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, AgentStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, AgentStatus::Loading);
+        let Command::Resume { session: id, .. } = harness.next(cx) else {
+            panic!("expected resume when load is unavailable")
+        };
+        assert_eq!(id, SessionId::new(SESSION));
+        harness.send(
+            BackendEvent::Session(SessionEvent::Resumed {
+                id: SessionId::new(SESSION),
+                options: Vec::new(),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        let Command::Prompt { session, content } = harness.next(cx) else {
+            panic!("expected the new prompt after resuming")
+        };
+        assert_eq!(session, SessionId::new(SESSION));
+        assert_eq!(prompt_text(&content), "again");
+        let error = cx.update(|cx| {
+            harness
+                .app
+                .read(cx)
+                .chat
+                .read(cx)
+                .error()
+                .map(|error| error.message().to_owned())
+        });
+        assert!(error.unwrap_or_default().contains("incomplete"));
+    }
+
+    #[gpui_kit::test]
     fn a_failed_resume_returns_the_draft_and_never_sends_it_elsewhere(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
@@ -645,6 +741,10 @@ mod tests {
         assert_eq!(harness.state(cx), AgentStatus::Idle);
         assert_eq!(harness.session_id(cx), None);
         assert!(harness.messages(cx).is_empty());
+        let Command::Close(id) = harness.next_raw(cx) else {
+            panic!("an abandoned creation closes its session")
+        };
+        assert_eq!(id, SessionId::new("stale-session"));
         assert!(harness.no_commands());
     }
 
@@ -697,6 +797,29 @@ mod tests {
                     && harness.app.read(cx).permission.is_none()
             })
         });
+    }
+
+    #[gpui_kit::test]
+    fn permissions_are_cancelled_while_stopping(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.open_session(SESSION, cx);
+        harness.type_and_send(cx, "hello");
+        harness.wait_for_status(cx, AgentStatus::Executing);
+        assert!(matches!(harness.next(cx), Command::Prompt { .. }));
+        harness.wait_messages(cx, 1);
+
+        let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
+        chat.update(cx, |chat, cx| chat.cancel(cx));
+        assert_eq!(harness.next(cx), Command::Cancel(SESSION.into()));
+        harness.wait_for_status(cx, AgentStatus::Cancelling);
+
+        let (permission, mut reply) = crate::chat::testing::fixtures::permission(SESSION);
+        harness.send(BackendEvent::Permission(Box::new(permission)), cx);
+        reply.assert_cancelled();
+        assert!(cx.update(|cx| {
+            harness.app.read(cx).chat.read(cx).permission().is_none()
+                && harness.app.read(cx).permission.is_none()
+        }));
     }
 
     #[gpui_kit::test]

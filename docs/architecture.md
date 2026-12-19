@@ -26,7 +26,7 @@ wings/
 - `src/acp.rs`：`Acp` 是应用只启动一次的服务，拥有可重连的连接槽，连接与 ACP 会话任务运行在 GPUI `BackgroundExecutor` 上。启动时不连接后端；第一次需要连接时才拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 是轻量 clone，仅包含 SDK 的 `ConnectionTo<Agent>` 与能力；`Acp::connection()` 负责懒加载与失效重连，`shutdown()` 阻止新连接并关闭当前连接。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
 - `src/chat/runner.rs`：`run_session()` 是每个活跃会话的异步任务。它独占 SDK 的 `ActiveSession`，在 `read_update()`、命令通道和连接终止之间选择，处理 prompt、`session/set_config_option`、取消与权限请求，再通过事件通道把更新、权限、prompt/config/cancel 结果和断线报告给 `Chat`。任务句柄由 `Chat` 持有，不持有 UI 状态。
 - `src/chat/mod.rs`：`Chat`，聊天的业务对象。它直接持有 `Acp`、当前会话 id、`AgentStatus`、transcript、活动 turn、待应用模型配置和权限队列；它按需通过 SDK 创建/加载/恢复会话，启动并持有会话任务。`send()` 返回提交是否被接受，屏幕据此清空草稿；未投递成功的输入通过 `ChatEvent::RestoreDraft` 回来。`Chat` 仍不依赖 GPUI 绘制，只持有 GPUI 实体上下文来发任务与事件。
-- `src/chat/session.rs`：`Chat` 的会话初始化（直接调用 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 与 `ActiveSession`）、会话状态转换辅助函数与 `AgentStatus`：`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。状态转换返回至多一个 `Request`、transcript 增量、状态变化和可选的草稿恢复，由 `Chat` 统一应用。
+- `src/chat/session.rs`：`Chat` 的会话初始化（直接调用 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 与 `ActiveSession`）、会话状态转换辅助函数与 `AgentStatus`：`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`。状态转换返回至多一个会话命令、transcript 增量、状态变化、会话重载请求和可选的草稿恢复，由 `Chat` 统一应用。
 - `src/chat/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
 - `src/chat/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；组装时输入在前。
 - `src/chat/transcript.rs`：transcript 与对外公开类型 `Message`。`Transcript` 把流式 chunk 合并成内容块组成的消息，以 `Arc<Vec<Arc<Message>>>` 交出；消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`，同一 ACP 消息的后续 chunk 按 ID 合并。写入端保持私有。
@@ -42,13 +42,13 @@ wings/
 
 第一次发送消息时才通过 `session/new` 创建会话，随后按后端报告的配置项依次应用 `provider`、`model`、`thinking_effort`，第一步 prompt 等到模型配置事务结束后才发出。一步算作已应用，是当 agent *报告*了它，而不是当请求被接受；无法应用的模型会被报告，prompt 退回草稿，之后的 prompt 被拒绝。被恢复的会话保留 Goose 保存的配置；断线后的会话重新加载或恢复时重新应用它创建时的模型要求。
 
-空白聊天不创建会话。连接断开后保留 `session_id` 与 transcript：下一条 prompt 触发恢复，优先 `session/resume`（保留后端上下文、不重传历史），否则 `session/load` 并回放历史。加载失败会把输入退回草稿；`Ctrl+N` 开启全新的空白会话。已经投递出去的 prompt 在断线时不重试，因为 Goose 可能已经执行了该轮的一部分。
+空白聊天不创建会话。连接断开后保留 `session_id` 与 transcript：下一条 prompt 触发恢复。空闲期间断线且本地历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时，只要后端支持就优先 `session/load` 并回放历史，没有 Load 能力才退回 `session/resume` 并保留“历史可能不完整”的提示。加载失败会把输入退回草稿；`Ctrl+N` 开启全新的空白会话。已经投递出去的 prompt 在断线时不重试，因为 Goose 可能已经执行了该轮的一部分。会话创建结果如果在异步返回时已经过期（例如用户已开启新会话），若后端声明支持 `session/close` 且它不是当前会话，则关闭这个被丢弃的会话。
 
-`Chat` 通过 `Transition` 应用状态变化：先发出 transcript 增量与草稿恢复事件，再发出至多一个会话请求（prompt、配置、取消或加载），最后通知屏幕重绘。runner 事件带着 `runner_generation` / `session_epoch` 校验，旧连接或旧加载的迟到结果会被丢弃。
+`Chat` 通过 `Transition` 应用状态变化：先发出 transcript 增量与草稿恢复事件，再发出至多一个会话命令（prompt、配置、取消）或会话加载/恢复请求，最后通知屏幕重绘。runner 事件带着 `runner_generation` / `session_epoch` 校验，旧连接或旧加载的迟到结果会被丢弃；创建期间使用的 MCP server 配置会保留用于后续断线恢复。
 
 ## 权限
 
-权限由 runner 通过 `dispatch_items()` 接收并按会话校验：session 不匹配的请求立刻取消。`PendingPermission` 保存原始 `RequestPermissionRequest` 与 responder；用户选择通过 `Chat::resolve_permission()` 答复。弹窗显示当前队列的首个请求，关闭弹窗或取消 turn 会取消尚未答复的请求。Cancel 只丢弃该会话的权限请求；连接丢失清空全部权限与能力。
+权限由 runner 通过 `dispatch_items()` 接收并按会话校验：session 不匹配的请求立刻取消。`PendingPermission` 保存原始 `RequestPermissionRequest` 与 responder；用户选择通过 `Chat::resolve_permission()` 答复。弹窗显示当前队列的首个请求，关闭弹窗或取消 turn 会取消尚未答复的请求。进入 `Cancelling` 后收到的新权限请求不再打开弹窗，而是直接回复取消；Cancel 只丢弃该会话的权限请求，连接丢失清空全部权限与能力。
 
 ## GPUI 之上
 
@@ -66,7 +66,7 @@ wings/
 
 ## 状态与取消
 
-`AgentStatus` 描述当前会话的连接/turn 状态：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。取消是一种状态，不是一条通知：`Cancelling` 挡住第二次 Cancel 和第二个 prompt，只有 agent 确认该 turn 结束之后才回到 `Idle`。取消失败会报告错误并把会话当作已断开，而不是假定它停了。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
+`AgentStatus` 描述当前会话的连接/turn 状态：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`。取消是一种状态，不是一条通知：`Cancelling` 挡住第二次 Cancel 和第二个 prompt，只有 agent 确认该 turn 结束之后才回到 `Idle`。取消失败只在仍属于当前 turn 且会话仍处于 `Cancelling` 时报告错误并退回 `Executing`；过期的失败事件被忽略。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
 
 屏幕只持有自己的 UI 状态（草稿、滚动、折叠），并观察 `Chat`。ACP 连接与会话 runner 运行在 GPUI `BackgroundExecutor`的后台任务上，窗口通过事件通道和 `cx.background_spawn` 接收结果；GPUI 任务只做唤醒与状态应用，从不阻塞窗口线程。
 
@@ -96,14 +96,14 @@ Wings 是官方 SDK 之上的业务层，不是第二个协议客户端。凡是
 
 **使用 `ActiveSession`。** 创建、加载和恢复会话通过 SDK 5.9 的 `SessionSetup` / `start_session()` 建立动态会话路由；每个活跃会话的 runner 独占一个 `ActiveSession`，通过 `send_prompt_blocks()` 发送 prompt，通过 `read_update()` 读取更新和 `PromptResponse`。SDK 负责把 `session/update` 和权限请求路由到对应会话，不再维护全局通知分发器或自研请求状态表。`session/load` 与回退加载时 SDK 缓存的重放通知由 `collect_replay()` 取出，避免加载响应前的历史丢失。
 
-只实现当前需要的 ACP V1 能力，不提前实现 V2。协议面为：`initialize`、`session/new`、`session/load`、`session/resume`、`session/close`、`session/prompt`、`session/cancel`、`session/set_config_option`、`session/update`、`session/request_permission`。恢复会话优先使用 `session/resume`（若后端声明支持），否则使用 `session/load`；关闭会话在支持时发送 `session/close`。没有后端专有 RPC 或协议字段。
+只实现当前需要的 ACP V1 能力，不提前实现 V2。协议面为：`initialize`、`session/new`、`session/load`、`session/resume`、`session/close`、`session/prompt`、`session/cancel`、`session/set_config_option`、`session/update`、`session/request_permission`。恢复策略见会话流程；关闭会话在支持时发送 `session/close`（包括丢弃过期创建结果）。没有后端专有 RPC 或协议字段。
 
 ### 提交：输入与附件
 
 `Submission` 把用户 `input` 与支持性 `attachments` 分开。两者都使用 ACP schema 的 `ContentBlock`。运行时只组装一次，输入在前，转换成 ACP 的 prompt 内容。命令与 skill 的解释属于 Goose，不属于 Wings。
 
-延迟的拒绝会在 `SubmissionRejection` 里退回整个提交，但输入区只恢复 `input_text()`，从不恢复附件文本。transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Submission>>`。Chat 把本地用户输入内联显示，并把附件放进一个折叠区域。历史回放是 `submission: None`，按收到的样子显示原始内容。`MessageId` 是重建后的 transcript 局部标识，不得在恢复之间当作持久 id 使用。
+被拒绝的提交会通过草稿恢复事件退回整个提交，但输入区只恢复 `input_text()`，从不恢复附件文本。transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Submission>>`。Chat 把本地用户输入内联显示，并把附件放进一个折叠区域。历史回放是 `submission: None`，按收到的样子显示原始内容。`MessageId` 是重建后的 transcript 局部标识，不得在恢复之间当作持久 id 使用。
 
 ### 可用命令
 
-命令只走标准的 ACP 通知。应用从 `SessionUpdate::AvailableCommandsUpdate` 读取 `schema::AvailableCommand`；更新会整体替换列表。`session/new` 或 `session/load`/`session/resume` 响应到达之前收到的通知按会话暂存，随后随会话一起发布；断开连接会清空活列表。会话创建之前没有命令列表：Wings 不会为了拿一份命令而提前创建会话。执行斜杠命令就是普通的 prompt。
+命令只走标准的 ACP 通知。当前 `SessionUpdate::AvailableCommandsUpdate` 被忽略，命令行没有单独的 UI 或命令列表；执行斜杠命令就是普通的 prompt，由 Goose 解释。会话创建之前不会为了拿命令列表而提前创建会话。

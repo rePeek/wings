@@ -20,7 +20,7 @@ pub(crate) enum RunnerEvent {
     PromptRejected { turn: TurnId, error: AgentError },
     PromptFinished(Result<PromptResponse, Error>),
     ConfigFinished(Result<Vec<SessionConfigOption>, Error>),
-    CancelFailed(AgentError),
+    CancelFailed { turn: TurnId, error: AgentError },
     Disconnected,
 }
 
@@ -125,12 +125,15 @@ pub(crate) async fn run_session(
                     }
                 }
             }
-            Selected::Command(Some(SessionCommand::Cancel)) => {
+            Selected::Command(Some(SessionCommand::Cancel { turn })) => {
                 if let Err(error) = session
                     .connection()
                     .send_notification(CancelNotification::new(session_id.clone()))
                 {
-                    let event = RunnerEvent::CancelFailed(AgentError::from_any(error));
+                    let event = RunnerEvent::CancelFailed {
+                        turn,
+                        error: AgentError::from_any(error),
+                    };
                     if events.send(event).await.is_err() {
                         return;
                     }
