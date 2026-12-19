@@ -12,7 +12,7 @@ just run
 
 ## 第一条消息发生了什么
 
-应用启动时只显示空白聊天，不发起 `session/new`。第一次发送消息时才通过 `session/new` 创建绑定会话的 agent，`Agent` 从创建成功起就有确定的 `SessionId`，随后发送这条消息。创建后，`ModelConfig` 里非空的 provider、model、thinking_effort 依次通过标准的 `session/set_config_option` 生效；第一步 prompt 必须等到模型配置事务结束。若配置被拒绝，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。连接断开后下一次操作会重新加载或重建会话。
+应用启动时只显示空白聊天，不发起 `session/new`。第一次发送消息时才通过 `session/new` 创建会话，从创建成功起就有确定的 `SessionId`，随后发送这条消息。创建后，`ModelConfig` 里非空的 provider、model、thinking_effort 依次通过标准的 `session/set_config_option` 生效；第一步 prompt 必须等到模型配置事务结束。若配置被拒绝，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。连接断开后下一次操作会重新加载或重建会话。
 
 ## 选择模型
 
@@ -50,28 +50,18 @@ cargo test -- --ignored --nocapture
 
 ## 会话运行时
 
-会话运行时都在 `src/chat/`，ACP 启动与连接封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，再向上提供 `AgentClient`、各会话的独立任务、权限队列和 transcript。它不依赖 GPUI，协议与进程管理直接由 SDK 提供。`AgentClient` 负责连接、会话创建、打开和查询；每个活跃会话是一个由 `ActiveSession` 驱动的任务，`Agent` 是上层可克隆句柄，负责 turn、快照、会话配置和权限决策。类型直接使用 SDK 的 `v1::schema`。provider 与凭据由 Goose 管理。权限出现在拥有它的 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为带 revision 的 `AgentUpdate`（`agent.watch()`），同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
+会话运行时都在 `src/chat/`，ACP 连接与查询封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，向上提供 `AcpConnection`——可重连的连接服务，以及创建会话、打开/加载会话、恢复会话和列出会话的方法。协议与进程管理直接由 SDK 提供，Wings 不再维护独立 agent crate 或自建运行时层。
 
-对于支持图像的后端和模型，提交里可以包含 `ContentBlock` 附件。`client.capabilities().await` 只初始化 ACP，不创建会话也不发送 prompt。能力也可以从 `agent.snapshot().capabilities()` 读取，并在连接结束时清空。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
+`Chat` 直接持有 `AcpConnection`、当前会话状态、transcript、活动 turn、模型配置与权限队列。每个活跃会话有一个独立 runner，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。runner 通过事件/命令通道与窗口侧交互；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
+
+丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复，优先 `session/resume`（保留后端上下文、不重传历史），后端不支持时回退 `session/load` 并回放历史。重新加载会恢复会话保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
+
+`AcpConnection::list_sessions()` 发送标准 `ListSessionsRequest` 并返回 `ListSessionsResponse`；`cwd` 过滤、首页 cursor 与翻页条件都由调用方原样携带。ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
+
+模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的会话恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求保留用于恢复草稿。
+
+对于支持图像的后端和模型，提交里可以包含 `ContentBlock` 附件。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
+
+transcript 是共享的，不是整段复制的：`Chat` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`；同一条 ACP 消息的后续 chunk 按 ID 合并，没有 ID 时沿用角色相邻消息的回退规则。
 
 会启动真实 agent 的测试和应用的测试一样被忽略；用 `GOOSE_PATH_ROOT`（以及模型路径所需的 `GOOSE_PROVIDER`/`GOOSE_MODEL`）运行 `cargo test -- --ignored --nocapture`，如上所述。
-
-## 拆分带来了什么变化
-
-agent crate 把过去混在一起的三件事分开：
-
-- **释放（release）**——没有 `Agent` 句柄残留时，运行时释放该会话的状态、挂起请求和权限弹窗，并在后端支持时尽力关闭会话。
-- **关闭（close）**——`agent.close().await` 要求 agent 空闲；成功后该 `Agent` 进入 `Closed`，不能再用于提示，本地状态释放且后端收到 `session/close`（若支持）。
-- **删除（delete）**——移除已存历史。这里永远不做；那是 Goose 的文件。
-
-一个已存会话最多只有一个 agent：`client.open()` 调用两次返回同一个，且只为它跑一次 `session/load`。丢失连接的 agent 先进入 `Disconnected`；恢复时优先使用 `session/resume`（保留后端上下文、不重传历史），后端不支持或会话不可恢复时回退到 `session/load`。重新加载会恢复会话保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。
-
-用 `client.list_sessions(request)` 直接发送 `schema::ListSessionsRequest` 并拿回 `schema::ListSessionsResponse`；`cwd` 过滤、首页 cursor 与翻页条件都由调用方原样携带。
-
-ACP 启动有 15 秒上限，包含初始化。连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
-
-模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的 agent 恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求留在快照里，即便经历 `Resync` 之后也能用来恢复草稿。
-
-用 `agent.submit(submission).await?` 直接等待并返回该轮的 `TurnResult`，不需要再读 transcript 猜测归属。`TurnResult` 包含本轮的 `id`、`outcome` 与在结算时固定下来的 `messages`。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。取消用 `agent.cancel().await?`。
-
-transcript 是共享的，不是整段复制的：`AgentUpdate::messages()` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`；同一条 ACP 消息的后续 chunk 按 ID 合并，没有 ID 时沿用角色相邻消息的回退规则。

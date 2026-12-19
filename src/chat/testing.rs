@@ -1,9 +1,5 @@
 #![allow(dead_code)]
-use crate::acp::{Connection, PendingPermission};
-use crate::chat::client::{AgentClient, Connect};
-use crate::chat::options::AgentOptions;
-use crate::chat::session::{Agent, AgentStatus};
-use crate::chat::update::AgentUpdate;
+use crate::acp::{AcpConnection, Connect, Connection, PendingPermission};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
@@ -133,7 +129,7 @@ type Server =
     Arc<Mutex<Option<agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>>>>;
 
 pub struct TestClient {
-    client: AgentClient,
+    client: AcpConnection,
     calls: async_channel::Receiver<Command>,
     answers: Arc<Mutex<Answers>>,
     fake: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -141,7 +137,6 @@ pub struct TestClient {
     sessions: Arc<Mutex<HashSet<SessionId>>>,
     close_error: Arc<Mutex<Option<String>>>,
     runtime: Option<Runtime>,
-    next_id: Mutex<u64>,
 }
 
 impl TestClient {
@@ -221,7 +216,7 @@ impl TestClient {
         };
 
         Self {
-            client: AgentClient::from_parts(handle, connect),
+            client: AcpConnection::from_parts(handle, connect),
             calls: call_rx,
             answers,
             fake,
@@ -229,59 +224,15 @@ impl TestClient {
             sessions,
             close_error,
             runtime,
-            next_id: Mutex::new(0),
         }
     }
 
-    pub fn client(&self) -> &AgentClient {
+    pub fn client(&self) -> &AcpConnection {
         &self.client
     }
 
     pub fn fail_next_close(&self, message: &str) {
         *self.close_error.lock().expect("close error") = Some(message.to_owned());
-    }
-
-    pub async fn create(&self) -> Agent {
-        self.create_with(AgentOptions::default()).await
-    }
-
-    pub fn create_blocking(&self) -> Agent {
-        self.block_on(self.create())
-    }
-
-    pub async fn create_with(&self, options: impl Into<AgentOptions>) -> Agent {
-        let client = self.client.clone();
-        let options = options.into();
-        let task = tokio::spawn(async move { client.create_with(options).await });
-        match self.next().await {
-            Command::New { .. } => {}
-            other => panic!("expected a create request, got {other:?}"),
-        }
-        let id = self.next_session_id();
-        self.feed(BackendEvent::Session(SessionEvent::Created {
-            id: id.clone(),
-            options: Vec::new(),
-        }))
-        .await;
-        task.await.unwrap().expect("an agent")
-    }
-
-    pub async fn open_session(&self, id: &str) -> Agent {
-        self.open_session_with(id, Vec::new()).await
-    }
-
-    pub async fn open_session_with(&self, id: &str, options: Vec<SessionConfigOption>) -> Agent {
-        let client = self.client.clone();
-        let id = SessionId::new(id.to_owned());
-        let open_id = id.clone();
-        let task = tokio::spawn(async move { client.open(open_id).await });
-        match self.next().await {
-            Command::Load { session, .. } if session == id => {}
-            other => panic!("expected a load request, got {other:?}"),
-        }
-        self.feed(BackendEvent::Session(SessionEvent::Loaded { id, options }))
-            .await;
-        task.await.unwrap().expect("an agent")
     }
 
     pub async fn feed(&self, event: BackendEvent) {
@@ -418,69 +369,11 @@ impl TestClient {
         }
     }
 
-    pub async fn wait(&self, agent: &Agent, reached: impl Fn(&AgentUpdate) -> bool) {
-        let mut watch = agent.watch();
-        for _ in 0..500 {
-            if reached(&watch.borrow_and_update()) {
-                return;
-            }
-            if tokio::time::timeout(Duration::from_millis(20), watch.changed())
-                .await
-                .is_err()
-            {
-                continue;
-            }
-        }
-        panic!(
-            "the agent did not reach the expected state: {:?}",
-            agent.current()
-        );
-    }
-
-    pub async fn wait_status(&self, agent: &Agent, status: AgentStatus) {
-        self.wait(agent, |update| update.agent.status() == status)
-            .await;
-    }
-
-    pub fn wait_blocking(&self, agent: &Agent, reached: impl Fn(&AgentUpdate) -> bool) {
-        self.block_on(self.wait(agent, reached));
-    }
-
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         let Some(runtime) = &self.runtime else {
             panic!("this test client shares the test's runtime; use the async form");
         };
         runtime.block_on(future)
-    }
-
-    pub fn record(&self, agent: &Agent) -> Arc<Mutex<Vec<Arc<AgentUpdate>>>> {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        let mut updates = agent.watch();
-        let task = async move {
-            loop {
-                if updates.changed().await.is_err() {
-                    return;
-                }
-                let update = updates.borrow_and_update().clone();
-                sink.lock().expect("updates").push(update);
-            }
-        };
-        match &self.runtime {
-            Some(runtime) => {
-                runtime.spawn(task);
-            }
-            None => {
-                tokio::spawn(task);
-            }
-        }
-        seen
-    }
-
-    fn next_session_id(&self) -> SessionId {
-        let mut id = self.next_id.lock().expect("session id");
-        *id += 1;
-        SessionId::new(format!("session-{}", *id))
     }
 }
 
@@ -527,6 +420,7 @@ async fn serve(
 
     let new_sessions = sessions.clone();
     let load_sessions = sessions.clone();
+    let resume_sessions = sessions.clone();
     let close_sessions = sessions.clone();
 
     AgentRole
@@ -598,16 +492,21 @@ async fn serve(
         .on_receive_request(
             async move |request: ResumeSessionRequest, responder, cx| {
                 let reply = slot(&resume_answers, Kind::Resume);
+                let session_id = request.session_id.clone();
                 let _ = resume_calls.try_send(Command::Resume {
                     session: request.session_id,
                     working_dir: request.cwd,
                     mcp_servers: request.mcp_servers,
                 });
+                let sessions = resume_sessions.clone();
                 cx.spawn(async move {
                     match reply.await {
-                        Ok(Reply::Loaded { options }) => responder
-                            .respond(ResumeSessionResponse::new().config_options(options))
-                            .map_err(Error::into_internal_error),
+                        Ok(Reply::Loaded { options }) => {
+                            sessions.lock().expect("sessions").insert(session_id);
+                            responder
+                                .respond(ResumeSessionResponse::new().config_options(options))
+                                .map_err(Error::into_internal_error)
+                        }
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))
                         }

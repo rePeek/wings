@@ -25,7 +25,6 @@ impl PendingPermission {
         self.id
     }
 
-    #[cfg(test)]
     pub(crate) fn session(&self) -> &SessionId {
         &self.request.session_id
     }
@@ -265,6 +264,419 @@ fn finished(result: Result<Result<(), Error>, tokio::task::JoinError>) -> String
         Ok(Ok(())) => "the agent stopped before the connection was ready".to_owned(),
         Ok(Err(error)) => error.to_string(),
         Err(error) => error.to_string(),
+    }
+}
+
+pub(crate) type Connect = Arc<
+    dyn Fn() -> agent_client_protocol::BoxFuture<'static, Result<Connection, String>> + Send + Sync,
+>;
+
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    pub goose_root: Option<std::path::PathBuf>,
+    pub working_dir: Option<std::path::PathBuf>,
+}
+
+pub(crate) enum DispatchItem {
+    Update(SessionUpdate),
+    Permission(PendingPermission),
+}
+
+pub(crate) async fn dispatch_items(
+    dispatch: agent_client_protocol::v1::Dispatch,
+) -> Result<Vec<DispatchItem>, Error> {
+    use agent_client_protocol::util::MatchDispatch;
+    let mut items = Vec::new();
+    let mut permission = None;
+    MatchDispatch::new(dispatch.into_raw())
+        .if_notification(async |notification: SessionNotification| {
+            items.push(DispatchItem::Update(notification.update));
+            Ok::<_, Error>(())
+        })
+        .await
+        .if_request(
+            async |request: RequestPermissionRequest,
+                   responder: Responder<RequestPermissionResponse>| {
+                permission = Some((request, responder));
+                Ok::<_, Error>(())
+            },
+        )
+        .await
+        .otherwise_ignore()?;
+    if let Some((request, responder)) = permission {
+        items.push(DispatchItem::Permission(PendingPermission::new(
+            request, responder,
+        )));
+    }
+    Ok(items)
+}
+
+pub(crate) struct SessionStart {
+    pub(crate) session: agent_client_protocol::v1::ActiveSession<'static, Agent>,
+    pub(crate) connection: Arc<Connection>,
+    pub(crate) config_options: Vec<SessionConfigOption>,
+    pub(crate) capabilities: Arc<AgentCapabilities>,
+}
+
+pub(crate) struct SessionReload {
+    pub(crate) session: agent_client_protocol::v1::ActiveSession<'static, Agent>,
+    pub(crate) connection: Arc<Connection>,
+    pub(crate) config_options: Vec<SessionConfigOption>,
+    pub(crate) capabilities: Arc<AgentCapabilities>,
+    pub(crate) resume: bool,
+    pub(crate) replay: Vec<DispatchItem>,
+}
+
+struct ManagerInner {
+    connect: Connect,
+    working_dir: std::path::PathBuf,
+    connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    runtime: tokio::runtime::Handle,
+    shut: async_channel::Sender<()>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for ManagerInner {
+    fn drop(&mut self) {
+        let _ = self.shut.try_send(());
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AcpConnection {
+    inner: Arc<ManagerInner>,
+}
+
+impl AcpConnection {
+    pub(crate) fn start_with(launch: Launch) -> Result<Self, crate::chat::AgentError> {
+        let working_dir = launch
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+        let goose_root = launch.goose_root.clone();
+        let connect: Connect = Arc::new(move || {
+            let goose_root = goose_root.clone();
+            Box::pin(async move { Connection::open(goose_root).await })
+        });
+        Self::start_connect(connect, working_dir)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_connect(connect: Connect) -> Result<Self, crate::chat::AgentError> {
+        Self::start_connect(
+            connect,
+            std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        )
+    }
+
+    fn start_connect(
+        connect: Connect,
+        working_dir: std::path::PathBuf,
+    ) -> Result<Self, crate::chat::AgentError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(crate::chat::AgentError::from_any)?;
+        let handle = runtime.handle().clone();
+        let (shut, shut_rx) = async_channel::bounded(1);
+        let inner = Arc::new(ManagerInner {
+            connect,
+            working_dir,
+            connection: tokio::sync::Mutex::new(None),
+            runtime: handle,
+            shut,
+            thread: std::sync::Mutex::new(None),
+        });
+        let thread = std::thread::Builder::new()
+            .name("wings".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    let _ = shut_rx.recv().await;
+                });
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            })
+            .map_err(crate::chat::AgentError::from_any)?;
+        *inner.thread.lock().expect("client thread") = Some(thread);
+        Ok(Self { inner })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(runtime: tokio::runtime::Handle, connect: Connect) -> Self {
+        let (shut, _) = async_channel::bounded(1);
+        Self {
+            inner: Arc::new(ManagerInner {
+                connect,
+                working_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                connection: tokio::sync::Mutex::new(None),
+                runtime,
+                shut,
+                thread: std::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    pub(crate) fn working_dir(&self) -> &std::path::Path {
+        &self.inner.working_dir
+    }
+
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.inner.runtime
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn connection(&self) -> Result<Arc<Connection>, crate::chat::AgentError> {
+        AcpConnection {
+            inner: self.inner.clone(),
+        }
+        .ensure_connection()
+        .await
+    }
+
+    async fn ensure_connection(&self) -> Result<Arc<Connection>, crate::chat::AgentError> {
+        let inner = self.inner.clone();
+        let runtime = inner.runtime.clone();
+        runtime
+            .spawn(async move {
+                let mut slot = inner.connection.lock().await;
+                if let Some(connection) = slot.as_ref()
+                    && connection.is_alive()
+                {
+                    return Ok(connection.clone());
+                }
+                let connection = Arc::new(
+                    (inner.connect)()
+                        .await
+                        .map_err(crate::chat::AgentError::new)?,
+                );
+                *slot = Some(connection.clone());
+                Ok(connection)
+            })
+            .await
+            .map_err(crate::chat::AgentError::from_any)?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn capabilities(
+        &self,
+    ) -> Result<Arc<AgentCapabilities>, crate::chat::AgentError> {
+        let connection = self.connection().await?;
+        Ok(connection.capabilities())
+    }
+
+    pub(crate) async fn create_session(
+        &self,
+        options: crate::chat::options::AgentOptions,
+    ) -> Result<SessionStart, crate::chat::AgentError> {
+        let inner = self.inner.clone();
+        let runtime = self.inner.runtime.clone();
+        runtime
+            .spawn(async move {
+                let manager = AcpConnection { inner };
+                let options = options.resolved(&manager.inner.working_dir);
+                let connection = manager.ensure_connection().await?;
+                let request = NewSessionRequest::new(
+                    options
+                        .working_dir
+                        .clone()
+                        .unwrap_or_else(|| manager.inner.working_dir.clone()),
+                )
+                .mcp_servers(options.mcp_servers.clone());
+                let setup = connection
+                    .to()
+                    .build_session_from(request)
+                    .block_task()
+                    .start_session()
+                    .await
+                    .map_err(crate::chat::AgentError::from_any)?;
+                Ok(SessionStart {
+                    session: setup.session,
+                    connection: connection.clone(),
+                    config_options: setup.response.config_options.unwrap_or_default(),
+                    capabilities: connection.capabilities(),
+                })
+            })
+            .await
+            .map_err(crate::chat::AgentError::from_any)?
+    }
+
+    pub(crate) async fn open_session(
+        &self,
+        session: SessionId,
+    ) -> Result<SessionReload, crate::chat::AgentError> {
+        let inner = self.inner.clone();
+        let runtime = self.inner.runtime.clone();
+        runtime
+            .spawn(async move {
+                let manager = AcpConnection { inner };
+                let connection = manager.ensure_connection().await?;
+                if !connection.supports_load() {
+                    return Err(crate::chat::AgentError::new(
+                        "the backend does not advertise session loading",
+                    ));
+                }
+                let setup = connection
+                    .to()
+                    .load_session(session.clone(), manager.inner.working_dir.clone())
+                    .block_task()
+                    .start_session()
+                    .await
+                    .map_err(crate::chat::AgentError::from_any)?;
+                let mut active = setup.session;
+                let replay = collect_replay(&mut active)
+                    .await
+                    .map_err(crate::chat::AgentError::from_any)?;
+                Ok(SessionReload {
+                    session: active,
+                    connection: connection.clone(),
+                    config_options: setup.response.config_options.unwrap_or_default(),
+                    capabilities: connection.capabilities(),
+                    resume: false,
+                    replay,
+                })
+            })
+            .await
+            .map_err(crate::chat::AgentError::from_any)?
+    }
+
+    pub(crate) async fn reload_session(
+        &self,
+        session: SessionId,
+        working_dir: std::path::PathBuf,
+        mcp_servers: Vec<McpServer>,
+    ) -> Result<SessionReload, crate::chat::AgentError> {
+        let inner = self.inner.clone();
+        let runtime = self.inner.runtime.clone();
+        runtime
+            .spawn(async move {
+                let manager = AcpConnection { inner };
+                let connection = manager.ensure_connection().await?;
+                let resume = connection.supports_resume();
+                if !resume && !connection.supports_load() {
+                    return Err(crate::chat::AgentError::new(
+                        "the backend does not advertise session loading",
+                    ));
+                }
+                let (mut active, config_options) = if resume {
+                    let setup = connection
+                        .to()
+                        .resume_session_from(
+                            ResumeSessionRequest::new(session, working_dir)
+                                .mcp_servers(mcp_servers),
+                        )
+                        .block_task()
+                        .start_session()
+                        .await
+                        .map_err(crate::chat::AgentError::from_any)?;
+                    (
+                        setup.session,
+                        setup.response.config_options.unwrap_or_default(),
+                    )
+                } else {
+                    let setup = connection
+                        .to()
+                        .load_session_from(
+                            LoadSessionRequest::new(session, working_dir).mcp_servers(mcp_servers),
+                        )
+                        .block_task()
+                        .start_session()
+                        .await
+                        .map_err(crate::chat::AgentError::from_any)?;
+                    (
+                        setup.session,
+                        setup.response.config_options.unwrap_or_default(),
+                    )
+                };
+                let replay = if resume {
+                    Vec::new()
+                } else {
+                    collect_replay(&mut active)
+                        .await
+                        .map_err(crate::chat::AgentError::from_any)?
+                };
+                Ok(SessionReload {
+                    session: active,
+                    connection: connection.clone(),
+                    config_options,
+                    capabilities: connection.capabilities(),
+                    resume,
+                    replay,
+                })
+            })
+            .await
+            .map_err(crate::chat::AgentError::from_any)?
+    }
+
+    pub(crate) async fn list_sessions(
+        &self,
+        request: ListSessionsRequest,
+    ) -> Result<ListSessionsResponse, crate::chat::AgentError> {
+        if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+            return Err(crate::chat::AgentError::new(
+                "the session listing directory must be absolute",
+            ));
+        }
+        let inner = self.inner.clone();
+        let runtime = self.inner.runtime.clone();
+        runtime
+            .spawn(async move {
+                let manager = AcpConnection { inner };
+                let connection = manager.ensure_connection().await?;
+                if !connection.supports_list() {
+                    return Err(crate::chat::AgentError::new(
+                        "the backend does not advertise session listing",
+                    ));
+                }
+                connection
+                    .to()
+                    .send_request(request)
+                    .block_task()
+                    .await
+                    .map_err(crate::chat::AgentError::from_any)
+            })
+            .await
+            .map_err(crate::chat::AgentError::from_any)?
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), crate::chat::AgentError> {
+        let inner = self.inner.clone();
+        let runtime = inner.runtime.clone();
+        let result = runtime
+            .spawn(async move {
+                let connection = inner.connection.lock().await.take();
+                if let Some(connection) = connection {
+                    connection.end().await;
+                }
+                Ok::<_, crate::chat::AgentError>(())
+            })
+            .await
+            .map_err(crate::chat::AgentError::from_any)?;
+        if result.is_ok() {
+            let _ = self.inner.shut.send(()).await;
+            if let Some(thread) = self.inner.thread.lock().expect("client thread").take() {
+                let _ = thread.join();
+            }
+        }
+        result
+    }
+}
+
+async fn collect_replay(
+    session: &mut agent_client_protocol::v1::ActiveSession<'static, Agent>,
+) -> Result<Vec<DispatchItem>, Error> {
+    use agent_client_protocol::v1::SessionMessage;
+    let mut items = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            message = session.read_update() => Some(message),
+            _ = tokio::task::yield_now() => None,
+        };
+        let Some(message) = next else {
+            return Ok(items);
+        };
+        if let SessionMessage::Message(dispatch) = message? {
+            items.extend(dispatch_items(dispatch).await?);
+        }
     }
 }
 

@@ -281,21 +281,6 @@ impl std::fmt::Debug for Transcript {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct TranscriptSnapshot {
-    messages: Arc<Vec<Arc<Message>>>,
-}
-
-impl TranscriptSnapshot {
-    pub(crate) fn new(messages: Arc<Vec<Arc<Message>>>) -> Self {
-        Self { messages }
-    }
-
-    pub fn messages(&self) -> Arc<Vec<Arc<Message>>> {
-        self.messages.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{MessageContent, Role, Transcript};

@@ -4,7 +4,7 @@ use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
 use crate::chat::Chat;
 use crate::chat::schema::{ListSessionsRequest, PermissionOptionId, SessionInfo};
-use crate::chat::{AgentClient, ModelConfig, PermissionId, PermissionView};
+use crate::chat::{AcpConnection, ModelConfig, PermissionId, PermissionView};
 use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
@@ -14,7 +14,7 @@ use gpui_kit::{component::WindowExt, *};
 /// The agent side is not built or routed here: the client is started once by the
 /// application and the screen only reads what it publishes.
 pub(crate) struct MainScreen {
-    client: AgentClient,
+    client: AcpConnection,
     config: Entity<Config>,
     chat: Entity<Chat>,
     chat_screen: Entity<ChatScreen>,
@@ -38,7 +38,7 @@ pub(crate) struct MainScreen {
 
 impl MainScreen {
     pub(crate) fn new(
-        client: AgentClient,
+        client: AcpConnection,
         quit: Subscription,
         config: Entity<Config>,
         model: ModelConfig,
@@ -79,11 +79,7 @@ impl MainScreen {
     /// Keeps the permission dialog showing the request that is actually active:
     /// a promoted request replaces the old dialog instead of reusing it.
     fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let permission = self
-            .chat
-            .read(cx)
-            .agent()
-            .and_then(|agent| agent.snapshot().permission().cloned());
+        let permission = self.chat.read(cx).permission();
         if permission.as_ref().map(|request| request.id) == self.permission_id {
             return;
         }
@@ -165,23 +161,12 @@ impl MainScreen {
             return;
         }
         self.permission_resolving = true;
-        let Some(agent) = self.chat.read(cx).agent() else {
+        let resolved = self.chat.update(cx, |chat, cx| {
+            chat.resolve_permission(request, selection, cx)
+        });
+        if !resolved {
             self.permission_resolving = false;
-            return;
-        };
-        cx.spawn(async move |screen, cx| {
-            let result = cx
-                .background_spawn(async move { agent.resolve_permission(request, selection).await })
-                .await;
-            if result.is_err() {
-                let _ = screen.update(cx, |screen, _| {
-                    if screen.permission_id == Some(request) {
-                        screen.permission_resolving = false;
-                    }
-                });
-            }
-        })
-        .detach();
+        }
     }
 
     /// Lists the sessions Goose has stored and shows them. The dialog opens right

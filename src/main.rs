@@ -1,13 +1,12 @@
 mod acp;
 mod chat;
 mod config;
-mod follow;
 mod keys;
 mod model;
 mod screen;
 mod theme;
 
-use self::chat::{AgentClient, Launch};
+use self::chat::{AcpConnection, Launch};
 use gpui_kit::*;
 
 fn main() {
@@ -21,7 +20,7 @@ fn main() {
         keys::bind_keys(cx);
         // The agent service belongs to the application, not to a window: it runs
         // on its own thread and stops when the application quits.
-        let client = AgentClient::start_with(Launch {
+        let client = AcpConnection::start_with(Launch {
             goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
             working_dir: std::env::current_dir().ok(),
         })

@@ -1,6 +1,6 @@
 # Wings 架构
 
-Wings 是一个 Rust 2024 的包、一个窗口：一个安静的 ACP 客户端，用来阅读和继续 agent 对话。外部的 Goose 进程负责 agent 循环、provider、工具、上下文和会话持久化；Wings 负责窗口、它的交互状态，以及对话的呈现方式。GPUI Kit 0.12 提供 UI，官方 ACP Rust SDK 5.9.0 提供协议。没有 Rig，没有 Bevy ECS，没有 Web 运行时，也没有自研的运行时层。
+Wings 是一个 Rust 2024 的包、一个窗口：一个安静的 ACP 客户端，用来阅读和继续 agent 对话。外部的 Goose 进程负责 agent 循环、provider、工具、上下文和会话持久化；Wings 负责窗口、它的交互状态，以及对话的呈现方式。GPUI Kit 0.12 提供 UI，官方 ACP Rust SDK 5.9.0 提供协议。没有自研的运行时层。
 
 ## 工作区
 
@@ -8,164 +8,83 @@ Wings 是一个 Rust 2024 的包、一个窗口：一个安静的 ACP 客户端�
 wings/
 ├── Cargo.toml            应用
 ├── src/acp.rs           ACP 启动、连接与初始化
-├── src/chat/           聊天业务、会话运行时、权限与 transcript
+├── src/chat/           聊天业务、会话运行、权限与 transcript
 └── src/                  窗口、聊天、设置
 ```
 
-`src/chat/` 是应用内部的 agent 模块，不依赖 GPUI、窗口或 Wings 的数据目录；协议与进程层直接用官方 `agent-client-protocol` SDK，不再维护独立 crate。
+`src/chat/` 是应用内部模块，协议与进程层直接用官方 `agent-client-protocol` SDK，不维护独立 crate。
 
 ## 分层
 
 | 层 | 拥有 | 不得拥有 |
 | --- | --- | --- |
-| `src/acp.rs`、`src/chat/` | ACP 连接、client、会话运行时、transcript、权限、模型值 | UI、窗口、应用的数据目录 |
-| `src/follow.rs` | 在窗口线程之外等待 agent 运行时 | agent 状态 |
+| `src/acp.rs` | ACP 连接、初始化、会话创建/加载/恢复/列表、权限请求转发 | UI、窗口、应用的数据目录 |
+| `src/chat/` | Chat 业务状态、会话 runner、transcript、权限队列、模型值 | 布局 |
 | `src/config.rs`、`keys.rs`、`theme.rs` | 设置、action、排版 | agent 或聊天逻辑 |
-| `src/chat/` | Chat 业务状态、显示哪个 agent、新会话的起始模型、草稿 | 布局 |
-| `src/screen/` | 绘制、用户输入 | 连接、agent 生命周期 |
+| `src/screen/` | 绘制、用户输入 | 连接、会话生命周期 |
 
-- `src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置，以及权限与初始化处理。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
-- `src/chat/client.rs`：`AgentClient`，应用只启动一次的服务。它拥有一个后台线程、一个 Tokio 运行时、一条可重连的共享 `Connection` 和各会话记录。启动时不连接后端；第一次创建或打开会话时才打开连接，断开后下一次操作重新打开。每个活跃会话是一个独立任务，独占 SDK 的 `ActiveSession`，从同一条连接读取会话消息并处理该会话的命令。
-- `src/chat/session.rs`：`Agent`，一个绑定固定 `SessionId` 的可克隆句柄，以及由会话任务拥有的 `SessionState` / `SessionEntry`。会话创建成功后才返回 `Agent`；每个会话最多一个 agent，状态从 `Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected` 到 `Closed`。`submit()` 在内部确定本轮消息起点并在结算时返回 `TurnResult`。调用方读 `snapshot()` / `current()`，或跟随 `watch()`。
+- `src/acp.rs`：`AcpConnection` 是应用只启动一次的服务，拥有后台线程、Tokio 运行时和可重连的连接槽。启动时不连接后端；第一次需要创建、打开、恢复或列出会话时才建立连接并拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 包装 SDK 的 `ConnectionTo<Agent>` 与能力；`create_session()`、`open_session()`、`reload_session()`、`list_sessions()`、`shutdown()` 都直接走 SDK。`reload_session()` 优先 `session/resume`，后端不支持或无法恢复时回退 `session/load`；加载重放的通知通过 `collect_replay()` 取出。权限请求由 `dispatch_items()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
+- `src/chat/runner.rs`：每个活跃会话一个 runner。它独占 SDK 的 `ActiveSession`，在 `read_update()`、命令通道和连接终止之间选择，处理 prompt、`session/set_config_option`、取消与权限请求，再通过事件通道把更新、权限、prompt/config/cancel 结果和断线报告给 `Chat`。runner 不持有 UI 状态。
+- `src/chat/mod.rs`：`Chat`，聊天的业务对象。它直接持有一个 `AcpConnection`、当前会话 id、`AgentStatus`、transcript、活动 turn、待应用模型配置和权限队列；它按需创建/打开/恢复会话并安装 runner。`send()` 返回提交是否被接受，屏幕据此清空草稿；未投递成功的输入通过 `ChatEvent::RestoreDraft` 回来。`Chat` 仍不依赖 GPUI 绘制，只持有 GPUI 实体上下文来发任务与事件。
+- `src/chat/session.rs`：会话状态转换辅助函数与 `AgentStatus`：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。状态转换返回至多一个 `Request`、transcript 增量、状态变化和可选的草稿恢复，由 `Chat` 统一应用。
 - `src/chat/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
-- `src/chat/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；运行时组装时输入在前。
-- `src/chat/transcript.rs`：transcript，以及它对外公开的类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc<Vec<Arc<Message>>>` 交出，所以流式更新只复制外层引用表，正在变化的单条消息才需要写时复制，不会复制整段历史。它本身保持私有：调用方读消息，永远不碰写入端。
-- `src/chat/permission.rs`：单个会话的审批队列，由该会话任务独占持有。每个会话同一时刻只有一个活动请求，快照直接发布 ACP 原始 `RequestPermissionRequest`。
-- `src/model.rs`：从 Wings 的数据目录读 `model.json`，转成 crate 的 `ModelConfig`；文件不存在表示让 Goose 决定。
-- `src/follow.rs`：在后台任务里等待 agent 运行时的通道，因为 GPUI 要求唤醒发生在窗口线程上。
-- `src/config.rs`：Wings 自己的设置，只有外观。文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），文件读不出来时回落到默认值，而不是启动失败。
+- `src/chat/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；组装时输入在前。
+- `src/chat/transcript.rs`：transcript 与对外公开类型 `Message`。`Transcript` 把流式 chunk 合并成内容块组成的消息，以 `Arc<Vec<Arc<Message>>>` 交出；消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`，同一 ACP 消息的后续 chunk 按 ID 合并。写入端保持私有。
+- `src/chat/permission.rs`：按会话隔离的权限队列。同一时刻只有一个活动请求；每个请求带所属 session 与 `PermissionId`，过期的弹窗无法答复替换它的请求。取消 turn 丢弃该会话待处理请求；连接丢失全部丢弃。
+- `src/model.rs`：从 Wings 的数据目录读 `model.json`，转成 `ModelConfig`；文件不存在表示让 Goose 决定。
+- `src/config.rs`：Wings 自己的设置，只有外观。文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），读不出来时回落到默认值，而不是启动失败。
 - `src/keys.rs`、`src/theme.rs`：action 的定义与绑定；初始排版和浅色/深色切换。
-- `src/chat/mod.rs`：`Chat`，聊天的业务对象。它持有一个 `Agent`、该 agent 快照的一份副本和新会话的起始模型。`send()` 返回提交是否被接受，屏幕据此清空草稿。它不拥有 transcript，也不拥有会话生命周期。
 - `src/screen/`：`main.rs`（`MainScreen`：窗口与浮层）、`chat.rs`（`ChatScreen`：虚拟化 transcript 加输入区）、`message.rs`（`MessageView`，逐块折叠）、`permission.rs`、`picker.rs`（`SessionPicker`：分页的已存会话与 New session），以及 `settings/`（`SettingsScreen`，含 Models 与 Appearance 页）。
 
-`screen` 不说 ACP，`src/chat/` 是应用内部模块，不依赖 GPUI；`chat` 持有可选的 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，在应用退出时停掉运行时。
+`screen` 不说 ACP，`src/chat/` 不直接绘制 GPUI 组件。`MainScreen` 决定哪些浮层打开，不涉及协议；`AcpConnection` 由 `main` 创建一次，在应用退出时关闭运行时。
 
-`src/chat/` 内部按 ACP 连接、client、独立会话任务、会话状态、transcript、权限和模型值拆分。
+## 会话流程
 
-## 使用 agent
+第一次发送消息时才通过 `session/new` 创建会话，随后按后端报告的配置项依次应用 `provider`、`model`、`thinking_effort`，第一步 prompt 等到模型配置事务结束后才发出。一步算作已应用，是当 agent *报告*了它，而不是当请求被接受；无法应用的模型会被报告，prompt 退回草稿，之后的 prompt 被拒绝。被恢复的会话保留 Goose 保存的配置；断线后的会话重新加载或恢复时重新应用它创建时的模型要求。
 
-这一节完全不涉及 GPUI。最短的用法只需要三个对象：`AgentClient`、`Agent`、`TurnResult`：
+空白聊天不创建会话。连接断开后保留 `session_id` 与 transcript：下一条 prompt 触发 `reload_session()`，优先 `session/resume`（保留后端上下文、不重传历史），否则 `session/load` 并回放历史。加载失败会把输入退回草稿；`Ctrl+N` 开启全新的空白会话。已经投递出去的 prompt 在断线时不重试，因为 Goose 可能已经执行了该轮的一部分。
 
-```rust
-let client = AgentClient::start_with(Launch::default())?;
-let agent = client.create_with(AgentOptions::default()).await?; // 跟随后端自己的配置
+`Chat` 通过 `Transition` 应用状态变化：先发出 transcript 增量与草稿恢复事件，再发出至多一个会话请求（prompt、配置、取消或加载），最后通知屏幕重绘。runner 事件带着 `runner_generation` / `session_epoch` 校验，旧连接或旧加载的迟到结果会被丢弃。
 
-let result = agent.submit("hello").await?;
-client.shutdown().await?;
-```
+## 权限
 
-`TurnResult` 带有本轮的 `id`、`outcome` 和 `messages`，其中 `messages` 在结算时按本轮固定切片。
-需要指定模型、独立工作目录或 MCP 时用 `client.create_with(options)`，`options` 可以是
-`AgentOptions`（也可直接传 `ModelConfig`，它会转成 `AgentOptions`）；
-`submit` 接受 `&str`、`String` 或 `Submission`。`create()` 等便捷方法只在测试中保留。
+权限由 runner 通过 `dispatch_items()` 接收并按会话校验：session 不匹配的请求立刻取消。`PendingPermission` 保存原始 `RequestPermissionRequest` 与 responder；用户选择通过 `Chat::resolve_permission()` 答复。弹窗显示当前队列的首个请求，关闭弹窗或取消 turn 会取消尚未答复的请求。Cancel 只丢弃该会话的权限请求；连接丢失清空全部权限与能力。
 
-原独立示例已随 `wings-agent` crate 一起移除；这些 API 现在位于应用的 `src/chat/` 模块内，仍可脱离 UI 用于同一进程中的集成测试。
-
-两个 agent 可以在一条连接上跑在不同的 provider 和模型上，各有自己的会话和上下文。provider、凭据和全局默认模型都归 Goose：Wings 不读取也不修改它们，只在 `ModelConfig` 非空时把要求交给标准的会话配置项。
-
-### 一个会话，一个 agent
-
-`client.open("session")` 是显示已存会话的唯一途径，对同一个会话请求两次返回同一个 agent：每个会话最多一个 agent，且最多只有一个 `session/load` 在飞。第二个调用方加入已经在跑的那次加载，而不是另起一个。
-
-丢失连接的 agent 会先回到 `Loading`，而不是直接去 `session/load`，所以不会有人在会话重新加载期间看到一个空闲的 agent，prompt 也会等会话就绪，而不是被拒绝。
-
-### 模型是一次事务
-
-新会话就是标准的 `session/new`（只有工作目录），随后通过后端报告的配置项依次选择 `provider`、`model`、`thinking_effort`，之后第一条 prompt 才发出。一步算作已应用，是当 agent *报告*了它，而不是当请求被接受：每次 `set_config_option` 之后，都要把报告出来的配置项与要求的值核对。无法应用的模型会被报告，prompt 被退回；之后的 prompt 会被拒绝，而不是跑在一个没人要求的模型上。agent 不提供的思考强度会被跳过并报告，不算致命错误。
-
-断线的 agent 恢复会话时会重跑同一套事务；而被恢复的*已存*会话完全不套用模型：它跑在 Goose 保存的配置上。调用方在输入区做的选择从此成为该 agent 要求的状态，因此同样要经过核对。
-
-### 调用方读到什么
-
-一次状态变化只发布一个 `AgentUpdate`，它同时带着最新的完整状态和这次发生了什么：
-
-```rust
-pub struct AgentUpdate {
-    pub revision: u64,
-    pub agent: Arc<AgentSnapshot>,
-    pub transcript: Arc<TranscriptSnapshot>,
-    pub changes: AgentChanges,   // state_changed + transcript 变更列表
-}
-```
-
-`snapshot()` 只读 Agent 状态，`transcript()` 只读对话，`current()` 一次拿到完整的
-两者，`watch()` 持续监听。状态没变时 `agent` 复用上一次的 `Arc`，对话没变时
-`transcript` 同理，所以一次流式 chunk 不会重建运行状态。
-
-`watch` 只保留最新值，不保留历史版本：读取方记录 `last_revision`，`follows()`
-为真时应用 `changes`，否则直接用 `transcript` 重建。`changes` 是增量渲染提示，不是
-必达的事件日志。
-
-`rejection()` 与 `rejections()` 支持草稿恢复；`TurnResult` 描述最近一次结算的结果。
-
-`submit()` 返回 `TurnResult`；它在结算时已经固定本轮的 `id`、`outcome` 与 `messages`，不依赖快照，也不依赖更新流。忙碌时再次提交会被拒绝；历史加载或后续提交不会改变已返回的切片。
-
-### 释放、关闭、删除
-
-这三件事分开处理。**释放（release）** 发生在没有任何 `Agent` 句柄让会话存活时。运行时释放它、丢弃它的权限弹窗、忘掉它的会话绑定，并在后端支持时尽力发送 `session/close`。**关闭（close）** 即 `Agent::close()`，要求 agent 空闲；它释放本地状态并把句柄置为 `Closed`（不可重用），后端支持时发送 `session/close`。**删除（delete）** 移除已存历史，那是 Goose 的文件，不是我们的——crate 永远不做。
-
-运行时活到 `shutdown()` 或最后一个 `AgentClient` 被丢弃。ACP 初始化有上限；关闭时会结束会话任务、结算剩余的 turn、清空权限并停止连接。在缺少执行超时的前提下，只要传输仍然响应、而 prompt 没有终态响应，就仍需要后端确认的取消、断开或关闭才能了结。
 ## GPUI 之上
 
-应用把两边桥接起来，而不让任何一边渗进另一边：
+`ChatScreen` 观察 `Chat`：`ChatEvent::Transcript` 只更新变化的那一条消息（追加构建视图，更新重绘并重新测量），`Reset` 让屏幕整体重建；`ChatEvent::RestoreDraft` 把未投递的文本放回输入框，并保留等待期间新输入的草稿。`MainScreen` 显示当前权限视图并应用屏幕级效果（权限、设置、会话选择器）。
 
-- `main` 在任何一帧绘制之前创建窗口要用的那个 agent，并交给 `MainScreen`；没有任何屏幕阻塞绘制线程。权限答复是异步进行的；快照变化时弹窗关闭。
-- `src/follow.rs` 在 `cx.background_spawn` 里等待运行时的通道，因为 GPUI 要求窗口任务的唤醒发生在窗口线程上。
-- `Chat` 只订阅一个 `AgentUpdate` 流，并保留最新的那份更新：状态、对话、变更提示在同一次 GPUI 更新里替换完毕。`ChatScreen` 只碰发生变化的那一条消息：追加的消息构建一个视图，更新的消息重绘并重新测量自己。`revision` 不连续时 `Chat` 发一次 `Reset`，让屏幕整体重建。没有东西按帧复制 transcript——交出的就是 agent 发布的那个 `Arc`。
+窗口只有一个阅读器。用户 turn 得到一个浅色表面；agent 的回答按文档排版。推理和工具调用默认折叠，直到被打开。正文居中在可读的行宽（820 px，`READING_WIDTH`），同时容器仍填满窗口。
 
-## 界面
+输入区是一个表面、一个动作位：空闲时发送，生成时停止，并在 agent 确认 turn 结束之前显示 `Stopping…` 且该位置禁用。输入框上方是 agent 报告的会话选项——模型、思考强度，以及其他任何东西——每项一个控件，agent 不提供时就不显示。选择永远不会被乐观地应用：agent 的响应或更新通知会替换列表。这些选项来自 `session/new`、`session/load`/`session/resume` 的响应以及之后的更新。
 
-窗口只有一个阅读器，没有别的：没有菜单栏、标题栏装饰、状态栏、页脚或常驻导航。用户 turn 得到一个浅色表面；agent 的回答按文档排版。推理和工具调用默认折叠，直到被打开。正文居中在可读的行宽（820 px，`READING_WIDTH`），同时容器仍填满窗口，以便未来的视图使用整个宽度。
+有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器通过 `AcpConnection::list_sessions()` 分页取会话，按标题或 id 过滤，并在后端给出 cursor 时提供 Load more。分页失败显示在选择器里并保留 cursor，可以重试。
 
-输入区是一个表面、一个动作位：空闲时发送，生成时停止，并在 agent 确认 turn 结束之前显示 `Stopping…` 且该位置禁用。
-
-输入框上方是 agent 报告的会话选项——模型、思考强度，以及其他任何东西——每项一个控件，agent 不提供时就不显示。选择永远不会被乐观地应用：agent 的回答或它的更新通知会替换列表。这些选项来自 `session/new`、`session/load` 的响应以及之后的更新，所以会话不会在 agent 开口之前一片空白。过渡状态显示在旁边——turn 运行时是 `Generating…`，失败则是输入框上方的一行短文字，而不是全局横幅。一旦读者向上滚动，尾部跟随立即暂停，所以流式输出不会把正在读的段落拽走；回到底部则恢复跟随。
-
-有三个浮层：权限弹窗、设置和会话选择器。它们全部构建在框架的对话框层上，因此会捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。选择器通过 `client.list_sessions(ListSessionsRequest)` 逐页取会话，按标题或 id 过滤，并在后端给出 cursor 时提供 Load more。
-
-按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。agent 忙碌时选择会话会被拒绝并说明原因，不会打断正在运行的 turn。
+按键：`Ctrl+N` 新会话，`Ctrl+P` 会话选择器，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。在选择器里，`Up`/`Down` 移动高亮，`Enter` 打开会话，搜索框只隔一个 `Tab`。agent 忙碌时选择会话会被拒绝并说明原因。
 
 启动排版在启动时应用一次：正文 16px，界面文字与代码 14px，圆角 8px，跟随系统的浅色/深色模式。外观设置可以改模式和正文字号，并被记住供下次运行使用。
 
-## 状态
+## 状态与取消
 
-`AgentStatus` 是单个 agent 的连接/turn 状态：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。每个 `Agent` 创建成功即拥有会话，默认处于 `Idle`；`Closed` 是终态。
+`AgentStatus` 描述当前会话的连接/turn 状态：`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`、`Closed`。取消是一种状态，不是一条通知：`Cancelling` 挡住第二次 Cancel 和第二个 prompt，只有 agent 确认该 turn 结束之后才回到 `Idle`。取消失败会报告错误并把会话当作已断开，而不是假定它停了。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
 
-取消是一种状态，不是一条通知：`Cancelling` 会挡住第二次 Cancel 和第二个 prompt，只有当 agent 用 `Finished` 确认该 turn 之后，agent 才回到 `Idle`。取消失败会报告错误并把 agent 当作已断开，而不是假定它停了。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
-
-屏幕只持有自己的 UI 状态（草稿、滚动、折叠），并通过它们观察的句柄行事：`ChatScreen` 观察 `Chat`，`MainScreen` 显示当前 agent 的权限视图。`Chat` 持有 `Agent` 和它快照的副本；`MainScreen` 决定打开哪个浮层，并应用 chat 报告的草稿效果。agent 运行时和窗口是两个线程，中间是通道，从不共享状态。
-
-prompt 有自己的生命周期。agent 保存它已接受但尚未投递的 prompt，在会话和模型就绪时投递它。创建、加载或配置失败会把 prompt 放回快照的 `rejection()`，于是调用方恢复文本，而不是把它发到别处。连接断开时已经投递出去的 prompt 不会重试：agent 把结果标记为未知，因为 Goose 可能已经执行了该轮的一部分。
-
-模型是在第一条 prompt 之前应用的一次事务。`ModelConfig` 的非空字段全部通过标准的 `session/set_config_option` 应用（provider、model、thinking_effort 各一项）；三个字段都为空时一步都不做，直接按后端的默认配置发 prompt。每个配置步骤都必须在下一个步骤和 prompt 之前结算——并且被*报告为已应用*。无法应用的模型会被报告，之后的 prompt 会被拒绝，所以不会有东西跑在没人要求的模型上；agent 不提供的思考强度会被跳过并报告。被恢复的会话保留 Goose 随它保存的模型和目录；丢失连接的 agent 会重新应用它创建时的模型，而已存会话会在列表为它报告的目录里恢复，而不是应用恰好所处的那个目录。
-
-断开连接会保留会话 id：下一条 prompt 会重新加载那个会话，而不是另起一个，因为 agent 可能已经执行了丢失那轮的一部分。如果加载失败，prompt 会退回，而 `Ctrl+N` 用于刻意开启一个全新的 agent。
-
-权限住在按会话隔离的内部队列里。会话正在加载或没有归属时收到的请求会被取消。每个会话的活动请求通过 `AgentSnapshot::permission()` 暴露为 ACP 原始 `RequestPermissionRequest`，通过 `Agent::resolve_permission()` 答复。会话和 `PermissionId` 都必须匹配，所以过期的弹窗无法答复替换它的那个请求。取消一个 turn 只丢弃该会话的请求；连接丢失则全部丢弃。
+屏幕只持有自己的 UI 状态（草稿、滚动、折叠），并观察 `Chat`。会话运行在后台 Tokio 运行时，窗口通过事件通道和 `cx.background_spawn` 接收结果；GPUI 任务只做唤醒与状态应用，从不阻塞窗口线程。
 
 ## 传输与生命周期
 
-Wings 启动时只创建客户端和空白聊天，不连接后端，也不拉起 `goose acp`；第一次发送消息创建会话时，运行时才建立连接并拉起 `goose acp`；之后连接断开时，下一次需要后端的操作会重新建立连接。启动、管道、stderr 捕获和退出清理都归 SDK，所以 Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。
+ACP 启动与初始化有 15 秒上限；关闭时要求 agent 取消正在运行的 turn、停止连接，并最多等 SDK 任务两秒，超时则 abort，避免残留任务挂住窗口。子进程随连接一起清理。连接失败或协议失败只影响当前操作或当前会话，下次需要时重新连接；会话列表查询失败不会改变会话状态。
 
-分页失败显示在选择器里并保留 cursor，可以重试：历史查询失败说明不了连接的状态。
+Wings 没有自己的传输层、进程管理器或凭据；没有服务器、端口或密钥。Goose 自己的配置目录用于 provider 与默认模型，Wings 只通过标准 ACP 消费会话级配置。
 
-一个后台线程跑一个 Tokio 运行时、连接和 actor。窗口通过一个命令通道与它对话并读取快照与事件；actor 通过 SDK 的 `ConnectionTo<Agent>` 与 agent 对话。请求是 spawn 出去的，从不在 actor 里 await，所以 turn 运行期间权限弹窗、取消或第二个 agent 都能继续被服务。每个结果回来时都带着它所属的 agent 或会话；协议的 request id 留在连接内部。
+## 运行验证
 
-SDK 的处理函数里什么都不等。权限处理函数转发请求然后返回，对人的等待发生在它自己的任务上——一个会等待的处理函数会挡住它后面所有消息。同样的规则也解释了为什么 prompt 是作为请求 spawn 出去，而不是在 actor 上 await。
-
-失败的请求（被拒绝的加载、不支持的能力、agent 无法满足的 `session/new`）会报告给发起它的 agent，并保持连接存活；只有传输失败才终结连接，此时运行时会标记所有 agent 为断开、把从未发出的 prompt 退回，并在下次有需要时打开新连接。
-
-退出时要求 agent 取消正在运行的 turn、停掉连接，并把运行时关闭压在两秒，这样残留任务无法挂住窗口；子进程随连接清理。
-
-`AgentClient` 由 `main` 在任何窗口之前创建一次，并在应用退出的观察者里停掉运行时。
+`just fmt-check`、`just check`、`just lint`、`just test` 从不启动真实 agent，也从不调用模型。测试通过本地 fake ACP peer（`src/chat/testing.rs`）走真实 SDK 连接与 `ActiveSession` 路由，覆盖会话创建/加载/恢复、分页、模型配置事务、权限队列、断线重连、草稿恢复与流式更新。会启动真实 `goose acp` 的测试默认被忽略，见 [agent.md](agent.md)。
 
 ## 刻意缺失的东西
 
-工作区管理、对话树、分支、agent 池、多个并发 turn、PTY/SSH、PDF/Markdown/性能视图、插件系统、命令面板、JSON 布局、自定义运行时，以及可配置的快捷键。每一项都要等单视图体验稳定。删除已存会话也刻意不在这里：crate 负责释放和关闭，历史是 Goose 的，由它移除。
+工作区管理、对话树、分支、agent 池、多个并发 turn、PTY/SSH、PDF/Markdown/性能视图、插件系统、命令面板、JSON 布局、自定义运行时，以及可配置的快捷键。删除已存会话也刻意不在这里：历史是 Goose 的，由它移除。
 
 Provider 与认证管理也是刻意不在的：凭据、provider 列表和全局默认模型都归 Goose，由 `goose configure` 配置；Wings 只通过标准 ACP 消费会话级配置。
-
-启动、限制和验证见 [agent.md](agent.md)。
 
 ## 使用 ACP SDK
 
@@ -175,69 +94,16 @@ Wings 是官方 SDK 之上的业务层，不是第二个协议客户端。凡是
 - `SessionConfigOption` 暴露报告出来的值和候选项。`src/chat` 把它们适配成输入区需要的形态。
 - `ToolCall` 与 `ContentBlock` 保留结构化取值；transcript 的消息层保存自己的 `MessageContent` 包裹，但对外发送与接收仍使用 ACP schema 类型。
 
-**使用 `ActiveSession`。** 创建和加载会话通过 SDK 5.9 的 `SessionSetup` / `start_session()` 建立动态会话路由；每个会话任务独占一个 `ActiveSession`，通过 `send_prompt_blocks()` 发送 prompt，通过 `read_update()` 读取更新和 `PromptResponse`。SDK 负责把 `session/update` 和权限请求路由到对应会话，不再维护全局通知分发器或自研请求状态表。权限队列仍是会话自己的业务状态。
+**使用 `ActiveSession`。** 创建、加载和恢复会话通过 SDK 5.9 的 `SessionSetup` / `start_session()` 建立动态会话路由；每个活跃会话的 runner 独占一个 `ActiveSession`，通过 `send_prompt_blocks()` 发送 prompt，通过 `read_update()` 读取更新和 `PromptResponse`。SDK 负责把 `session/update` 和权限请求路由到对应会话，不再维护全局通知分发器或自研请求状态表。`session/load` 与回退加载时 SDK 缓存的重放通知由 `collect_replay()` 取出，避免加载响应前的历史丢失。
 
-**历史回放仍由会话状态保存。** `session/load` 成功返回的会话更新会进入该会话的 transcript；加载期间收到的早期更新由会话路由缓存，不再出现“先清空缓存再读取”的丢失问题。
-
-一个 transition 仍然携带事件、一个 rejection，以及**至多一个** ACP 会话请求。会话任务发布状态、发送那一个请求，请求的结果再形成下一个 transition。`SessionCommand` 只负责在会话任务外把 `submit`、`cancel`、配置修改和权限答复送入该任务，不再有全局 `Mail` / `Outcome` 协议消息分发。
-
-### 只使用 ACP V1
-
-Wings 只实现当前需要的 ACP V1 能力，不覆盖整个规范，也不提前实现 V2。全部协议面是这十个方法：
-
-| 方向 | 方法 | 职责 |
-| --- | --- | --- |
-| Client → Agent | `initialize` | 初始化连接 |
-| Client → Agent | `session/new` | 创建会话 |
-| Client → Agent | `session/load` | 恢复会话 |
-| Client → Agent | `session/list` | 分页查询会话 |
-| Client → Agent | `session/close` | 关闭会话 |
-| Client → Agent | `session/prompt` | 提交输入 |
-| Client → Agent | `session/cancel` | 取消执行 |
-| Client → Agent | `session/set_config_option` | 会话配置 |
-| Agent → Client | `session/update` | 对话、命令与配置更新 |
-| Agent → Client | `session/request_permission` | 权限确认 |
-
-没有任何后端专有 RPC 或协议字段：`initialize` 不带自定义 client meta，`session/new` 不带 `_meta`，命令列表只来自 `session/update`。`Capabilities` 检查仍然保留——SDK 里可选的能力既不代表每个后端都支持，也不代表它们都已经稳定。
-
-不在本次范围内、也不预留抽象：`authenticate`、文件系统与 Terminal RPC、Session Modes、ACP V2、Provider 扩展、Fork/Rewind 扩展、自定义 JSON-RPC。
-
-### 消息顺序与连接退出
-
-每个会话任务的 `read_update()` 按 SDK 投递顺序消费 `SessionMessage`，因此一个 turn 的最后一个 chunk 先于 `PromptResponse` 被处理，终态到达时 transcript 不会缺片。会话任务同时等待用户命令、SDK 更新和 `connection.terminated()`；连接断开由 SDK 直接报告，不再额外维护 `Closing` / `task_ended` 包装。
-
-连接被替换时，旧会话任务会退出并从 `AgentClient` 的会话表清除；来自旧连接的迟到结果不会触碰新连接上的会话状态。
-
-连接消失时正在运行的 turn 以 `TurnOutcome::Interrupted` 结束（`completed_turns` 递增，并发出 `TurnFinished` 事件），无论运行时是先注意到传输关闭，还是先看到挂起请求以 `is_incoming_transport_closed` 失败。没有人去等一个不可能到来的答案，而 `is_unknown()` 表明结果未知，而不是空。
-
-### 迟到的答案能做什么、不能做什么
-
-答案可能在请求它的东西消失之后才到——Goose 为某个业务已释放的 agent 创建完成的会话、所属 agent 已被丢弃的加载、因连接关闭而失败的请求。这些都在读取结果的地方处理，而不是靠一套生命周期框架：
-
-- 为已不存在的 agent 创建的会话会被**关闭**，而不建立索引；
-- 加载只会应用给正在等它的那个 agent，所属 agent 已消失的加载被丢弃；
-- 失败的响应只会对仍然存在的 agent 执行 `abandon`。
-
-注册 SDK 有序响应回调失败时，会作为发送失败上报而不是被忽略，这样答案永远无法投递的请求不会显得像被接受了。
-
-传输关闭时，运行时先让连接任务结束，再读取它排队的一切。SDK 只有在派发循环——也就是运行响应回调的东西——结束之后才从连接返回，所以恰在管道关闭前得到答复的 turn 是*已完成*，而不是被中断。5.9.0 版 SDK 只为自己发起的有序请求关闭剩余的注册窗口（`prepare_request` 尚未公开）；升级 SDK 是重新审视这一点的地方。
-
-### 每个会话一次加载，每个请求一个归属者
-
-关闭已释放会话过去被委托给一个任务，这可能把 `session/close` 排到同一会话之后的 `session/load` 后面。现在它在运行时任务上提交，答案被 `detach`，和其他运行时不必等待的请求一样。
-
-历史仍在流式到达的会话不能被替换：流属于会话，而不属于请求它的 agent，并且历史通知不携带任何能区分两个流的 id。加载运行时第二个 agent 请求同一会话，会成为它的*后继者*：加载继续填充它一开始的缓冲区，后继者在第一个结束时启动自己的加载，而第一个的历史被丢弃——`Loading` 同时持有 `agent`（谁请求的，如果它还在）和 `waiting`（下一个是谁）。
+只实现当前需要的 ACP V1 能力，不提前实现 V2。协议面为：`initialize`、`session/new`、`session/load`、`session/resume`、`session/list`、`session/close`、`session/prompt`、`session/cancel`、`session/set_config_option`、`session/update`、`session/request_permission`。`reload_session()` 优先使用 `session/resume`（若后端声明支持），否则使用 `session/load`；关闭会话在支持时发送 `session/close`。没有后端专有 RPC 或协议字段。
 
 ### 提交：输入与附件
 
-`Submission` 把用户 `input` 与支持性 `attachments` 分开。两者都使用 ACP schema 的 `ContentBlock`。运行时只组装一次，输入在前，转换成 ACP 的 `PromptRequest`。命令与 skill 的解释属于 Goose，不属于 Wings。
+`Submission` 把用户 `input` 与支持性 `attachments` 分开。两者都使用 ACP schema 的 `ContentBlock`。运行时只组装一次，输入在前，转换成 ACP 的 prompt 内容。命令与 skill 的解释属于 Goose，不属于 Wings。
 
-延迟的拒绝会在 `SubmissionRejection` 里退回整个提交，但输入区只恢复 `input_text()`，从不恢复附件文本。
-
-transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Submission>>`。Chat 把本地用户输入内联显示，并把附件放进一个折叠区域。历史回放是 `submission: None`，按收到的样子显示原始内容；它无法还原输入与附件的划分。`MessageId` 是重建后的 transcript 局部标识，不得在恢复之间当作持久 id 使用。
+延迟的拒绝会在 `SubmissionRejection` 里退回整个提交，但输入区只恢复 `input_text()`，从不恢复附件文本。transcript 记录组装后的内容，并把原始提交保留为 `Option<Arc<Submission>>`。Chat 把本地用户输入内联显示，并把附件放进一个折叠区域。历史回放是 `submission: None`，按收到的样子显示原始内容。`MessageId` 是重建后的 transcript 局部标识，不得在恢复之间当作持久 id 使用。
 
 ### 可用命令
 
-命令只走标准的 ACP 通知。应用从 `AgentSnapshot::available_commands()` 读取 `schema::AvailableCommand`，并通过 `Agent::watch()` 观察变化。更新会整体替换列表；`session/new` 或 `session/load` 的响应到达之前收到的通知按会话暂存，随后随会话一起发布；断开连接会清空活列表。
-
-会话创建之前没有命令列表：Wings 不会为了拿一份命令而提前创建会话。执行斜杠命令就是普通的 `session/prompt`。
+命令只走标准的 ACP 通知。应用从 `SessionUpdate::AvailableCommandsUpdate` 读取 `schema::AvailableCommand`；更新会整体替换列表。`session/new` 或 `session/load`/`session/resume` 响应到达之前收到的通知按会话暂存，随后随会话一起发布；断开连接会清空活列表。会话创建之前没有命令列表：Wings 不会为了拿一份命令而提前创建会话。执行斜杠命令就是普通的 prompt。

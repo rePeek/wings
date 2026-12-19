@@ -1,16 +1,14 @@
-//! Chat business logic: the agent the window is showing, the model a new
+//! Chat business logic: the session the window is showing, the model a new
 //! conversation starts on, and the composer draft around it.
 //!
-//! Chat owns no transcript and no session lifecycle. It may hold an [`Agent`] and
-//! a copy of its published snapshot; a blank conversation has no agent until its
-//! first prompt is sent, so the window can open without waiting on the backend.
+//! A blank conversation owns no agent session until its first prompt is sent.
 
 #[cfg(test)]
 pub(crate) mod api_tests;
-pub(crate) mod client;
 pub(crate) mod model;
 pub(crate) mod options;
 pub(crate) mod permission;
+pub(crate) mod runner;
 pub(crate) mod session;
 #[cfg(test)]
 pub(crate) mod session_and_capabilities;
@@ -18,24 +16,33 @@ pub(crate) mod submission;
 #[cfg(test)]
 pub(crate) mod testing;
 pub(crate) mod transcript;
-pub(crate) mod update;
 
+pub(crate) use crate::acp::{AcpConnection, Launch};
 pub use agent_client_protocol::v1::schema;
-pub use client::{AgentClient, Launch};
 pub use model::ModelConfig;
 pub use permission::{PermissionId, PermissionView};
-pub use session::{Agent, AgentError, AgentSnapshot, AgentStatus};
+pub use session::{AgentError, AgentStatus};
 pub use submission::Submission;
 #[cfg(test)]
 pub use transcript::MessageId;
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
-pub use update::AgentUpdate;
 
+use crate::acp::{Connection, DispatchItem, PendingPermission, SessionReload, SessionStart};
+use crate::chat::options::AgentOptions;
+use crate::chat::permission::PermissionQueue;
+use crate::chat::runner::{RunnerCommand, RunnerEvent, next_event, spawn_runner};
 use crate::chat::schema::{
-    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
-    SessionConfigSelectOptions,
+    AgentCapabilities, McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
 };
+use crate::chat::session::{
+    ActiveTurn, ConfigStep, PendingConfigChoice, Request, SubmissionRejection, Transition,
+};
+use crate::chat::submission::Submission as ChatSubmission;
+use crate::chat::transcript::Transcript;
+use agent_client_protocol::Agent as AgentRole;
 use gpui_kit::*;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -50,40 +57,77 @@ pub(crate) enum ChatEvent {
 
 impl EventEmitter<ChatEvent> for Chat {}
 
+struct RunnerHandle {
+    commands: async_channel::Sender<RunnerCommand>,
+}
+
 pub(crate) struct Chat {
-    client: AgentClient,
-    agent: Option<Agent>,
+    client: AcpConnection,
     /// The model the next conversation starts on when the agent reports no
     /// options of its own: what `model.json` said.
     model: ModelConfig,
-    /// The agent's latest published state, kept here so a view reads it
-    /// synchronously. A blank conversation has none.
-    update: Option<Arc<AgentUpdate>>,
-    /// How many rejections this chat has already given back, so the same one is
-    /// not restored twice.
-    rejections: u64,
-    /// Why the last picked session could not be shown.
-    load_error: Option<AgentError>,
-    /// True while a picked session is on its way; the previous one stays shown.
+
+    session_id: Option<SessionId>,
+    working_dir: PathBuf,
+    mcp_servers: Vec<McpServer>,
+    requested: ModelConfig,
+    session_model: ModelConfig,
+    model_refused: Option<AgentError>,
+    config_options: Vec<SessionConfigOption>,
+    capabilities: Option<Arc<AgentCapabilities>>,
+    permission: Option<PermissionView>,
+    status: AgentStatus,
+    transcript: Transcript,
+    active_turn: Option<ActiveTurn>,
+    pending_config: Vec<ConfigStep>,
+    pending_config_choice: Option<PendingConfigChoice>,
+    error: Option<AgentError>,
+    rejection: Option<SubmissionRejection>,
+    permission_queue: PermissionQueue,
     loading: bool,
-    /// True while the first prompt is creating the agent.
     creating: bool,
-    _watch: Option<Task<()>>,
+
+    /// Why the last picked session or created session could not be shown.
+    load_error: Option<AgentError>,
+    connection: Option<Arc<Connection>>,
+    runner: Option<RunnerHandle>,
+    runner_generation: u64,
+    session_epoch: u64,
+    _events: Option<Task<()>>,
     _loading: Option<Task<()>>,
 }
 
 impl Chat {
-    pub(crate) fn new(client: AgentClient, model: ModelConfig, _cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(client: AcpConnection, model: ModelConfig, _cx: &mut Context<Self>) -> Self {
+        let working_dir = client.working_dir().to_path_buf();
         Self {
             client,
-            agent: None,
-            model,
-            update: None,
-            rejections: 0,
-            load_error: None,
+            model: model.clone(),
+            session_id: None,
+            working_dir,
+            mcp_servers: Vec::new(),
+            requested: model,
+            session_model: ModelConfig::default(),
+            model_refused: None,
+            config_options: Vec::new(),
+            capabilities: None,
+            permission: None,
+            status: AgentStatus::Idle,
+            transcript: Transcript::new(),
+            active_turn: None,
+            pending_config: Vec::new(),
+            pending_config_choice: None,
+            error: None,
+            rejection: None,
+            permission_queue: PermissionQueue::new(),
             loading: false,
             creating: false,
-            _watch: None,
+            load_error: None,
+            connection: None,
+            runner: None,
+            runner_generation: 0,
+            session_epoch: 0,
+            _events: None,
             _loading: None,
         }
     }
@@ -99,63 +143,90 @@ impl Chat {
             return false;
         }
         self.load_error = None;
-        let existing = self.agent.clone();
-        if existing.is_none() {
+        let submission = ChatSubmission::from(text.clone());
+
+        if self.session_id.is_none() {
             self.creating = true;
             cx.notify();
-        }
-        let client = self.client.clone();
-        let model = self.next_model();
-        let chat = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            let agent = match existing {
-                Some(agent) => agent,
-                None => match client.create_with(model).await {
-                    Ok(agent) => {
-                        let Some(chat) = chat.upgrade() else {
-                            let _ = agent.close().await;
-                            return;
-                        };
-                        let adopted = agent.clone();
-                        chat.update(cx, |chat, cx| {
-                            chat.creating = false;
-                            chat.adopt(adopted, cx);
-                        });
-                        agent
-                    }
-                    Err(error) => {
-                        if let Some(chat) = chat.upgrade() {
-                            chat.update(cx, |chat, cx| {
-                                chat.creating = false;
-                                chat.load_error = Some(error);
-                                cx.emit(ChatEvent::RestoreDraft(text));
-                                cx.notify();
-                            });
-                        }
-                        return;
-                    }
-                },
+            let client = self.client.clone();
+            let model = self.next_model();
+            let options = AgentOptions {
+                model,
+                working_dir: Some(self.working_dir.clone()),
+                mcp_servers: Vec::new(),
             };
-            if agent.submit(text.clone()).await.is_err()
-                && let Some(chat) = chat.upgrade()
-            {
-                chat.update(cx, |_, cx| cx.emit(ChatEvent::RestoreDraft(text)));
+            let chat = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                let started = cx
+                    .background_spawn(async move { client.create_session(options).await })
+                    .await;
+                if let Some(chat) = chat.upgrade() {
+                    chat.update(cx, |chat, cx| {
+                        chat.on_started(started, submission, text, cx);
+                    });
+                }
+            })
+            .detach();
+            return true;
+        }
+
+        match self.submit_state(submission) {
+            Ok(transition) => self.apply_transition(transition, cx),
+            Err(_) => {
+                cx.emit(ChatEvent::RestoreDraft(text));
+                cx.notify();
             }
-        })
-        .detach();
+        }
         true
+    }
+
+    fn on_started(
+        &mut self,
+        started: Result<SessionStart, AgentError>,
+        submission: ChatSubmission,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.creating = false;
+        match started {
+            Err(error) => {
+                self.load_error = Some(error);
+                cx.emit(ChatEvent::RestoreDraft(text));
+                cx.notify();
+            }
+            Ok(start) => {
+                self.stop_runner();
+                self.session_epoch = self.session_epoch.wrapping_add(1);
+                let model = self.next_model();
+                let options = AgentOptions {
+                    model,
+                    working_dir: Some(self.working_dir.clone()),
+                    mcp_servers: Vec::new(),
+                };
+                self.init_state(start.session.session_id().clone(), options);
+                self.capabilities = Some(start.capabilities);
+                self.connection = Some(start.connection.clone());
+                let activation = self.activate_state(start.config_options, Vec::new());
+                self.install_runner(start.connection, start.session, cx);
+                self.apply_transition(activation, cx);
+                match self.submit_state(submission) {
+                    Ok(transition) => self.apply_transition(transition, cx),
+                    Err(error) => {
+                        self.error = Some(error);
+                        cx.emit(ChatEvent::RestoreDraft(text));
+                    }
+                }
+                cx.notify();
+            }
+        }
     }
 
     /// Stops the running turn. The agent drops the permission requests that
     /// belong to its session, so Escape and the composer's Stop agree.
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent.clone() else {
-            return;
-        };
-        cx.spawn(async move |_, _| {
-            let _ = agent.cancel().await;
-        })
-        .detach();
+        if let Ok(transition) = self.cancel_state() {
+            self.apply_transition(transition, cx);
+        }
         cx.notify();
     }
 
@@ -168,13 +239,28 @@ impl Chat {
             return;
         }
         self.model = self.next_model();
-        self.agent = None;
-        self.update = None;
-        self.rejections = 0;
-        self.load_error = None;
+        self.stop_runner();
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.session_id = None;
+        self.status = AgentStatus::Idle;
+        self.requested = self.model.clone();
+        self.session_model = ModelConfig::default();
+        self.model_refused = None;
+        self.config_options.clear();
+        self.capabilities = None;
+        self.permission = None;
+        self.transcript = Transcript::new();
+        self.active_turn = None;
+        self.pending_config.clear();
+        self.pending_config_choice = None;
+        self.error = None;
+        self.rejection = None;
+        self.permission_queue = PermissionQueue::new();
         self.loading = false;
         self.creating = false;
-        self._watch = None;
+        self.load_error = None;
+        self.connection = None;
+        self._events = None;
         self._loading = None;
         cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
         cx.notify();
@@ -188,37 +274,84 @@ impl Chat {
         }
         self.loading = true;
         let client = self.client.clone();
+        let session = SessionId::new(session);
+        let epoch = self.session_epoch;
         let chat = cx.weak_entity();
         self._loading = Some(cx.spawn(async move |_, cx| {
             let opened = cx
-                .background_spawn(async move { client.open(session).await })
+                .background_spawn(async move { client.open_session(session).await })
                 .await;
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
-                    chat.loading = false;
-                    match opened {
-                        Ok(agent) => {
-                            chat.load_error = None;
-                            chat.adopt(agent, cx);
-                        }
-                        Err(error) => {
-                            chat.load_error = Some(error);
-                            cx.notify();
-                        }
-                    }
+                    chat.on_opened(opened, epoch, cx);
                 });
             }
         }));
         cx.notify();
     }
 
+    fn on_opened(
+        &mut self,
+        opened: Result<SessionReload, AgentError>,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if epoch != self.session_epoch {
+            return;
+        }
+        self.loading = false;
+        match opened {
+            Err(error) => {
+                self.load_error = Some(error);
+                cx.notify();
+            }
+            Ok(reload) => {
+                self.load_error = None;
+                self.adopt_opened(reload, cx);
+            }
+        }
+    }
+
+    fn adopt_opened(&mut self, reload: SessionReload, cx: &mut Context<Self>) {
+        self.stop_runner();
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        let session_id = reload.session.session_id().clone();
+        let working_dir = self.working_dir.clone();
+        self.init_state(
+            session_id,
+            AgentOptions {
+                working_dir: Some(working_dir),
+                ..Default::default()
+            },
+        );
+        self.loading = false;
+        self.creating = false;
+        self.load_error = None;
+        self.capabilities = Some(reload.capabilities);
+        self.connection = Some(reload.connection.clone());
+        self.begin_restore_state(reload.config_options, Transcript::new());
+        for item in reload.replay {
+            self.apply_replay_item(item, cx);
+        }
+        self.install_runner(reload.connection, reload.session, cx);
+        let transition = self.finish_restore_state();
+        self.apply_transition(transition, cx);
+        cx.notify();
+    }
+
+    fn apply_replay_item(&mut self, item: DispatchItem, cx: &mut Context<Self>) {
+        match item {
+            DispatchItem::Update(update) => {
+                let transition = self.apply_update_state(update);
+                self.apply_transition(transition, cx);
+            }
+            DispatchItem::Permission(permission) => self.enqueue_permission(permission, cx),
+        }
+    }
+
     /// Model, thinking effort and whatever else the agent offers for this session.
     pub(crate) fn config_options(&self) -> Rc<Vec<ConfigOption>> {
-        Rc::new(
-            self.update
-                .as_ref()
-                .map_or_else(Vec::new, |update| options(&update.agent.config_options())),
-        )
+        Rc::new(options(&self.config_options))
     }
 
     pub(crate) fn set_config_choice(
@@ -227,24 +360,14 @@ impl Chat {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        // Config changes and prompts are serialized: nothing is changed while a
-        // turn runs, and a prompt waits while a change is in flight.
-        if self.state() != AgentStatus::Idle {
+        if self.state() != AgentStatus::Idle || self.session_id.is_none() {
             return;
         }
-        let Some(agent) = self.agent.clone() else {
-            return;
-        };
-        // What the next conversation starts on follows the agent once it confirms
-        // the choice, not before: the snapshot is the only source of truth.
-        let option = self.update.as_ref().and_then(|update| {
-            update
-                .agent
-                .config_options()
-                .iter()
-                .find(|option| option.id.to_string() == config_id)
-                .cloned()
-        });
+        let option = self
+            .config_options
+            .iter()
+            .find(|option| option.id.to_string() == config_id)
+            .cloned();
         let value = match option.as_ref().map(|option| &option.kind) {
             Some(SessionConfigKind::Boolean(_)) => {
                 SessionConfigOptionValue::boolean(value == "true")
@@ -252,64 +375,63 @@ impl Chat {
             _ => SessionConfigOptionValue::value_id(value),
         };
         let id = SessionConfigId::new(config_id);
-        cx.spawn(async move |_, _| {
-            let _ = agent.set_config_option(id, value).await;
-        })
-        .detach();
+        if let Ok(transition) = self.set_config_option_state(id, value) {
+            self.apply_transition(transition, cx);
+        }
         cx.notify();
     }
 
-    /// The transcript as the agent published it. Shared, so a screen that only
-    /// reads it costs nothing; there is no copy per frame.
+    /// The transcript as the session published it.
     pub(crate) fn messages(&self) -> Arc<Vec<Arc<Message>>> {
-        self.update
-            .as_ref()
-            .map(|update| update.messages())
-            .unwrap_or_default()
+        self.transcript.shared()
     }
 
-    pub(crate) fn agent(&self) -> Option<Agent> {
-        self.agent.clone()
+    pub(crate) fn permission(&self) -> Option<PermissionView> {
+        self.permission.clone()
+    }
+
+    pub(crate) fn resolve_permission(
+        &mut self,
+        id: PermissionId,
+        selection: Option<PermissionOptionId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let resolved = self.permission_queue.resolve(id, selection);
+        self.sync_permission(cx);
+        resolved
+    }
+
+    pub(crate) fn sync_permission(&mut self, cx: &mut Context<Self>) {
+        let view = self.permission_queue.view();
+        if view != self.permission {
+            self.permission = view;
+            cx.notify();
+        }
     }
 
     pub(crate) fn state(&self) -> AgentStatus {
-        if self.loading || self.creating {
-            return AgentStatus::Loading;
-        }
-        self.update
-            .as_ref()
-            .map_or(AgentStatus::Idle, |update| update.agent.status())
+        self.status()
     }
 
     #[cfg(test)]
-    pub(crate) fn id(&self) -> Option<crate::chat::schema::SessionId> {
-        self.agent.as_ref().map(|agent| agent.session_id().clone())
+    pub(crate) fn id(&self) -> Option<SessionId> {
+        self.session_id.clone()
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
-        self.load_error.clone().or_else(|| {
-            self.update
-                .as_ref()
-                .and_then(|update| update.agent.error().cloned())
-        })
+        self.load_error.clone().or_else(|| self.error.clone())
     }
 
     /// True while a config change is on its way to the agent.
     pub(crate) fn configuring(&self) -> bool {
-        self.update
-            .as_ref()
-            .is_some_and(|update| update.agent.is_configuring())
+        self.status == AgentStatus::Configuring
     }
 
     /// What a conversation created now would run on: the agent's confirmed
     /// choices when it reports them, otherwise the model Wings started with.
     fn next_model(&self) -> ModelConfig {
-        let choice = |id: &str| {
-            self.update
-                .as_ref()
-                .and_then(|update| current(&update.agent.config_options(), id))
-                .filter(|current| !current.is_empty())
-        };
+        let choice =
+            |id: &str| current(&self.config_options, id).filter(|current| !current.is_empty());
         ModelConfig {
             provider_id: choice("provider").unwrap_or_else(|| self.model.provider_id.clone()),
             model_id: choice("model").unwrap_or_else(|| self.model.model_id.clone()),
@@ -318,74 +440,271 @@ impl Chat {
         }
     }
 
-    fn adopt(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        let update = agent.current();
-        self.rejections = update.agent.rejections();
-        self.update = Some(update);
-        self._watch = Some(Self::follow_updates(&agent, cx));
-        self.agent = Some(agent);
-        // The new agent's transcript replaces the old one wholesale; nothing of
-        // the previous conversation can be applied to it.
-        cx.emit(ChatEvent::Transcript(TranscriptChange::Reset));
-        cx.notify();
+    fn apply_transition(&mut self, mut transition: Transition, cx: &mut Context<Self>) {
+        for change in transition.transcript.drain(..) {
+            cx.emit(ChatEvent::Transcript(change));
+        }
+        if let Some(text) = transition.restore_draft.take() {
+            cx.emit(ChatEvent::RestoreDraft(text));
+        }
+        if let Some(request) = transition.request.take() {
+            self.dispatch_request(request, cx);
+        }
+        if transition.state_changed {
+            cx.notify();
+        }
     }
 
-    /// Keeps the agent's latest state and forwards the transcript changes a
-    /// screen applies one message at a time. A revision that does not follow the
-    /// previous one means the runtime coalesced updates, so the screen rebuilds
-    /// from the snapshot instead of applying a partial change.
-    fn follow_updates(agent: &Agent, cx: &mut Context<Self>) -> Task<()> {
+    fn dispatch_request(&mut self, request: Request, cx: &mut Context<Self>) {
+        match &request {
+            Request::Prompt { turn, content, .. } => {
+                if let Some(runner) = &self.runner
+                    && runner
+                        .commands
+                        .try_send(RunnerCommand::Prompt {
+                            turn: *turn,
+                            content: content.clone(),
+                        })
+                        .is_ok()
+                {
+                    return;
+                }
+            }
+            Request::SetConfigOption {
+                config_id, value, ..
+            } => {
+                if let Some(runner) = &self.runner
+                    && runner
+                        .commands
+                        .try_send(RunnerCommand::SetConfigOption {
+                            config_id: config_id.clone(),
+                            value: value.clone(),
+                        })
+                        .is_ok()
+                {
+                    return;
+                }
+            }
+            Request::Cancel { .. } => {
+                if let Some(runner) = &self.runner
+                    && runner.commands.try_send(RunnerCommand::Cancel).is_ok()
+                {
+                    return;
+                }
+            }
+            Request::LoadSession { session } => {
+                self.spawn_reload(session.clone(), cx);
+                return;
+            }
+        }
+        let error = AgentError::new("the agent is not connected");
+        let transition = if matches!(request, Request::SetConfigOption { .. }) {
+            self.on_config_failure_state(error.message().to_owned())
+        } else {
+            self.on_dispatch_failure_state(&request, error)
+        };
+        self.apply_transition(transition, cx);
+    }
+
+    fn spawn_reload(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let working_dir = self.working_dir.clone();
+        let mcp_servers = self.mcp_servers.clone();
+        let epoch = self.session_epoch;
         let chat = cx.weak_entity();
-        let mut watch = agent.watch();
-        watch.mark_changed();
         cx.spawn(async move |_, cx| {
-            loop {
-                let Some((receiver, update)) =
-                    cx.background_spawn(crate::follow::next_value(watch)).await
-                else {
-                    return;
-                };
-                watch = receiver;
-                let Some(chat) = chat.upgrade() else {
-                    return;
-                };
+            let reloaded = cx
+                .background_spawn(async move {
+                    client
+                        .reload_session(session, working_dir, mcp_servers)
+                        .await
+                })
+                .await;
+            if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
-                    let previous = chat.update.as_ref().map_or(0, |update| update.revision);
-                    let contiguous = update.follows(previous);
-                    let transcript_changed = chat
-                        .update
-                        .as_ref()
-                        .is_none_or(|old| !Arc::ptr_eq(&old.transcript, &update.transcript));
-                    let restored = update.agent.rejections() > chat.rejections;
-                    let changes = if !transcript_changed {
-                        Vec::new()
-                    } else if contiguous {
-                        update.changes.transcript.clone()
-                    } else {
-                        vec![TranscriptChange::Reset]
-                    };
-                    chat.update = Some(update);
-                    for change in changes {
-                        cx.emit(ChatEvent::Transcript(change));
-                    }
-                    cx.notify();
-                    // A prompt that never left comes back to the composer. The
-                    // snapshot carries it even if a revision was skipped.
-                    if restored
-                        && let Some(rejection) = chat
-                            .update
-                            .as_ref()
-                            .and_then(|update| update.agent.rejection())
-                    {
-                        chat.rejections = chat
-                            .update
-                            .as_ref()
-                            .map_or(chat.rejections, |update| update.agent.rejections());
-                        cx.emit(ChatEvent::RestoreDraft(rejection.submission.input_text()));
-                    }
+                    chat.on_reloaded(reloaded, epoch, cx);
                 });
             }
         })
+        .detach();
+    }
+
+    fn on_reloaded(
+        &mut self,
+        reloaded: Result<SessionReload, AgentError>,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if epoch != self.session_epoch {
+            return;
+        }
+        match reloaded {
+            Err(error) => {
+                let transition = self.abandon_load_state(error);
+                self.apply_transition(transition, cx);
+            }
+            Ok(reload) => self.adopt_reloaded(reload, cx),
+        }
+    }
+
+    fn adopt_reloaded(&mut self, reload: SessionReload, cx: &mut Context<Self>) {
+        let resume = reload.resume;
+        let transcript = if resume {
+            self.transcript.clone()
+        } else {
+            Transcript::new()
+        };
+        self.stop_runner();
+        self.capabilities = Some(reload.capabilities.clone());
+        self.connection = Some(reload.connection.clone());
+        self.begin_restore_state(reload.config_options, transcript);
+        for item in reload.replay {
+            self.apply_replay_item(item, cx);
+        }
+        self.install_runner(reload.connection, reload.session, cx);
+        let transition = self.finish_restore_state();
+        self.apply_transition(transition, cx);
+        cx.notify();
+    }
+
+    fn install_runner(
+        &mut self,
+        connection: Arc<Connection>,
+        session: agent_client_protocol::v1::ActiveSession<'static, AgentRole>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection = Some(connection.clone());
+        self.runner_generation = self.runner_generation.wrapping_add(1);
+        let generation = self.runner_generation;
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let commands = spawn_runner(
+            self.client.runtime().clone(),
+            connection,
+            session,
+            events_tx,
+        );
+        self.runner = Some(RunnerHandle { commands });
+        let chat = cx.weak_entity();
+        self._events = Some(cx.spawn(async move |_, cx| {
+            while let Some(event) = next_event(&events_rx).await {
+                let Some(chat) = chat.upgrade() else {
+                    return;
+                };
+                let mut stale = false;
+                chat.update(cx, |chat, cx| {
+                    if chat.runner_generation != generation {
+                        stale = true;
+                        return;
+                    }
+                    chat.on_runner_event(event, cx);
+                });
+                if stale {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn on_runner_event(&mut self, event: RunnerEvent, cx: &mut Context<Self>) {
+        match event {
+            RunnerEvent::Update(update) => {
+                let transition = self.apply_update_state(update);
+                self.apply_transition(transition, cx);
+            }
+            RunnerEvent::Permission(permission) => {
+                self.enqueue_permission(permission, cx);
+            }
+            RunnerEvent::PromptAccepted { turn, content } => {
+                let Some(session) = self.session_id.clone() else {
+                    return;
+                };
+                let request = Request::Prompt {
+                    session,
+                    turn,
+                    content,
+                };
+                let transition = self.record_prompt_handoff_state(&request);
+                self.apply_transition(transition, cx);
+            }
+            RunnerEvent::PromptRejected { turn, error } => {
+                let Some(session) = self.session_id.clone() else {
+                    return;
+                };
+                let request = Request::Prompt {
+                    session,
+                    turn,
+                    content: Vec::new(),
+                };
+                let transition = self.on_dispatch_failure_state(&request, error);
+                self.apply_transition(transition, cx);
+            }
+            RunnerEvent::PromptFinished(result) => {
+                if let Some(turn) = self.active_turn_id() {
+                    let transition = self.finish_state(turn, result);
+                    self.apply_transition(transition, cx);
+                }
+            }
+            RunnerEvent::ConfigFinished(result) => {
+                let transition = match result {
+                    Ok(options) => self.on_config_response_state(options),
+                    Err(error) => self.on_config_failure_state(error.to_string()),
+                };
+                self.apply_transition(transition, cx);
+            }
+            RunnerEvent::CancelFailed(error) => {
+                let Some(session) = self.session_id.clone() else {
+                    return;
+                };
+                let request = Request::Cancel { session };
+                let transition = self.on_dispatch_failure_state(&request, error);
+                self.apply_transition(transition, cx);
+            }
+            RunnerEvent::Disconnected => self.on_disconnected(cx),
+        }
+    }
+
+    fn enqueue_permission(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
+        if self.session_id.as_ref() != Some(permission.session()) {
+            permission.select(None);
+            return;
+        }
+        self.permission_queue.request(permission);
+        self.sync_permission(cx);
+    }
+
+    fn on_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.permission_queue.cancel();
+        self.set_permission(None);
+        self.set_capabilities(None);
+        let transition = if self.status == AgentStatus::Loading {
+            self.abandon_load_state(AgentError::new("the connection dropped"))
+        } else if matches!(self.status, AgentStatus::Idle | AgentStatus::Disconnected) {
+            self.disconnect_state(None)
+        } else {
+            self.disconnect_state(Some(AgentError::new("the connection dropped")))
+        };
+        self.runner = None;
+        self.runner_generation = self.runner_generation.wrapping_add(1);
+        self.apply_transition(transition, cx);
+    }
+
+    fn stop_runner(&mut self) {
+        if let Some(connection) = self.connection.clone()
+            && self.status != AgentStatus::Closed
+            && self.status != AgentStatus::Loading
+            && connection.supports_close()
+            && let Some(session) = self.session_id.clone()
+        {
+            connection
+                .to()
+                .send_request(crate::chat::schema::CloseSessionRequest::new(session))
+                .detach();
+        }
+        self.permission_queue.cancel();
+        self.permission = None;
+        self.runner = None;
+        self._events = None;
+        self.runner_generation = self.runner_generation.wrapping_add(1);
     }
 }
 
