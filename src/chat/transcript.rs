@@ -34,6 +34,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: MessageId,
+    pub acp_id: Option<acp::MessageId>,
     pub role: Role,
     pub content: Vec<MessageContent>,
     pub submission: Option<Arc<Submission>>,
@@ -100,6 +101,7 @@ impl Transcript {
         let messages = Arc::make_mut(&mut self.messages);
         messages.push(Arc::new(Message {
             id: next_message_id(),
+            acp_id: None,
             role: Role::User,
             content: blocks,
             submission: Some(Arc::new(submission)),
@@ -115,18 +117,24 @@ impl Transcript {
 
     pub(crate) fn apply(&mut self, update: acp::SessionUpdate) -> Vec<TranscriptChange> {
         match update {
-            acp::SessionUpdate::AgentMessageChunk(chunk) => {
-                self.append(Role::Assistant, Block::Text, chunk.content)
-            }
-            acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.append(Role::Assistant, Block::Thinking, chunk.content)
-            }
+            acp::SessionUpdate::AgentMessageChunk(chunk) => self.append(
+                Role::Assistant,
+                Block::Text,
+                chunk.content,
+                chunk.message_id,
+            ),
+            acp::SessionUpdate::AgentThoughtChunk(chunk) => self.append(
+                Role::Assistant,
+                Block::Thinking,
+                chunk.content,
+                chunk.message_id,
+            ),
             acp::SessionUpdate::UserMessageChunk(chunk) => {
-                self.append(Role::User, Block::Text, chunk.content)
+                self.append(Role::User, Block::Text, chunk.content, chunk.message_id)
             }
             acp::SessionUpdate::ToolCall(call) => {
-                let (index, opened) = self.blocks(Role::Assistant);
-                self.last_blocks()
+                let (index, opened) = self.blocks(Role::Assistant, None);
+                self.message_blocks(index)
                     .push(MessageContent::Tool(Box::new(call)));
                 vec![if opened {
                     TranscriptChange::Appended { index }
@@ -158,6 +166,7 @@ impl Transcript {
         let messages = Arc::make_mut(&mut self.messages);
         messages.push(Arc::new(Message {
             id: next_message_id(),
+            acp_id: None,
             role,
             content: vec![content],
             submission: None,
@@ -167,23 +176,43 @@ impl Transcript {
         }
     }
 
-    fn blocks(&mut self, role: Role) -> (usize, bool) {
+    fn blocks(&mut self, role: Role, acp_id: Option<&acp::MessageId>) -> (usize, bool) {
         let messages = Arc::make_mut(&mut self.messages);
-        let opened = messages.last().map(|message| message.role) != Some(role);
-        if opened {
-            messages.push(Arc::new(Message {
-                id: next_message_id(),
-                role,
-                content: Vec::new(),
-                submission: None,
-            }));
+        if let Some(acp_id) = acp_id {
+            if let Some(index) = messages.iter().rposition(|message| {
+                message.role == role && message.acp_id.as_ref() == Some(acp_id)
+            }) {
+                return (index, false);
+            }
+            if let Some(last) = messages.last_mut()
+                && last.role == role
+                && last.acp_id.is_none()
+                && last.submission.is_some()
+            {
+                let last = Arc::make_mut(last);
+                last.acp_id = Some(acp_id.clone());
+                return (messages.len() - 1, false);
+            }
+        } else if let Some(last) = messages.last()
+            && last.role == role
+            && last.acp_id.is_none()
+        {
+            return (messages.len() - 1, false);
         }
-        (messages.len() - 1, opened)
+        let index = messages.len();
+        messages.push(Arc::new(Message {
+            id: next_message_id(),
+            acp_id: acp_id.cloned(),
+            role,
+            content: Vec::new(),
+            submission: None,
+        }));
+        (index, true)
     }
 
-    fn last_blocks(&mut self) -> &mut Vec<MessageContent> {
+    fn message_blocks(&mut self, index: usize) -> &mut Vec<MessageContent> {
         let messages = Arc::make_mut(&mut self.messages);
-        &mut Arc::make_mut(messages.last_mut().expect("a message was just ensured")).content
+        &mut Arc::make_mut(&mut messages[index]).content
     }
 
     fn append(
@@ -191,13 +220,14 @@ impl Transcript {
         role: Role,
         block: Block,
         content: acp::ContentBlock,
+        message_id: Option<acp::MessageId>,
     ) -> Vec<TranscriptChange> {
         let text = match content {
             acp::ContentBlock::Text(text) => text.text,
-            other => return self.attach(role, other),
+            other => return self.attach(role, other, message_id),
         };
-        let (index, opened) = self.blocks(role);
-        let blocks = self.last_blocks();
+        let (index, opened) = self.blocks(role, message_id.as_ref());
+        let blocks = self.message_blocks(index);
         let same = match (block, blocks.last_mut()) {
             (Block::Text, Some(MessageContent::Text(existing))) => Some(existing),
             (Block::Thinking, Some(MessageContent::Thinking(existing))) => Some(existing),
@@ -217,12 +247,17 @@ impl Transcript {
         }]
     }
 
-    fn attach(&mut self, role: Role, content: acp::ContentBlock) -> Vec<TranscriptChange> {
+    fn attach(
+        &mut self,
+        role: Role,
+        content: acp::ContentBlock,
+        message_id: Option<acp::MessageId>,
+    ) -> Vec<TranscriptChange> {
         let Some(content) = display(content) else {
             return Vec::new();
         };
-        let (index, opened) = self.blocks(role);
-        self.last_blocks().push(content);
+        let (index, opened) = self.blocks(role, message_id.as_ref());
+        self.message_blocks(index).push(content);
         vec![if opened {
             TranscriptChange::Appended { index }
         } else {
@@ -441,6 +476,65 @@ mod structured_tests {
             &messages[0].content[0],
             MessageContent::Content(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod message_id_tests {
+    use super::{MessageContent, Role, Transcript};
+    use agent_client_protocol::v1::schema as acp;
+
+    fn chunk(text: &str, id: Option<&str>) -> acp::ContentChunk {
+        let chunk = acp::ContentChunk::new(text.to_owned().into());
+        match id {
+            Some(id) => chunk.message_id(acp::MessageId::new(id)),
+            None => chunk,
+        }
+    }
+
+    #[test]
+    fn acp_message_ids_keep_chunks_together_and_split_messages() {
+        let mut transcript = Transcript::new();
+        transcript.apply(acp::SessionUpdate::AgentMessageChunk(chunk(
+            "one",
+            Some("m1"),
+        )));
+        transcript.apply(acp::SessionUpdate::AgentMessageChunk(chunk(
+            " two",
+            Some("m1"),
+        )));
+        transcript.apply(acp::SessionUpdate::AgentMessageChunk(chunk(
+            "three",
+            Some("m2"),
+        )));
+        transcript.apply(acp::SessionUpdate::AgentMessageChunk(chunk("no id", None)));
+
+        let messages = transcript.shared();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].acp_id.as_ref().unwrap().0.as_ref(), "m1");
+        assert_eq!(messages[0].text(), "one two");
+        assert_eq!(messages[1].acp_id.as_ref().unwrap().0.as_ref(), "m2");
+        assert_eq!(messages[1].text(), "three");
+        assert!(messages[2].acp_id.is_none());
+        assert_eq!(messages[2].text(), "no id");
+    }
+
+    #[test]
+    fn a_submission_adopts_the_agents_message_id() {
+        let mut transcript = Transcript::new();
+        let submission = crate::chat::Submission::text("hello");
+        let content = submission.assemble();
+        transcript.push_submission(submission, &content);
+        transcript.apply(acp::SessionUpdate::UserMessageChunk(chunk(
+            "hello",
+            Some("u1"),
+        )));
+
+        let messages = transcript.shared();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[0].acp_id.as_ref().unwrap().0.as_ref(), "u1");
+        assert!(matches!(messages[0].content[0], MessageContent::Text(_)));
     }
 }
 

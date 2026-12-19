@@ -473,7 +473,16 @@ mod tests {
 
         fn messages(&self, cx: &mut TestAppContext) -> Vec<Message> {
             self.wait(cx, |_| true);
-            cx.update(|cx| self.app.read(cx).chat.read(cx).messages().iter().map(|message| (**message).clone()).collect())
+            cx.update(|cx| {
+                self.app
+                    .read(cx)
+                    .chat
+                    .read(cx)
+                    .messages()
+                    .iter()
+                    .map(|message| (**message).clone())
+                    .collect()
+            })
         }
 
         fn session_id(&self, cx: &mut TestAppContext) -> Option<String> {
@@ -683,12 +692,12 @@ mod tests {
 
         harness.type_and_send(cx, "again");
         harness.wait_for_status(cx, AgentStatus::Loading);
-        let Command::Load { session: id, .. } = harness.next(cx) else {
-            panic!("expected a load request");
+        let Command::Resume { session: id, .. } = harness.next(cx) else {
+            panic!("expected a resume request");
         };
         assert_eq!(id, SessionId::new(SESSION));
         harness.send(
-            BackendEvent::Session(SessionEvent::Loaded {
+            BackendEvent::Session(SessionEvent::Resumed {
                 id: SessionId::new(SESSION),
                 options: Vec::new(),
             }),
@@ -710,12 +719,12 @@ mod tests {
         harness.wait_for_status(cx, AgentStatus::Disconnected);
         harness.type_and_send(cx, "keep me");
 
-        let Command::Load { session: id, .. } = harness.next(cx) else {
-            panic!("expected a load request");
+        let Command::Resume { session: id, .. } = harness.next(cx) else {
+            panic!("expected a resume request");
         };
         assert_eq!(id, SessionId::new(SESSION));
         harness.send(
-            BackendEvent::Session(SessionEvent::LoadFailed {
+            BackendEvent::Session(SessionEvent::ResumeFailed {
                 id: SessionId::new(SESSION),
                 message: "reload failed".into(),
             }),

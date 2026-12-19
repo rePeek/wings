@@ -2,12 +2,12 @@
 use crate::acp::{Connection, PendingPermission};
 use crate::chat::client::{AgentClient, Connect};
 use crate::chat::options::AgentOptions;
-use std::collections::HashSet;
 use crate::chat::session::{Agent, AgentStatus};
 use crate::chat::update::AgentUpdate;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
+use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,11 @@ pub enum Command {
         mcp_servers: Vec<McpServer>,
     },
     Load {
+        session: SessionId,
+        working_dir: PathBuf,
+        mcp_servers: Vec<McpServer>,
+    },
+    Resume {
         session: SessionId,
         working_dir: PathBuf,
         mcp_servers: Vec<McpServer>,
@@ -63,6 +68,7 @@ enum Reply {
 enum Kind {
     New,
     Load,
+    Resume,
     List,
     Prompt,
     Config,
@@ -87,6 +93,14 @@ pub enum SessionEvent {
         options: Vec<SessionConfigOption>,
     },
     LoadFailed {
+        id: SessionId,
+        message: String,
+    },
+    Resumed {
+        id: SessionId,
+        options: Vec<SessionConfigOption>,
+    },
+    ResumeFailed {
         id: SessionId,
         message: String,
     },
@@ -115,7 +129,8 @@ pub enum BackendEvent {
     Permission(Box<PendingPermission>),
 }
 
-type Server = Arc<Mutex<Option<agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>>>>;
+type Server =
+    Arc<Mutex<Option<agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>>>>;
 
 pub struct TestClient {
     client: AgentClient,
@@ -124,6 +139,7 @@ pub struct TestClient {
     fake: Arc<Mutex<Vec<JoinHandle<()>>>>,
     server: Server,
     sessions: Arc<Mutex<HashSet<SessionId>>>,
+    close_error: Arc<Mutex<Option<String>>>,
     runtime: Option<Runtime>,
     next_id: Mutex<u64>,
 }
@@ -165,6 +181,7 @@ impl TestClient {
         let fake: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let server: Server = Arc::new(Mutex::new(None));
         let sessions: Arc<Mutex<HashSet<SessionId>>> = Arc::new(Mutex::new(HashSet::new()));
+        let close_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let connect: Connect = {
             let calls = calls.clone();
             let answers = answers.clone();
@@ -172,6 +189,7 @@ impl TestClient {
             let spawned = handle.clone();
             let server = server.clone();
             let sessions = sessions.clone();
+            let close_error = close_error.clone();
             Arc::new(move || {
                 let calls = calls.clone();
                 let connection_answers = Answers::default();
@@ -181,6 +199,7 @@ impl TestClient {
                 let capabilities = capabilities.clone();
                 let server = server.clone();
                 let server_sessions = sessions.clone();
+                let close_error = close_error.clone();
                 Box::pin(async move {
                     let (client_side, agent_side) = Channel::duplex();
                     let fake_task = spawned.spawn(async move {
@@ -191,6 +210,7 @@ impl TestClient {
                             capabilities,
                             server,
                             server_sessions,
+                            close_error,
                         )
                         .await;
                     });
@@ -207,6 +227,7 @@ impl TestClient {
             fake,
             server,
             sessions,
+            close_error,
             runtime,
             next_id: Mutex::new(0),
         }
@@ -214,6 +235,10 @@ impl TestClient {
 
     pub fn client(&self) -> &AgentClient {
         &self.client
+    }
+
+    pub fn fail_next_close(&self, message: &str) {
+        *self.close_error.lock().expect("close error") = Some(message.to_owned());
     }
 
     pub async fn create(&self) -> Agent {
@@ -286,9 +311,9 @@ impl TestClient {
                     tokio::spawn(async move {
                         let response = match connection.send_request(request).block_task().await {
                             Ok(response) => response,
-                            Err(_) => RequestPermissionResponse::new(
-                                RequestPermissionOutcome::Cancelled,
-                            ),
+                            Err(_) => {
+                                RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+                            }
                         };
                         let _ = reply.send(response);
                     });
@@ -323,6 +348,10 @@ impl TestClient {
                 self.answer(Kind::Load, Reply::Loaded { options })
             }
             SessionEvent::LoadFailed { id: _, message } => self.fail(Kind::Load, message),
+            SessionEvent::Resumed { id: _, options } => {
+                self.answer(Kind::Resume, Reply::Loaded { options })
+            }
+            SessionEvent::ResumeFailed { id: _, message } => self.fail(Kind::Resume, message),
             SessionEvent::Finished { id: _, result } => {
                 self.answer(Kind::Prompt, Reply::Prompt(result))
             }
@@ -462,6 +491,7 @@ async fn serve(
     capabilities: AgentCapabilities,
     server: Server,
     sessions: Arc<Mutex<HashSet<SessionId>>>,
+    close_error: Arc<Mutex<Option<String>>>,
 ) -> Result<(), Error> {
     fn slot(answers: &Answers, kind: Kind) -> oneshot::Receiver<Reply> {
         let (answer, reply) = oneshot::channel();
@@ -484,6 +514,8 @@ async fn serve(
     let new_answers = answers.clone();
     let load_calls = calls.clone();
     let load_answers = answers.clone();
+    let resume_calls = calls.clone();
+    let resume_answers = answers.clone();
     let list_calls = calls.clone();
     let list_answers = answers.clone();
     let prompt_calls = calls.clone();
@@ -557,6 +589,29 @@ async fn serve(
                             responder.respond_with_error(refused(message))
                         }
                         _ => responder.respond_with_error(refused("no history".to_owned())),
+                    }
+                })?;
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ResumeSessionRequest, responder, cx| {
+                let reply = slot(&resume_answers, Kind::Resume);
+                let _ = resume_calls.try_send(Command::Resume {
+                    session: request.session_id,
+                    working_dir: request.cwd,
+                    mcp_servers: request.mcp_servers,
+                });
+                cx.spawn(async move {
+                    match reply.await {
+                        Ok(Reply::Loaded { options }) => responder
+                            .respond(ResumeSessionResponse::new().config_options(options))
+                            .map_err(Error::into_internal_error),
+                        Ok(Reply::Failed(message)) => {
+                            responder.respond_with_error(refused(message))
+                        }
+                        _ => responder.respond_with_error(refused("no session".to_owned())),
                     }
                 })?;
                 Ok(())
@@ -657,9 +712,16 @@ async fn serve(
         )
         .on_receive_request(
             async move |request: CloseSessionRequest, responder, _cx| {
-                close_sessions.lock().expect("sessions").remove(&request.session_id);
+                close_sessions
+                    .lock()
+                    .expect("sessions")
+                    .remove(&request.session_id);
                 let _ = close_calls.try_send(Command::Close(request.session_id));
-                responder.respond(CloseSessionResponse::new())
+                if let Some(message) = close_error.lock().expect("close error").take() {
+                    responder.respond_with_error(refused(message))
+                } else {
+                    responder.respond(CloseSessionResponse::new())
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )

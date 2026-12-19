@@ -5,7 +5,6 @@
 //! a copy of its published snapshot; a blank conversation has no agent until its
 //! first prompt is sent, so the window can open without waiting on the backend.
 
-
 #[cfg(test)]
 pub(crate) mod api_tests;
 pub(crate) mod client;

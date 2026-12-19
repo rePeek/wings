@@ -284,6 +284,7 @@ mod tests {
                 cx.new(|_| MessageView {
                     message: Message {
                         id: MessageId::new(1),
+                        acp_id: None,
                         role: Role::User,
                         content: Vec::new(),
                         submission: Some(Arc::new(Submission {

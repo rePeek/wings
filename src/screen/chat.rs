@@ -442,6 +442,7 @@ mod tests {
         (0..count)
             .map(|ix| Message {
                 id: MessageId::new(base + ix as u64),
+                acp_id: None,
                 role: Role::Assistant,
                 content: vec![MessageContent::Text(format!("{prefix}: Message {ix}"))],
                 submission: None,
@@ -520,6 +521,7 @@ mod tests {
         let mut more = streamed.clone();
         more.push(Message {
             id: MessageId::new(999),
+            acp_id: None,
             role: Role::Assistant,
             content: vec![MessageContent::Text("more output".into())],
             submission: None,

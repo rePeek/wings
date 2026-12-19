@@ -1,17 +1,23 @@
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, Responder};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::chat::permission::PermissionId;
 
+enum PermissionReply {
+    Responder(Box<Responder<RequestPermissionResponse>>),
+    #[cfg(test)]
+    Test(oneshot::Sender<RequestPermissionResponse>),
+}
+
 pub(crate) struct PendingPermission {
     id: PermissionId,
     request: RequestPermissionRequest,
-    reply: oneshot::Sender<RequestPermissionResponse>,
+    reply: PermissionReply,
 }
 
 impl PendingPermission {
@@ -30,12 +36,12 @@ impl PendingPermission {
 
     pub(crate) fn new(
         request: RequestPermissionRequest,
-        reply: oneshot::Sender<RequestPermissionResponse>,
+        responder: Responder<RequestPermissionResponse>,
     ) -> Self {
         Self {
             id: PermissionId::next(),
             request,
-            reply,
+            reply: PermissionReply::Responder(Box::new(responder)),
         }
     }
 
@@ -46,7 +52,10 @@ impl PendingPermission {
         RequestPermissionRequest,
         oneshot::Sender<RequestPermissionResponse>,
     ) {
-        (self.request, self.reply)
+        let PermissionReply::Test(reply) = self.reply else {
+            panic!("test permission must use a test reply");
+        };
+        (self.request, reply)
     }
 
     #[cfg(test)]
@@ -57,26 +66,36 @@ impl PendingPermission {
         Self {
             id: PermissionId::next(),
             request,
-            reply,
+            reply: PermissionReply::Test(reply),
         }
     }
 
     pub(crate) fn select(self, id: Option<PermissionOptionId>) {
-        let outcome = id
-            .and_then(|id| {
-                self.request
-                    .options
-                    .iter()
-                    .find(|option| option.option_id == id)
-            })
-            .map(|option| {
-                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                    option.option_id.clone(),
-                ))
-            })
-            .unwrap_or(RequestPermissionOutcome::Cancelled);
-        let _ = self.reply.send(RequestPermissionResponse::new(outcome));
+        let outcome = permission_outcome(&self.request, id);
+        let response = RequestPermissionResponse::new(outcome);
+        match self.reply {
+            PermissionReply::Responder(responder) => {
+                let _ = responder.respond(response);
+            }
+            #[cfg(test)]
+            PermissionReply::Test(reply) => {
+                let _ = reply.send(response);
+            }
+        }
     }
+}
+
+fn permission_outcome(
+    request: &RequestPermissionRequest,
+    id: Option<PermissionOptionId>,
+) -> RequestPermissionOutcome {
+    id.and_then(|id| request.options.iter().find(|option| option.option_id == id))
+        .map(|option| {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                option.option_id.clone(),
+            ))
+        })
+        .unwrap_or(RequestPermissionOutcome::Cancelled)
 }
 
 fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
@@ -96,12 +115,13 @@ struct ConnectionInner {
     caps: Arc<AgentCapabilities>,
     stop: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), Error>>>>,
-    ended: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Clone for Connection {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -122,37 +142,25 @@ impl Connection {
     ) -> Result<Self, String> {
         let (ready, ready_rx) = oneshot::channel();
         let (stop, stop_rx) = oneshot::channel::<()>();
-        let (ended_tx, ended) = tokio::sync::watch::channel(false);
 
-        let mut task = tokio::spawn({
-            let ended_tx = ended_tx.clone();
-            async move {
-                let result = Client
-                    .v1()
-                    .connect_with(
-                        transport,
-                        move |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
-                            let _ = ready.send(connection);
-                            let _ = stop_rx.await;
-                            Ok(())
-                        },
-                    )
-                    .await;
-                let _ = ended_tx.send(true);
-                result
-            }
+        let mut task = tokio::spawn(async move {
+            Client
+                .v1()
+                .connect_with(
+                    transport,
+                    move |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
+                        let _ = ready.send(connection);
+                        let _ = stop_rx.await;
+                        Ok(())
+                    },
+                )
+                .await
         });
 
         let initialize = async {
             let Ok(to) = ready_rx.await else {
                 return std::future::pending().await;
             };
-            let watch = to.clone();
-            let ended_watch = ended_tx.clone();
-            tokio::spawn(async move {
-                watch.incoming_closed().await;
-                let _ = ended_watch.send(true);
-            });
             let request = InitializeRequest::new(ProtocolVersion::V1);
             let response = to
                 .send_request(request)
@@ -188,7 +196,6 @@ impl Connection {
                 caps: Arc::new(caps),
                 stop: std::sync::Mutex::new(Some(stop)),
                 task: tokio::sync::Mutex::new(Some(task)),
-                ended,
             }),
         })
     }
@@ -205,6 +212,10 @@ impl Connection {
         self.inner.caps.load_session
     }
 
+    pub(crate) fn supports_resume(&self) -> bool {
+        self.inner.caps.session_capabilities.resume.is_some()
+    }
+
     pub(crate) fn supports_list(&self) -> bool {
         self.inner.caps.session_capabilities.list.is_some()
     }
@@ -214,15 +225,14 @@ impl Connection {
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        !*self.inner.ended.borrow()
+        !self.inner.to.is_incoming_closed() && self.inner.to.termination().is_none()
     }
 
     pub(crate) async fn terminated(&self) {
-        let mut ended = self.inner.ended.clone();
-        while !*ended.borrow() {
-            if ended.changed().await.is_err() {
-                break;
-            }
+        let to = &self.inner.to;
+        tokio::select! {
+            _ = to.incoming_closed() => {}
+            _ = to.terminated() => {}
         }
     }
 
@@ -294,8 +304,7 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_initialize_times_out_and_releases_the_connection() {
         let (transport, _silent_peer) = agent_client_protocol::Channel::duplex();
-        let result =
-            Connection::open_with_timeout(transport, Duration::from_millis(50)).await;
+        let result = Connection::open_with_timeout(transport, Duration::from_millis(50)).await;
         let Err(error) = result else {
             panic!("a silent peer cannot finish initialization");
         };

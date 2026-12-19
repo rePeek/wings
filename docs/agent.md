@@ -64,7 +64,7 @@ agent crate 把过去混在一起的三件事分开：
 - **关闭（close）**——`agent.close().await` 要求 agent 空闲；成功后该 `Agent` 进入 `Closed`，不能再用于提示，本地状态释放且后端收到 `session/close`（若支持）。
 - **删除（delete）**——移除已存历史。这里永远不做；那是 Goose 的文件。
 
-一个已存会话最多只有一个 agent：`client.open()` 调用两次返回同一个，且只为它跑一次 `session/load`。丢失连接的 agent 会先回到 `Loading` 再重新加载，所以在会话被取回期间不会有东西看起来是空闲的。
+一个已存会话最多只有一个 agent：`client.open()` 调用两次返回同一个，且只为它跑一次 `session/load`。丢失连接的 agent 先进入 `Disconnected`；恢复时优先使用 `session/resume`（保留后端上下文、不重传历史），后端不支持或会话不可恢复时回退到 `session/load`。重新加载会恢复会话保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。
 
 用 `client.list_sessions(request)` 直接发送 `schema::ListSessionsRequest` 并拿回 `schema::ListSessionsResponse`；`cwd` 过滤、首页 cursor 与翻页条件都由调用方原样携带。
 
@@ -74,4 +74,4 @@ ACP 启动有 15 秒上限，包含初始化。连接清理最多等 SDK 任务�
 
 用 `agent.submit(submission).await?` 直接等待并返回该轮的 `TurnResult`，不需要再读 transcript 猜测归属。`TurnResult` 包含本轮的 `id`、`outcome` 与在结算时固定下来的 `messages`。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。取消用 `agent.cancel().await?`。
 
-transcript 是共享的，不是整段复制的：`AgentUpdate::messages()` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。
+transcript 是共享的，不是整段复制的：`AgentUpdate::messages()` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`；同一条 ACP 消息的后续 chunk 按 ID 合并，没有 ID 时沿用角色相邻消息的回退规则。

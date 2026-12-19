@@ -140,3 +140,17 @@ async fn the_client_lists_and_resumes_stored_sessions() {
     }
     client.shutdown().await.expect("the runtime stops");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_client_shutdown_does_not_deadlock() {
+    use crate::chat::client::Connect;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let connect: Connect = Arc::new(|| Box::pin(async { Err("unused".to_owned()) }));
+    let client = AgentClient::start_with_connect(connect).expect("managed client");
+    tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+        .await
+        .expect("shutdown deadlocked")
+        .expect("shutdown succeeds");
+}

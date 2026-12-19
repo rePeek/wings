@@ -211,10 +211,12 @@ impl Agent {
         id: PermissionId,
         selection: Option<acp::PermissionOptionId>,
     ) -> Result<(), AgentError> {
-        ask_session(&self.lifetime.commands, |reply| SessionCommand::ResolvePermission {
-            id,
-            selection,
-            reply,
+        ask_session(&self.lifetime.commands, |reply| {
+            SessionCommand::ResolvePermission {
+                id,
+                selection,
+                reply,
+            }
         })
         .await
     }
@@ -250,10 +252,8 @@ impl Agent {
         id: acp::SessionConfigId,
         value: acp::SessionConfigOptionValue,
     ) -> Result<(), AgentError> {
-        ask_session(&self.lifetime.commands, |reply| SessionCommand::SetConfigOption {
-            id,
-            value,
-            reply,
+        ask_session(&self.lifetime.commands, |reply| {
+            SessionCommand::SetConfigOption { id, value, reply }
         })
         .await
     }
@@ -396,6 +396,7 @@ struct PendingConfigChoice {
 pub(crate) struct SessionState {
     session_id: acp::SessionId,
     working_dir: PathBuf,
+    mcp_servers: Vec<acp::McpServer>,
     requested: ModelConfig,
     model: ModelConfig,
     model_refused: Option<AgentError>,
@@ -422,6 +423,7 @@ impl SessionState {
         Self {
             session_id,
             working_dir: options.working_dir.unwrap_or_default(),
+            mcp_servers: options.mcp_servers,
             requested: options.model,
             model: ModelConfig::default(),
             model_refused: None,
@@ -450,8 +452,16 @@ impl SessionState {
         state
     }
 
+    pub(crate) fn error(&self) -> Option<&AgentError> {
+        self.error.as_ref()
+    }
+
     pub(crate) fn working_dir(&self) -> &std::path::Path {
         &self.working_dir
+    }
+
+    pub(crate) fn mcp_servers(&self) -> &[acp::McpServer] {
+        &self.mcp_servers
     }
 
     pub(crate) fn session_id(&self) -> &acp::SessionId {
@@ -596,11 +606,11 @@ impl SessionState {
         transition
     }
 
-    pub(crate) fn restore(
+    pub(crate) fn begin_restore(
         &mut self,
         config_options: Vec<acp::SessionConfigOption>,
         transcript: Transcript,
-    ) -> Transition {
+    ) {
         self.transcript = transcript;
         self.replace_options(config_options);
         self.error = None;
@@ -610,6 +620,9 @@ impl SessionState {
         } else {
             model_configuration_steps(&self.requested)
         };
+    }
+
+    pub(crate) fn finish_restore(&mut self) -> Transition {
         let mut transition = Transition::default().transcript_change(TranscriptChange::Reset);
         transition.merge(self.status_transition(AgentStatus::Idle));
         transition.merge(self.advance_model_configuration());
@@ -1042,7 +1055,12 @@ impl SessionState {
         let messages = active
             .start
             .map(|start| self.transcript.shared()[start..].to_vec())
-            .map(|messages| messages.into_iter().map(|message| (*message).clone()).collect())
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .map(|message| (*message).clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let result = TurnResult {
             id: active.id,
@@ -1071,7 +1089,6 @@ impl SessionState {
             self.model_refused = None;
         }
     }
-
 }
 
 pub(crate) struct SessionEntry {
@@ -1095,11 +1112,7 @@ impl SessionEntry {
         };
         let (updates, receiver) = watch::channel(Arc::new(initial));
         let lifetime = Arc::new(Lifetime { commands });
-        let handle = Agent::new(
-            state.session_id().clone(),
-            receiver,
-            lifetime.clone(),
-        );
+        let handle = Agent::new(state.session_id().clone(), receiver, lifetime.clone());
         (
             Self {
                 state,

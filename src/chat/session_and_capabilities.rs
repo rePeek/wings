@@ -386,3 +386,235 @@ async fn cancellation_and_backend_failure_settle_the_turn() {
     assert!(matches!(result.outcome, TurnOutcome::Failed(_)));
     assert_eq!(agent.status(), AgentStatus::Idle);
 }
+
+fn identified_chunk(text: &str, id: &str) -> agent_client_protocol::v1::schema::ContentChunk {
+    use agent_client_protocol::v1::schema::{ContentChunk, MessageId};
+    ContentChunk::new(text.to_owned().into()).message_id(MessageId::new(id))
+}
+
+fn notification(
+    session: &SessionId,
+    update: agent_client_protocol::v1::schema::SessionUpdate,
+) -> BackendEvent {
+    BackendEvent::Session(SessionEvent::Update(Box::new(
+        agent_client_protocol::v1::schema::SessionNotification::new(session.clone(), update),
+    )))
+}
+
+#[tokio::test]
+async fn reconnect_resumes_without_losing_the_transcript_and_replays_mcp_servers() {
+    use agent_client_protocol::v1::schema::SessionUpdate;
+
+    let backend = TestClient::start();
+    let working_dir = PathBuf::from("/tmp/wings-project");
+    let server: McpServer = serde_json::from_value(json!({
+        "name": "tools", "command": "/bin/tools", "args": [], "env": []
+    }))
+    .unwrap();
+    let agent = backend
+        .create_with(AgentOptions {
+            working_dir: Some(working_dir.clone()),
+            mcp_servers: vec![server.clone()],
+            ..Default::default()
+        })
+        .await;
+
+    let first = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("first").await })
+    };
+    let Command::Prompt { session, .. } = backend.next().await else {
+        panic!("expected prompt")
+    };
+    backend
+        .feed(notification(
+            &session,
+            SessionUpdate::AgentMessageChunk(identified_chunk("answer one", "a1")),
+        ))
+        .await;
+    backend.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+    let result = first.await.unwrap().unwrap();
+    assert_eq!(result.answer(), "answer one");
+
+    backend
+        .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+        .await;
+    backend.wait_status(&agent, AgentStatus::Disconnected).await;
+
+    let second = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("second").await })
+    };
+    let Command::Resume {
+        session: resumed,
+        working_dir: dir,
+        mcp_servers,
+    } = backend.next().await
+    else {
+        panic!("expected resume")
+    };
+    assert_eq!(resumed, session);
+    assert_eq!(dir, working_dir);
+    assert_eq!(mcp_servers, vec![server]);
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Resumed {
+            id: resumed,
+            options: vec![],
+        }))
+        .await;
+    let Command::Prompt {
+        session: prompted, ..
+    } = backend.next().await
+    else {
+        panic!("expected prompt after resume")
+    };
+    assert_eq!(prompted, session);
+    backend
+        .feed(notification(
+            &session,
+            SessionUpdate::AgentMessageChunk(identified_chunk("answer two", "a2")),
+        ))
+        .await;
+    backend.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+    let result = second.await.unwrap().unwrap();
+    assert_eq!(result.answer(), "answer two");
+
+    let texts: Vec<_> = agent
+        .current()
+        .messages()
+        .iter()
+        .map(|message| message.text())
+        .collect();
+    assert_eq!(texts, ["first", "answer one", "second", "answer two"]);
+}
+
+#[tokio::test]
+async fn load_fallback_replaces_local_history_with_the_replayed_transcript() {
+    use agent_client_protocol::v1::schema::{AgentCapabilities, SessionUpdate};
+
+    let backend = TestClient::with_capabilities(AgentCapabilities::new().load_session(true));
+    let agent = backend.open_session("session").await;
+    let first = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("first").await })
+    };
+    let Command::Prompt { session, .. } = backend.next().await else {
+        panic!("expected prompt")
+    };
+    backend
+        .feed(notification(
+            &session,
+            SessionUpdate::AgentMessageChunk(identified_chunk("answer one", "a1")),
+        ))
+        .await;
+    backend.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+    first.await.unwrap().unwrap();
+
+    backend
+        .feed(BackendEvent::Connection(ConnectionEvent::Disconnected))
+        .await;
+    backend.wait_status(&agent, AgentStatus::Disconnected).await;
+
+    let second = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.submit("second").await })
+    };
+    let Command::Load {
+        session: loaded,
+        mcp_servers,
+        ..
+    } = backend.next().await
+    else {
+        panic!("expected load")
+    };
+    assert_eq!(loaded, session);
+    assert!(mcp_servers.is_empty());
+    backend
+        .feed(notification(
+            &session,
+            SessionUpdate::UserMessageChunk(identified_chunk("first", "u1")),
+        ))
+        .await;
+    backend
+        .feed(notification(
+            &session,
+            SessionUpdate::AgentMessageChunk(identified_chunk("answer one", "a1")),
+        ))
+        .await;
+    backend
+        .feed(BackendEvent::Session(SessionEvent::Loaded {
+            id: session.clone(),
+            options: vec![],
+        }))
+        .await;
+    let Command::Prompt { .. } = backend.next().await else {
+        panic!("expected prompt after load")
+    };
+    backend
+        .feed(notification(
+            &session,
+            SessionUpdate::AgentMessageChunk(identified_chunk("answer two", "a2")),
+        ))
+        .await;
+    backend.stream_then_finish(&[], Ok(PromptResponse::new(AcpStopReason::EndTurn)));
+    let result = second.await.unwrap().unwrap();
+    assert_eq!(result.answer(), "answer two");
+
+    let texts: Vec<_> = agent
+        .current()
+        .messages()
+        .iter()
+        .map(|message| message.text())
+        .collect();
+    assert_eq!(texts, ["first", "answer one", "second", "answer two"]);
+}
+
+#[tokio::test]
+async fn a_rejected_config_option_is_reported_to_the_caller() {
+    let backend = TestClient::start();
+    let agent = backend
+        .open_session_with(
+            "cfg",
+            vec![option(json!({
+                "id": "model", "name": "Model", "type": "select", "currentValue": "a",
+                "options": [
+                    {"value": "a", "name": "A"},
+                    {"value": "b", "name": "B"}
+                ]
+            }))],
+        )
+        .await;
+    let apply = {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            agent
+                .set_config_option(
+                    SessionConfigId::new("model"),
+                    SessionConfigOptionValue::value_id("b"),
+                )
+                .await
+        })
+    };
+    let Command::SetConfigOption { session, .. } = backend.next().await else {
+        panic!("expected config option")
+    };
+    backend
+        .feed(BackendEvent::Session(SessionEvent::ConfigFailed {
+            id: session,
+            message: "rejected".into(),
+        }))
+        .await;
+    let error = apply.await.unwrap().expect_err("config rejected");
+    assert!(error.message().contains("rejected"));
+    assert_eq!(agent.status(), AgentStatus::Idle);
+}
+
+#[tokio::test]
+async fn a_rejected_close_keeps_the_session_open() {
+    let backend = TestClient::start();
+    let agent = backend.open_session("close").await;
+    backend.fail_next_close("busy");
+    let error = agent.close().await.expect_err("close rejected");
+    assert!(error.message().contains("busy"));
+    assert_eq!(agent.status(), AgentStatus::Idle);
+}

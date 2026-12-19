@@ -92,7 +92,10 @@ mod tests {
         queue.request(two);
 
         let first = queue.view().expect("first active");
-        assert_eq!(first.request.options[0].kind, acp::PermissionOptionKind::AllowOnce);
+        assert_eq!(
+            first.request.options[0].kind,
+            acp::PermissionOptionKind::AllowOnce
+        );
         assert!(queue.resolve(first.id, Some("allow".into())));
         one_reply.assert_selected("allow");
         two_reply.assert_pending();

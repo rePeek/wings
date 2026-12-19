@@ -40,7 +40,6 @@ impl ModelConfig {
         self.thinking_effort = Some(effort.into());
         self
     }
-
 }
 
 fn named(value: &str) -> Option<&str> {
