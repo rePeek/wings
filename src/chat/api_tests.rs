@@ -1,8 +1,8 @@
-use crate::agent::agent::{TurnId, TurnOutcome, TurnResult};
-use crate::agent::options::AgentOptions;
-use crate::agent::schema::{ContentBlock, StopReason};
-use crate::agent::transcript::{Message, TranscriptChange, TranscriptSnapshot};
-use crate::agent::{
+use crate::chat::options::AgentOptions;
+use crate::chat::schema::{ContentBlock, StopReason};
+use crate::chat::session::{TurnId, TurnOutcome, TurnResult};
+use crate::chat::transcript::{Message, TranscriptChange, TranscriptSnapshot};
+use crate::chat::{
     Agent, AgentClient, AgentSnapshot, AgentStatus, AgentUpdate, Launch, ModelConfig, Submission,
 };
 
@@ -106,7 +106,7 @@ async fn an_agent_runs_a_turn_on_a_real_goose() {
 #[tokio::test]
 #[ignore = "spawns goose acp; lists and resumes stored sessions"]
 async fn the_client_lists_and_resumes_stored_sessions() {
-    use crate::agent::schema::ListSessionsRequest;
+    use crate::chat::schema::ListSessionsRequest;
     let client = AgentClient::start_with(Launch {
         goose_root: std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
         working_dir: std::env::current_dir().ok(),

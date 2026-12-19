@@ -1,7 +1,7 @@
 use super::message::{self, MessageView};
-use crate::agent::{AgentStatus, Message, TranscriptChange};
 use crate::chat::ConfigOption;
-use crate::chat::{Chat, ChatEffect, ChatEvent};
+use crate::chat::{AgentStatus, Message, TranscriptChange};
+use crate::chat::{Chat, ChatEvent};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName,
@@ -20,7 +20,6 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChatState {
     pub(crate) state: AgentStatus,
-    pub(crate) has_session: bool,
     pub(crate) error: Option<SharedString>,
     /// The agent's options as last read. Part of the state so a new value
     /// repaints the composer even when nothing else changed.
@@ -57,7 +56,7 @@ impl ChatScreen {
                 this.submit(window, cx);
             }
         });
-        let chat_subscription = cx.observe(&chat, |this, _, cx| this.sync_from_chat(cx));
+        let chat_subscription = cx.observe(&chat, |this, _, cx| this.sync_header(cx));
         // What the agent says about a prompt and about the transcript arrives as
         // events, so a streamed chunk touches one message instead of the history.
         let chat_events = cx.subscribe_in(
@@ -75,7 +74,6 @@ impl ChatScreen {
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             state: ChatState {
                 state: AgentStatus::Idle,
-                has_session: false,
                 error: None,
                 config: Rc::default(),
                 configuring: false,
@@ -90,18 +88,11 @@ impl ChatScreen {
         screen
     }
 
-    /// Keeps the header in step with the chat's snapshot. The transcript is not
-    /// touched here: it changes through [`ChatEvent::Transcript`].
-    fn sync_from_chat(&mut self, cx: &mut Context<Self>) {
-        self.sync_header(cx);
-    }
-
     fn sync_header(&mut self, cx: &mut Context<Self>) {
         let state = {
             let chat = self.chat.read(cx);
             ChatState {
                 state: chat.state(),
-                has_session: true,
                 error: chat.error().map(|error| error.message().to_owned().into()),
                 config: chat.config_options(),
                 configuring: chat.configuring(),
@@ -124,9 +115,9 @@ impl ChatScreen {
         };
         if index < self.messages.len() {
             let view = self.messages[index].clone();
-            if view.read(cx).message != *message {
+            if view.read(cx).message != **message {
                 view.update(cx, |view, cx| {
-                    view.message = message.clone();
+                    view.message = (**message).clone();
                     cx.notify();
                 });
                 self.scroll.update(cx, |scroll, cx| {
@@ -139,7 +130,7 @@ impl ChatScreen {
             return self.reload(cx);
         }
         let scroll = self.scroll.downgrade();
-        let appended = cx.new(|_| MessageView::new(message.clone(), scroll, index));
+        let appended = cx.new(|_| MessageView::new((**message).clone(), scroll, index));
         let mut views = self.messages.as_ref().clone();
         views.push(appended);
         self.messages = Rc::new(views);
@@ -151,7 +142,8 @@ impl ChatScreen {
     /// Replaces the transcript; message views keep their identity by id.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let messages = self.chat.read(cx).messages();
-        self.sync(&messages, cx);
+        let owned: Vec<Message> = messages.iter().map(|message| (**message).clone()).collect();
+        self.sync(&owned, cx);
     }
     pub(crate) fn set_state(&mut self, state: ChatState, cx: &mut Context<Self>) {
         if self.state != state {
@@ -196,19 +188,6 @@ impl ChatScreen {
         self.set_input(&restored, window, cx);
     }
 
-    pub(crate) fn apply_draft(
-        &mut self,
-        effects: Vec<ChatEffect>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for effect in effects {
-            match effect {
-                ChatEffect::ClearDraft => self.clear_input(window, cx),
-            }
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn draft(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
@@ -230,8 +209,9 @@ impl ChatScreen {
         if text.trim().is_empty() {
             return;
         }
-        let effects = self.chat.update(cx, |chat, cx| chat.send(text, cx));
-        self.apply_draft(effects, window, cx);
+        if self.chat.update(cx, |chat, cx| chat.send(text, cx)) {
+            self.clear_input(window, cx);
+        }
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -427,10 +407,10 @@ impl Render for ChatScreen {
 #[cfg(test)]
 mod tests {
     use super::ChatScreen;
-    use crate::agent::schema::SessionId;
-    use crate::agent::testing::{Command, SessionEvent, TestClient};
-    use crate::agent::{Message, MessageContent, MessageId, ModelConfig, Role};
     use crate::chat::Chat;
+    use crate::chat::schema::SessionId;
+    use crate::chat::testing::{Command, SessionEvent, TestClient};
+    use crate::chat::{Message, MessageContent, MessageId, ModelConfig, Role};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
 
@@ -577,7 +557,7 @@ mod tests {
             }
         };
         assert!(matches!(next(cx), Command::New { .. }));
-        agents.feed_blocking(crate::agent::testing::BackendEvent::Session(
+        agents.feed_blocking(crate::chat::testing::BackendEvent::Session(
             SessionEvent::Created {
                 id: SessionId::new("stream-session"),
                 options: Vec::new(),
@@ -597,12 +577,12 @@ mod tests {
         assert_eq!(views, 2, "one view for the prompt and one for the answer");
     }
 
-    fn feed(agents: &TestClient, event: crate::agent::testing::SessionEvent) {
-        agents.feed_blocking(crate::agent::testing::BackendEvent::Session(event));
+    fn feed(agents: &TestClient, event: crate::chat::testing::SessionEvent) {
+        agents.feed_blocking(crate::chat::testing::BackendEvent::Session(event));
     }
 
-    fn chunk(session: &SessionId, text: &str) -> crate::agent::testing::SessionEvent {
-        crate::agent::testing::SessionEvent::Update(Box::new(
+    fn chunk(session: &SessionId, text: &str) -> crate::chat::testing::SessionEvent {
+        crate::chat::testing::SessionEvent::Update(Box::new(
             agent_client_protocol::v1::schema::SessionNotification::new(
                 agent_client_protocol::v1::schema::SessionId::new(session.to_string()),
                 agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(

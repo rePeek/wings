@@ -1,15 +1,14 @@
-use crate::agent::client::Mail;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
-use crate::agent::permission::PermissionId;
+use crate::chat::permission::PermissionId;
 
-pub struct PendingPermission {
+pub(crate) struct PendingPermission {
     id: PermissionId,
     request: RequestPermissionRequest,
     reply: oneshot::Sender<RequestPermissionResponse>,
@@ -20,12 +19,34 @@ impl PendingPermission {
         self.id
     }
 
+    #[cfg(test)]
     pub(crate) fn session(&self) -> &SessionId {
         &self.request.session_id
     }
 
     pub(crate) fn request(&self) -> RequestPermissionRequest {
         self.request.clone()
+    }
+
+    pub(crate) fn new(
+        request: RequestPermissionRequest,
+        reply: oneshot::Sender<RequestPermissionResponse>,
+    ) -> Self {
+        Self {
+            id: PermissionId::next(),
+            request,
+            reply,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_test_parts(
+        self,
+    ) -> (
+        RequestPermissionRequest,
+        oneshot::Sender<RequestPermissionResponse>,
+    ) {
+        (self.request, self.reply)
     }
 
     #[cfg(test)]
@@ -67,86 +88,71 @@ fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
 }
 
 pub(crate) struct Connection {
+    inner: Arc<ConnectionInner>,
+}
+
+struct ConnectionInner {
     to: agent_client_protocol::v1::ConnectionTo<Agent>,
     caps: Arc<AgentCapabilities>,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<Result<(), Error>>>,
-    task_ended: watch::Receiver<()>,
+    stop: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), Error>>>>,
+    ended: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Clone for Connection {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
 }
 
 impl Connection {
-    pub(crate) async fn open(
-        goose_root: Option<std::path::PathBuf>,
-        mail: async_channel::Sender<Mail>,
-    ) -> Result<Self, String> {
-        Self::open_with(AcpAgent::new(agent_config(goose_root.as_deref())), mail).await
+    pub(crate) async fn open(goose_root: Option<std::path::PathBuf>) -> Result<Self, String> {
+        Self::open_with(AcpAgent::new(agent_config(goose_root.as_deref()))).await
     }
 
     pub(crate) async fn open_with(
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
-        mail: async_channel::Sender<Mail>,
     ) -> Result<Self, String> {
-        Self::open_with_timeout(transport, mail, Duration::from_secs(15)).await
+        Self::open_with_timeout(transport, Duration::from_secs(15)).await
     }
 
     async fn open_with_timeout(
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
-        mail: async_channel::Sender<Mail>,
         deadline: Duration,
     ) -> Result<Self, String> {
         let (ready, ready_rx) = oneshot::channel();
         let (stop, stop_rx) = oneshot::channel::<()>();
-        let (task_running, task_ended) = watch::channel(());
+        let (ended_tx, ended) = tokio::sync::watch::channel(false);
 
-        let session_mail = mail.clone();
-        let permission_mail = mail;
-
-        let mut task = tokio::spawn(async move {
-            let _running = task_running;
-            Client
-                .v1()
-                .on_receive_notification(
-                    async move |notification: SessionNotification, _cx| {
-                        let _ = session_mail.try_send(Mail::Session(Box::new(notification)));
-                        Ok(())
-                    },
-                    agent_client_protocol::on_receive_notification!(),
-                )
-                .on_receive_request(
-                    async move |request: RequestPermissionRequest, responder, _cx| {
-                        let (reply, response) = oneshot::channel();
-                        let _ = permission_mail.try_send(Mail::Permission(Box::new(
-                            PendingPermission {
-                                id: PermissionId::next(),
-                                request,
-                                reply,
-                            },
-                        )));
-                        tokio::spawn(async move {
-                            let response = response.await.unwrap_or_else(|_| {
-                                RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
-                            });
-                            responder.respond(response)
-                        });
-                        Ok(())
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
-                .connect_with(
-                    transport,
-                    move |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
-                        let _ = ready.send(connection);
-                        let _ = stop_rx.await;
-                        Ok(())
-                    },
-                )
-                .await
+        let mut task = tokio::spawn({
+            let ended_tx = ended_tx.clone();
+            async move {
+                let result = Client
+                    .v1()
+                    .connect_with(
+                        transport,
+                        move |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
+                            let _ = ready.send(connection);
+                            let _ = stop_rx.await;
+                            Ok(())
+                        },
+                    )
+                    .await;
+                let _ = ended_tx.send(true);
+                result
+            }
         });
 
         let initialize = async {
             let Ok(to) = ready_rx.await else {
                 return std::future::pending().await;
             };
+            let watch = to.clone();
+            let ended_watch = ended_tx.clone();
+            tokio::spawn(async move {
+                watch.incoming_closed().await;
+                let _ = ended_watch.send(true);
+            });
             let request = InitializeRequest::new(ProtocolVersion::V1);
             let response = to
                 .send_request(request)
@@ -177,43 +183,53 @@ impl Connection {
         };
 
         Ok(Self {
-            to,
-            caps: Arc::new(caps),
-            stop: Some(stop),
-            task: Some(task),
-            task_ended,
+            inner: Arc::new(ConnectionInner {
+                to,
+                caps: Arc::new(caps),
+                stop: std::sync::Mutex::new(Some(stop)),
+                task: tokio::sync::Mutex::new(Some(task)),
+                ended,
+            }),
         })
     }
 
     pub(crate) fn to(&self) -> &agent_client_protocol::v1::ConnectionTo<Agent> {
-        &self.to
+        &self.inner.to
     }
 
     pub(crate) fn capabilities(&self) -> Arc<AgentCapabilities> {
-        self.caps.clone()
+        self.inner.caps.clone()
     }
 
     pub(crate) fn supports_load(&self) -> bool {
-        self.caps.load_session
+        self.inner.caps.load_session
     }
 
     pub(crate) fn supports_list(&self) -> bool {
-        self.caps.session_capabilities.list.is_some()
+        self.inner.caps.session_capabilities.list.is_some()
     }
 
     pub(crate) fn supports_close(&self) -> bool {
-        self.caps.session_capabilities.close.is_some()
+        self.inner.caps.session_capabilities.close.is_some()
     }
 
-    pub(crate) fn closing(&self) -> Closing {
-        Closing {
-            to: self.to.clone(),
-            task_ended: self.task_ended.clone(),
+    pub(crate) fn is_alive(&self) -> bool {
+        !*self.inner.ended.borrow()
+    }
+
+    pub(crate) async fn terminated(&self) {
+        let mut ended = self.inner.ended.clone();
+        while !*ended.borrow() {
+            if ended.changed().await.is_err() {
+                break;
+            }
         }
     }
 
-    pub(crate) async fn end(self) {
-        stop_connection(self.stop, self.task).await;
+    pub(crate) async fn end(&self) {
+        let stop = self.inner.stop.lock().expect("connection stop").take();
+        let task = self.inner.task.lock().await.take();
+        stop_connection(stop, task).await;
     }
 }
 
@@ -234,20 +250,6 @@ async fn stop_connection(
     }
 }
 
-pub(crate) struct Closing {
-    to: agent_client_protocol::v1::ConnectionTo<Agent>,
-    task_ended: watch::Receiver<()>,
-}
-
-impl Closing {
-    pub(crate) async fn wait(mut self) {
-        tokio::select! {
-            _ = self.to.incoming_closed() => {},
-            _ = self.task_ended.changed() => {},
-        }
-    }
-}
-
 fn finished(result: Result<Result<(), Error>, tokio::task::JoinError>) -> String {
     match result {
         Ok(Ok(())) => "the agent stopped before the connection was ready".to_owned(),
@@ -259,7 +261,7 @@ fn finished(result: Result<Result<(), Error>, tokio::task::JoinError>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::testing::fixtures;
+    use crate::chat::testing::fixtures;
 
     #[test]
     fn permission_selection_maps_only_offered_option_ids() {
@@ -292,17 +294,12 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_initialize_times_out_and_releases_the_connection() {
         let (transport, _silent_peer) = agent_client_protocol::Channel::duplex();
-        let (mail, inbox) = async_channel::unbounded();
         let result =
-            Connection::open_with_timeout(transport, mail, Duration::from_millis(50)).await;
+            Connection::open_with_timeout(transport, Duration::from_millis(50)).await;
         let Err(error) = result else {
             panic!("a silent peer cannot finish initialization");
         };
         assert!(error.contains("initialization timed out"), "{error}");
-        assert!(
-            inbox.is_closed(),
-            "the connection task released its callbacks"
-        );
     }
 
     #[tokio::test]

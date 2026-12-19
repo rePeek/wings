@@ -1,4 +1,4 @@
-use crate::agent::schema::SessionInfo;
+use crate::chat::schema::SessionInfo;
 use crate::keys::{PickerDown, PickerOpen, PickerUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{

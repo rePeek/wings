@@ -1,5 +1,5 @@
-use crate::agent::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
-use crate::agent::{Message, MessageContent, Role as MessageRole, Submission};
+use crate::chat::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
+use crate::chat::{Message, MessageContent, Role as MessageRole, Submission};
 use gpui_kit::{
     component::{
         ActiveTheme,
@@ -271,7 +271,7 @@ impl Render for MessageView {
 #[cfg(test)]
 mod tests {
     use super::MessageView;
-    use crate::agent::{Message, MessageId, Role, Submission};
+    use crate::chat::{Message, MessageId, Role, Submission};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
     use std::sync::Arc;

@@ -1,4 +1,4 @@
-mod agent;
+mod acp;
 mod chat;
 mod config;
 mod follow;
@@ -7,7 +7,7 @@ mod model;
 mod screen;
 mod theme;
 
-use self::agent::{AgentClient, Launch};
+use self::chat::{AgentClient, Launch};
 use gpui_kit::*;
 
 fn main() {

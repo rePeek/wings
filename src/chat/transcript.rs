@@ -1,4 +1,4 @@
-use crate::agent::submission::Submission;
+use crate::chat::submission::Submission;
 use agent_client_protocol::v1::schema as acp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,7 @@ fn next_message_id() -> MessageId {
 pub struct MessageId(u64);
 
 impl MessageId {
+    #[cfg(test)]
     pub fn new(value: u64) -> Self {
         Self(value)
     }
@@ -39,6 +40,7 @@ pub struct Message {
 }
 
 impl Message {
+    #[cfg(test)]
     pub fn text(&self) -> String {
         self.content
             .iter()
@@ -74,7 +76,7 @@ enum Block {
 
 #[derive(Clone, Default)]
 pub(crate) struct Transcript {
-    messages: Arc<Vec<Message>>,
+    messages: Arc<Vec<Arc<Message>>>,
 }
 
 impl Transcript {
@@ -82,7 +84,7 @@ impl Transcript {
         Self::default()
     }
 
-    pub(crate) fn shared(&self) -> Arc<Vec<Message>> {
+    pub(crate) fn shared(&self) -> Arc<Vec<Arc<Message>>> {
         self.messages.clone()
     }
 
@@ -96,12 +98,12 @@ impl Transcript {
             blocks.push(MessageContent::Text(String::new()));
         }
         let messages = Arc::make_mut(&mut self.messages);
-        messages.push(Message {
+        messages.push(Arc::new(Message {
             id: next_message_id(),
             role: Role::User,
             content: blocks,
             submission: Some(Arc::new(submission)),
-        });
+        }));
         TranscriptChange::Appended {
             index: messages.len() - 1,
         }
@@ -135,14 +137,15 @@ impl Transcript {
             acp::SessionUpdate::ToolCallUpdate(call) => {
                 let messages = Arc::make_mut(&mut self.messages);
                 for (index, message) in messages.iter_mut().enumerate() {
-                    let Some(MessageContent::Tool(tool)) =
-                        message.content.iter_mut().find(|content| {
-                            matches!(content, MessageContent::Tool(tool) if tool.tool_call_id == call.tool_call_id)
-                        })
-                    else {
+                    let Some(position) = message.content.iter().position(|content| {
+                        matches!(content, MessageContent::Tool(tool) if tool.tool_call_id == call.tool_call_id)
+                    }) else {
                         continue;
                     };
-                    tool.update(call.fields);
+                    let message = Arc::make_mut(message);
+                    if let MessageContent::Tool(tool) = &mut message.content[position] {
+                        tool.update(call.fields);
+                    }
                     return vec![TranscriptChange::Updated { index }];
                 }
                 Vec::new()
@@ -153,12 +156,12 @@ impl Transcript {
 
     fn push_message(&mut self, role: Role, content: MessageContent) -> TranscriptChange {
         let messages = Arc::make_mut(&mut self.messages);
-        messages.push(Message {
+        messages.push(Arc::new(Message {
             id: next_message_id(),
             role,
             content: vec![content],
             submission: None,
-        });
+        }));
         TranscriptChange::Appended {
             index: messages.len() - 1,
         }
@@ -168,21 +171,19 @@ impl Transcript {
         let messages = Arc::make_mut(&mut self.messages);
         let opened = messages.last().map(|message| message.role) != Some(role);
         if opened {
-            messages.push(Message {
+            messages.push(Arc::new(Message {
                 id: next_message_id(),
                 role,
                 content: Vec::new(),
                 submission: None,
-            });
+            }));
         }
         (messages.len() - 1, opened)
     }
 
     fn last_blocks(&mut self) -> &mut Vec<MessageContent> {
-        &mut Arc::make_mut(&mut self.messages)
-            .last_mut()
-            .expect("a message was just ensured")
-            .content
+        let messages = Arc::make_mut(&mut self.messages);
+        &mut Arc::make_mut(messages.last_mut().expect("a message was just ensured")).content
     }
 
     fn append(
@@ -247,33 +248,16 @@ impl std::fmt::Debug for Transcript {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptSnapshot {
-    revision: u64,
-    messages: Arc<Vec<Message>>,
+    messages: Arc<Vec<Arc<Message>>>,
 }
 
 impl TranscriptSnapshot {
-    pub(crate) fn new(revision: u64, messages: Arc<Vec<Message>>) -> Self {
-        Self { revision, messages }
+    pub(crate) fn new(messages: Arc<Vec<Arc<Message>>>) -> Self {
+        Self { messages }
     }
 
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn messages(&self) -> Arc<Vec<Message>> {
+    pub fn messages(&self) -> Arc<Vec<Arc<Message>>> {
         self.messages.clone()
-    }
-
-    pub fn message(&self, index: usize) -> Option<&Message> {
-        self.messages.get(index)
-    }
-
-    pub fn len(&self) -> usize {
-        self.messages.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
     }
 }
 
@@ -321,7 +305,7 @@ mod tests {
             acp::ContentChunk::new("hi".into()),
         ));
         conversation.apply(chunk("hello"));
-        let submission = crate::agent::Submission::text("second");
+        let submission = crate::chat::Submission::text("second");
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         let messages = conversation.shared();
@@ -335,11 +319,11 @@ mod tests {
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
         let mut first = Transcript::new();
-        let submission = crate::agent::Submission::text("one");
+        let submission = crate::chat::Submission::text("one");
         let content = submission.assemble();
         first.push_submission(submission, &content);
         let mut second = Transcript::new();
-        let submission = crate::agent::Submission::text("two");
+        let submission = crate::chat::Submission::text("two");
         let content = submission.assemble();
         second.push_submission(submission, &content);
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
@@ -403,7 +387,7 @@ mod change_tests {
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
-        let submission = crate::agent::Submission::text("next");
+        let submission = crate::chat::Submission::text("next");
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         assert_eq!(
@@ -468,7 +452,7 @@ mod first_block_tests {
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
         let mut conversation = Transcript::new();
-        let submission = crate::agent::Submission::text("please read this");
+        let submission = crate::chat::Submission::text("please read this");
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         assert_eq!(

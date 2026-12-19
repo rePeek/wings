@@ -2,9 +2,9 @@ use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
 use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
-use crate::agent::schema::{ListSessionsRequest, PermissionOptionId, SessionInfo};
-use crate::agent::{AgentClient, ModelConfig, PermissionId, PermissionView};
 use crate::chat::Chat;
+use crate::chat::schema::{ListSessionsRequest, PermissionOptionId, SessionInfo};
+use crate::chat::{AgentClient, ModelConfig, PermissionId, PermissionView};
 use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
@@ -261,7 +261,7 @@ impl MainScreen {
 
     fn apply_listing(
         &mut self,
-        page: Result<crate::agent::schema::ListSessionsResponse, crate::agent::AgentError>,
+        page: Result<crate::chat::schema::ListSessionsResponse, crate::chat::AgentError>,
         first_page: bool,
         cx: &mut Context<Self>,
     ) {
@@ -401,9 +401,9 @@ impl Render for MainScreen {
 #[cfg(test)]
 mod tests {
     use super::MainScreen;
-    use crate::agent::schema::{ListSessionsResponse, SessionId, SessionInfo};
-    use crate::agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use crate::agent::{AgentStatus, Message, ModelConfig};
+    use crate::chat::schema::{ListSessionsResponse, SessionId, SessionInfo};
+    use crate::chat::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
+    use crate::chat::{AgentStatus, Message, ModelConfig};
     use crate::config::Config;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
@@ -473,7 +473,7 @@ mod tests {
 
         fn messages(&self, cx: &mut TestAppContext) -> Vec<Message> {
             self.wait(cx, |_| true);
-            cx.update(|cx| self.app.read(cx).chat.read(cx).messages().as_ref().clone())
+            cx.update(|cx| self.app.read(cx).chat.read(cx).messages().iter().map(|message| (**message).clone()).collect())
         }
 
         fn session_id(&self, cx: &mut TestAppContext) -> Option<String> {
@@ -586,8 +586,8 @@ mod tests {
         )))
     }
 
-    fn prompt_text(content: &[crate::agent::schema::ContentBlock]) -> String {
-        crate::agent::testing::prompt_text(content)
+    fn prompt_text(content: &[crate::chat::schema::ContentBlock]) -> String {
+        crate::chat::testing::prompt_text(content)
     }
 
     #[gpui_kit::test]
@@ -793,7 +793,7 @@ mod tests {
     fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (permission, mut reply) = crate::agent::testing::fixtures::permission(SESSION);
+        let (permission, mut reply) = crate::chat::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).permission.is_some())
@@ -814,7 +814,7 @@ mod tests {
     fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (permission, mut reply) = crate::agent::testing::fixtures::permission("other-session");
+        let (permission, mut reply) = crate::chat::testing::fixtures::permission("other-session");
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
         assert!(harness.no_commands());

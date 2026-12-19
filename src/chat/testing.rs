@@ -1,10 +1,10 @@
 #![allow(dead_code)]
-use crate::agent::acp::{Connection, PendingPermission};
-use crate::agent::agent::{Agent, AgentStatus};
-use crate::agent::client::{AgentClient, AgentRuntime, ClientCommand, Mail};
-use crate::agent::options::AgentOptions;
-use crate::agent::permission::PermissionQueue;
-use crate::agent::update::AgentUpdate;
+use crate::acp::{Connection, PendingPermission};
+use crate::chat::client::{AgentClient, Connect};
+use crate::chat::options::AgentOptions;
+use std::collections::HashSet;
+use crate::chat::session::{Agent, AgentStatus};
+use crate::chat::update::AgentUpdate;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
@@ -115,11 +115,15 @@ pub enum BackendEvent {
     Permission(Box<PendingPermission>),
 }
 
+type Server = Arc<Mutex<Option<agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>>>>;
+
 pub struct TestClient {
     client: AgentClient,
     calls: async_channel::Receiver<Command>,
     answers: Arc<Mutex<Answers>>,
     fake: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    server: Server,
+    sessions: Arc<Mutex<HashSet<SessionId>>>,
     runtime: Option<Runtime>,
     next_id: Mutex<u64>,
 }
@@ -156,41 +160,53 @@ impl TestClient {
             None => tokio::runtime::Handle::current(),
         };
 
-        let (commands, mailbox) = async_channel::unbounded();
-        let queue = PermissionQueue::new();
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
         let fake: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
-        let connect: crate::agent::client::Connect = {
+        let server: Server = Arc::new(Mutex::new(None));
+        let sessions: Arc<Mutex<HashSet<SessionId>>> = Arc::new(Mutex::new(HashSet::new()));
+        let connect: Connect = {
             let calls = calls.clone();
             let answers = answers.clone();
             let tasks = fake.clone();
             let spawned = handle.clone();
-            Arc::new(move |mail| {
+            let server = server.clone();
+            let sessions = sessions.clone();
+            Arc::new(move || {
                 let calls = calls.clone();
                 let connection_answers = Answers::default();
                 *answers.lock().expect("connection answers") = connection_answers.clone();
                 let tasks = tasks.clone();
                 let spawned = spawned.clone();
                 let capabilities = capabilities.clone();
+                let server = server.clone();
+                let server_sessions = sessions.clone();
                 Box::pin(async move {
                     let (client_side, agent_side) = Channel::duplex();
                     let fake_task = spawned.spawn(async move {
-                        let _ = serve(agent_side, calls, connection_answers, capabilities).await;
+                        let _ = serve(
+                            agent_side,
+                            calls,
+                            connection_answers,
+                            capabilities,
+                            server,
+                            server_sessions,
+                        )
+                        .await;
                     });
                     tasks.lock().expect("fake task").push(fake_task);
-                    Connection::open_with(client_side, mail).await
+                    Connection::open_with(client_side).await
                 })
             })
         };
-        let actor = AgentRuntime::for_testing(connect, commands.clone(), queue);
-        handle.spawn(actor.run(mailbox));
 
         Self {
-            client: AgentClient::from_parts(commands, handle.clone()),
+            client: AgentClient::from_parts(handle, connect),
             calls: call_rx,
             answers,
             fake,
+            server,
+            sessions,
             runtime,
             next_id: Mutex::new(0),
         }
@@ -246,29 +262,38 @@ impl TestClient {
     pub async fn feed(&self, event: BackendEvent) {
         match event {
             BackendEvent::Session(SessionEvent::Update(notification)) => {
-                let (reply, handled) = oneshot::channel();
-                let _ = self
-                    .client
-                    .commands_for_tests()
-                    .send(ClientCommand::TestNotice {
-                        mail: Mail::Session(notification),
-                        reply,
-                    })
-                    .await;
-                let _ = handled.await;
+                let connection = self.server.lock().expect("server").clone();
+                if let Some(connection) = connection {
+                    let _ = connection.send_notification(*notification);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             BackendEvent::Connection(ConnectionEvent::Disconnected) => self.disconnect(),
             BackendEvent::Permission(permission) => {
-                let (reply, handled) = oneshot::channel();
-                let _ = self
-                    .client
-                    .commands_for_tests()
-                    .send(ClientCommand::TestNotice {
-                        mail: Mail::Permission(permission),
-                        reply,
-                    })
-                    .await;
-                let _ = handled.await;
+                let request = permission.request();
+                if !self
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .contains(&request.session_id)
+                {
+                    permission.select(None);
+                    return;
+                }
+                let (request, reply) = permission.into_test_parts();
+                let connection = self.server.lock().expect("server").clone();
+                if let Some(connection) = connection {
+                    tokio::spawn(async move {
+                        let response = match connection.send_request(request).block_task().await {
+                            Ok(response) => response,
+                            Err(_) => RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled,
+                            ),
+                        };
+                        let _ = reply.send(response);
+                    });
+                }
+                tokio::task::yield_now().await;
             }
             BackendEvent::Session(event) => self.feed_session(event),
         }
@@ -435,6 +460,8 @@ async fn serve(
     calls: async_channel::Sender<Command>,
     answers: Answers,
     capabilities: AgentCapabilities,
+    server: Server,
+    sessions: Arc<Mutex<HashSet<SessionId>>>,
 ) -> Result<(), Error> {
     fn slot(answers: &Answers, kind: Kind) -> oneshot::Receiver<Reply> {
         let (answer, reply) = oneshot::channel();
@@ -466,10 +493,15 @@ async fn serve(
     let cancel_calls = calls.clone();
     let close_calls = calls;
 
+    let new_sessions = sessions.clone();
+    let load_sessions = sessions.clone();
+    let close_sessions = sessions.clone();
+
     AgentRole
         .v1()
         .on_receive_request(
-            async move |_request: InitializeRequest, responder, _cx| {
+            async move |_request: InitializeRequest, responder, cx| {
+                *server.lock().expect("server") = Some(cx);
                 responder.respond(
                     InitializeResponse::new(ProtocolVersion::V1)
                         .agent_capabilities(capabilities.clone()),
@@ -484,11 +516,15 @@ async fn serve(
                     working_dir: request.cwd,
                     mcp_servers: request.mcp_servers,
                 });
+                let sessions = new_sessions.clone();
                 cx.spawn(async move {
                     match reply.await {
-                        Ok(Reply::Created { id, options }) => responder
-                            .respond(NewSessionResponse::new(id).config_options(options))
-                            .map_err(Error::into_internal_error),
+                        Ok(Reply::Created { id, options }) => {
+                            sessions.lock().expect("sessions").insert(id.clone());
+                            responder
+                                .respond(NewSessionResponse::new(id).config_options(options))
+                                .map_err(Error::into_internal_error)
+                        }
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))
                         }
@@ -502,16 +538,21 @@ async fn serve(
         .on_receive_request(
             async move |request: LoadSessionRequest, responder, cx| {
                 let reply = slot(&load_answers, Kind::Load);
+                let session_id = request.session_id.clone();
                 let _ = load_calls.try_send(Command::Load {
                     session: request.session_id,
                     working_dir: request.cwd,
                     mcp_servers: request.mcp_servers,
                 });
+                let sessions = load_sessions.clone();
                 cx.spawn(async move {
                     match reply.await {
-                        Ok(Reply::Loaded { options }) => responder
-                            .respond(LoadSessionResponse::new().config_options(options))
-                            .map_err(Error::into_internal_error),
+                        Ok(Reply::Loaded { options }) => {
+                            sessions.lock().expect("sessions").insert(session_id);
+                            responder
+                                .respond(LoadSessionResponse::new().config_options(options))
+                                .map_err(Error::into_internal_error)
+                        }
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))
                         }
@@ -616,6 +657,7 @@ async fn serve(
         )
         .on_receive_request(
             async move |request: CloseSessionRequest, responder, _cx| {
+                close_sessions.lock().expect("sessions").remove(&request.session_id);
                 let _ = close_calls.try_send(Command::Close(request.session_id));
                 responder.respond(CloseSessionResponse::new())
             },

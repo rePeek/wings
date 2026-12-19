@@ -1,10 +1,10 @@
-use crate::agent::client::{ClientCommand, ask};
-use crate::agent::model::ModelConfig;
-use crate::agent::options::AgentOptions;
-use crate::agent::permission::{PermissionId, PermissionView};
-use crate::agent::submission::Submission;
-use crate::agent::transcript::{Message, Role, Transcript, TranscriptChange, TranscriptSnapshot};
-use crate::agent::update::{AgentChanges, AgentUpdate};
+use crate::chat::client::{SessionCommand, ask_session};
+use crate::chat::model::ModelConfig;
+use crate::chat::options::AgentOptions;
+use crate::chat::permission::{PermissionId, PermissionView};
+use crate::chat::submission::Submission;
+use crate::chat::transcript::{Message, Role, Transcript, TranscriptChange, TranscriptSnapshot};
+use crate::chat::update::{AgentChanges, AgentUpdate};
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema as acp;
 use std::fmt;
@@ -88,24 +88,6 @@ pub enum TurnOutcome {
     Interrupted,
 }
 
-impl TurnOutcome {
-    pub fn is_failure(&self) -> bool {
-        matches!(self, Self::Rejected(_) | Self::Failed(_))
-    }
-
-    pub fn error(&self) -> Option<&AgentError> {
-        match self {
-            Self::Rejected(rejection) => Some(&rejection.error),
-            Self::Failed(error) => Some(error),
-            _ => None,
-        }
-    }
-
-    pub fn is_unknown(&self) -> bool {
-        matches!(self, Self::Interrupted)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnResult {
     pub id: TurnId,
@@ -114,6 +96,7 @@ pub struct TurnResult {
 }
 
 impl TurnResult {
+    #[cfg(test)]
     pub fn answer(&self) -> String {
         self.messages
             .iter()
@@ -131,14 +114,11 @@ pub struct AgentSnapshot {
     status: AgentStatus,
     session_id: acp::SessionId,
     config_options: Arc<Vec<acp::SessionConfigOption>>,
-    available_commands: Arc<Vec<acp::AvailableCommand>>,
     capabilities: Option<Arc<acp::AgentCapabilities>>,
     permission: Option<PermissionView>,
     error: Option<AgentError>,
     rejection: Option<SubmissionRejection>,
     rejections: u64,
-    completed_turns: u64,
-    outcome: Option<TurnOutcome>,
 }
 
 impl Default for AgentSnapshot {
@@ -148,19 +128,17 @@ impl Default for AgentSnapshot {
             status: AgentStatus::Closed,
             session_id: acp::SessionId::new(""),
             config_options: Arc::default(),
-            available_commands: Arc::default(),
             capabilities: None,
             permission: None,
             error: None,
             rejection: None,
             rejections: 0,
-            completed_turns: 0,
-            outcome: None,
         }
     }
 }
 
 impl AgentSnapshot {
+    #[cfg(test)]
     pub fn model(&self) -> &ModelConfig {
         &self.model
     }
@@ -177,16 +155,13 @@ impl AgentSnapshot {
         self.config_options.clone()
     }
 
+    #[cfg(test)]
     pub fn capabilities(&self) -> Option<&acp::AgentCapabilities> {
         self.capabilities.as_deref()
     }
 
     pub fn permission(&self) -> Option<&PermissionView> {
         self.permission.as_ref()
-    }
-
-    pub fn available_commands(&self) -> Arc<Vec<acp::AvailableCommand>> {
-        self.available_commands.clone()
     }
 
     pub fn is_configuring(&self) -> bool {
@@ -204,25 +179,17 @@ impl AgentSnapshot {
     pub fn rejections(&self) -> u64 {
         self.rejections
     }
-
-    pub fn completed_turns(&self) -> u64 {
-        self.completed_turns
-    }
-
-    pub fn outcome(&self) -> Option<&TurnOutcome> {
-        self.outcome.as_ref()
-    }
 }
 
 #[derive(Clone)]
 pub struct Agent {
     session_id: acp::SessionId,
-    generation: u64,
     updates: watch::Receiver<Arc<AgentUpdate>>,
     lifetime: Arc<Lifetime>,
 }
 
 impl Agent {
+    #[cfg(test)]
     pub fn session_id(&self) -> &acp::SessionId {
         &self.session_id
     }
@@ -235,10 +202,6 @@ impl Agent {
         self.current().agent.clone()
     }
 
-    pub fn transcript(&self) -> Arc<TranscriptSnapshot> {
-        self.current().transcript.clone()
-    }
-
     pub fn status(&self) -> AgentStatus {
         self.updates.borrow().agent.status
     }
@@ -248,14 +211,10 @@ impl Agent {
         id: PermissionId,
         selection: Option<acp::PermissionOptionId>,
     ) -> Result<(), AgentError> {
-        ask(&self.lifetime.commands, |reply| {
-            ClientCommand::ResolvePermission {
-                session_id: self.session_id.clone(),
-                generation: self.generation,
-                id,
-                selection,
-                reply,
-            }
+        ask_session(&self.lifetime.commands, |reply| SessionCommand::ResolvePermission {
+            id,
+            selection,
+            reply,
         })
         .await
     }
@@ -265,9 +224,7 @@ impl Agent {
         submission: impl Into<Submission>,
     ) -> Result<TurnResult, AgentError> {
         let submission = submission.into();
-        ask(&self.lifetime.commands, |reply| ClientCommand::Submit {
-            session_id: self.session_id.clone(),
-            generation: self.generation,
+        ask_session(&self.lifetime.commands, |reply| SessionCommand::Submit {
             submission,
             reply,
         })
@@ -275,20 +232,14 @@ impl Agent {
     }
 
     pub async fn close(&self) -> Result<(), AgentError> {
-        ask(&self.lifetime.commands, |reply| {
-            ClientCommand::CloseSession {
-                session_id: self.session_id.clone(),
-                generation: self.generation,
-                reply,
-            }
+        ask_session(&self.lifetime.commands, |reply| SessionCommand::Close {
+            reply,
         })
         .await
     }
 
     pub async fn cancel(&self) -> Result<(), AgentError> {
-        ask(&self.lifetime.commands, |reply| ClientCommand::Cancel {
-            session_id: self.session_id.clone(),
-            generation: self.generation,
+        ask_session(&self.lifetime.commands, |reply| SessionCommand::Cancel {
             reply,
         })
         .await
@@ -299,14 +250,10 @@ impl Agent {
         id: acp::SessionConfigId,
         value: acp::SessionConfigOptionValue,
     ) -> Result<(), AgentError> {
-        ask(&self.lifetime.commands, |reply| {
-            ClientCommand::SetConfigOption {
-                session_id: self.session_id.clone(),
-                generation: self.generation,
-                id,
-                value,
-                reply,
-            }
+        ask_session(&self.lifetime.commands, |reply| SessionCommand::SetConfigOption {
+            id,
+            value,
+            reply,
         })
         .await
     }
@@ -317,13 +264,11 @@ impl Agent {
 
     pub(crate) fn new(
         session_id: acp::SessionId,
-        generation: u64,
         updates: watch::Receiver<Arc<AgentUpdate>>,
         lifetime: Arc<Lifetime>,
     ) -> Self {
         Self {
             session_id,
-            generation,
             updates,
             lifetime,
         }
@@ -340,17 +285,12 @@ impl fmt::Debug for Agent {
 }
 
 pub(crate) struct Lifetime {
-    pub(crate) session_id: acp::SessionId,
-    pub(crate) generation: u64,
-    pub(crate) commands: async_channel::Sender<ClientCommand>,
+    pub(crate) commands: async_channel::Sender<SessionCommand>,
 }
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        let _ = self.commands.try_send(ClientCommand::Release {
-            session_id: self.session_id.clone(),
-            generation: self.generation,
-        });
+        let _ = self.commands.try_send(SessionCommand::Release);
     }
 }
 
@@ -456,12 +396,10 @@ struct PendingConfigChoice {
 pub(crate) struct SessionState {
     session_id: acp::SessionId,
     working_dir: PathBuf,
-    mcp_servers: Vec<acp::McpServer>,
     requested: ModelConfig,
     model: ModelConfig,
     model_refused: Option<AgentError>,
     config_options: Vec<acp::SessionConfigOption>,
-    available_commands: Vec<acp::AvailableCommand>,
     capabilities: Option<Arc<acp::AgentCapabilities>>,
     permission: Option<PermissionView>,
     status: AgentStatus,
@@ -472,22 +410,22 @@ pub(crate) struct SessionState {
     error: Option<AgentError>,
     rejection: Option<SubmissionRejection>,
     rejections: u64,
-    completed_turns: u64,
-    outcome: Option<TurnOutcome>,
     pending_close: bool,
 }
 
 impl SessionState {
+    pub(crate) fn active_turn_id(&self) -> Option<TurnId> {
+        self.active_turn.as_ref().map(|turn| turn.id)
+    }
+
     pub(crate) fn loading(session_id: acp::SessionId, options: AgentOptions) -> Self {
         Self {
             session_id,
             working_dir: options.working_dir.unwrap_or_default(),
-            mcp_servers: options.mcp_servers,
             requested: options.model,
             model: ModelConfig::default(),
             model_refused: None,
             config_options: Vec::new(),
-            available_commands: Vec::new(),
             capabilities: None,
             permission: None,
             status: AgentStatus::Loading,
@@ -498,8 +436,6 @@ impl SessionState {
             error: None,
             rejection: None,
             rejections: 0,
-            completed_turns: 0,
-            outcome: None,
             pending_close: false,
         }
     }
@@ -518,10 +454,6 @@ impl SessionState {
         &self.working_dir
     }
 
-    pub(crate) fn mcp_servers(&self) -> &[acp::McpServer] {
-        &self.mcp_servers
-    }
-
     pub(crate) fn session_id(&self) -> &acp::SessionId {
         &self.session_id
     }
@@ -536,10 +468,6 @@ impl SessionState {
 
     pub(crate) fn status(&self) -> AgentStatus {
         self.status
-    }
-
-    pub(crate) fn pending_close(&self) -> bool {
-        self.pending_close
     }
 
     pub(crate) fn set_pending_close(&mut self, pending: bool) {
@@ -560,14 +488,11 @@ impl SessionState {
             status: self.status,
             session_id: self.session_id.clone(),
             config_options: Arc::new(self.config_options.clone()),
-            available_commands: Arc::new(self.available_commands.clone()),
             capabilities: self.capabilities.clone(),
             permission: self.permission.clone(),
             error: self.error.clone(),
             rejection: self.rejection.clone(),
             rejections: self.rejections,
-            completed_turns: self.completed_turns,
-            outcome: self.outcome.clone(),
         }
     }
 
@@ -649,15 +574,11 @@ impl SessionState {
     pub(crate) fn activate(
         &mut self,
         config_options: Vec<acp::SessionConfigOption>,
-        commands: Vec<acp::AvailableCommand>,
         early: Vec<acp::SessionUpdate>,
     ) -> Transition {
-        self.replace_available_commands(commands);
         for update in early {
             match update {
-                acp::SessionUpdate::AvailableCommandsUpdate(update) => {
-                    self.replace_available_commands(update.available_commands);
-                }
+                acp::SessionUpdate::AvailableCommandsUpdate(_) => {}
                 acp::SessionUpdate::ConfigOptionUpdate(update) => {
                     self.config_options = update.config_options;
                 }
@@ -678,11 +599,9 @@ impl SessionState {
     pub(crate) fn restore(
         &mut self,
         config_options: Vec<acp::SessionConfigOption>,
-        commands: Vec<acp::AvailableCommand>,
         transcript: Transcript,
     ) -> Transition {
         self.transcript = transcript;
-        self.replace_available_commands(commands);
         self.replace_options(config_options);
         self.error = None;
         self.model_refused = None;
@@ -947,16 +866,6 @@ impl SessionState {
         transition
     }
 
-    pub(crate) fn resume(&mut self) -> Transition {
-        if self.status != AgentStatus::Disconnected {
-            return Transition::default();
-        }
-        self.status_transition(AgentStatus::Loading)
-            .request(Request::LoadSession {
-                session: self.session_id.clone(),
-            })
-    }
-
     pub(crate) fn close_local(&mut self) -> Transition {
         if self.is_closed() {
             return Transition::default();
@@ -984,13 +893,7 @@ impl SessionState {
             return Transition::default();
         }
         let update = match update {
-            acp::SessionUpdate::AvailableCommandsUpdate(update) => {
-                if self.status == AgentStatus::Disconnected {
-                    return Transition::default();
-                }
-                self.replace_available_commands(update.available_commands);
-                return Transition::default().state_changed();
-            }
+            acp::SessionUpdate::AvailableCommandsUpdate(_) => return Transition::default(),
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
                 self.replace_options(update.config_options);
                 return Transition::default().state_changed();
@@ -1036,13 +939,6 @@ impl SessionState {
         transition
     }
 
-    pub(crate) fn interrupt(&mut self, turn: TurnId) -> Transition {
-        if self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
-            return Transition::default();
-        }
-        self.disconnect(None)
-    }
-
     pub(crate) fn on_dispatch_failure(
         &mut self,
         request: &Request,
@@ -1083,9 +979,6 @@ impl SessionState {
     }
 
     fn status_transition(&mut self, status: AgentStatus) -> Transition {
-        if status == AgentStatus::Disconnected && !self.available_commands.is_empty() {
-            self.available_commands.clear();
-        }
         if self.status == status {
             return Transition::default();
         }
@@ -1149,9 +1042,8 @@ impl SessionState {
         let messages = active
             .start
             .map(|start| self.transcript.shared()[start..].to_vec())
+            .map(|messages| messages.into_iter().map(|message| (*message).clone()).collect())
             .unwrap_or_default();
-        self.completed_turns += 1;
-        self.outcome = Some(outcome.clone());
         let result = TurnResult {
             id: active.id,
             outcome,
@@ -1180,39 +1072,31 @@ impl SessionState {
         }
     }
 
-    fn replace_available_commands(&mut self, commands: Vec<acp::AvailableCommand>) {
-        self.available_commands = commands;
-    }
 }
 
 pub(crate) struct SessionEntry {
     pub(crate) state: SessionState,
-    updates: watch::Sender<Arc<AgentUpdate>>,
-    lifetime: Weak<Lifetime>,
-    generation: u64,
+    pub(crate) updates: watch::Sender<Arc<AgentUpdate>>,
+    pub(crate) lifetime: Weak<Lifetime>,
+    pub(crate) generation: u64,
 }
 
 impl SessionEntry {
     pub(crate) fn new(
         state: SessionState,
         generation: u64,
-        commands: async_channel::Sender<ClientCommand>,
+        commands: async_channel::Sender<SessionCommand>,
     ) -> (Self, Agent) {
         let initial = AgentUpdate {
             revision: 0,
             agent: Arc::new(state.snapshot()),
-            transcript: Arc::new(TranscriptSnapshot::new(0, state.transcript().shared())),
+            transcript: Arc::new(TranscriptSnapshot::new(state.transcript().shared())),
             changes: AgentChanges::default(),
         };
         let (updates, receiver) = watch::channel(Arc::new(initial));
-        let lifetime = Arc::new(Lifetime {
-            session_id: state.session_id().clone(),
-            generation,
-            commands,
-        });
+        let lifetime = Arc::new(Lifetime { commands });
         let handle = Agent::new(
             state.session_id().clone(),
-            generation,
             receiver,
             lifetime.clone(),
         );
@@ -1225,24 +1109,6 @@ impl SessionEntry {
             },
             handle,
         )
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub(crate) fn handle(&self) -> Option<Agent> {
-        let lifetime = self.lifetime.upgrade()?;
-        Some(Agent::new(
-            self.state.session_id().clone(),
-            self.generation,
-            self.updates.subscribe(),
-            lifetime,
-        ))
-    }
-
-    pub(crate) fn is_alive(&self) -> bool {
-        self.lifetime.strong_count() > 0
     }
 
     pub(crate) fn publish(&self, transition: Transition) {
@@ -1263,10 +1129,7 @@ impl SessionEntry {
             previous.agent.clone()
         };
         let transcript = if transcript_changed {
-            Arc::new(TranscriptSnapshot::new(
-                revision,
-                self.state.transcript().shared(),
-            ))
+            Arc::new(TranscriptSnapshot::new(self.state.transcript().shared()))
         } else {
             previous.transcript.clone()
         };

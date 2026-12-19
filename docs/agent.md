@@ -8,7 +8,7 @@ just agent-configure    # 这台机器从未跑过 Goose 时执行一次
 just run
 ```
 
-没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/agent/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json` 与 `model.json`。
+没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json` 与 `model.json`。
 
 ## 第一条消息发生了什么
 
@@ -48,9 +48,9 @@ cargo test -- --ignored --nocapture
 
 仍需人工验证：对真实工具调用的权限互操作、live turn 期间的取消、以及 turn 进行中 agent 崩溃。
 
-## agent 模块
+## 会话运行时
 
-agent 做的事都在 `src/agent/`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，再向上提供 client actor、各会话的 agent、权限队列和 transcript。它不依赖 GPUI，协议与进程管理直接由 SDK 提供。`AgentClient` 负责运行时与会话创建、打开和查询；`Agent` 负责 turn、快照、会话配置和权限决策。类型直接使用 SDK 的 `v1::schema`（`SessionId`、`ContentBlock`、`SessionConfigOption`、`AvailableCommand` 等）。provider 与凭据由 Goose 管理。权限出现在拥有它的 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为带 revision 的 `AgentUpdate`（`agent.watch()`），同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
+会话运行时都在 `src/chat/`，ACP 启动与连接封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，再向上提供 `AgentClient`、各会话的独立任务、权限队列和 transcript。它不依赖 GPUI，协议与进程管理直接由 SDK 提供。`AgentClient` 负责连接、会话创建、打开和查询；每个活跃会话是一个由 `ActiveSession` 驱动的任务，`Agent` 是上层可克隆句柄，负责 turn、快照、会话配置和权限决策。类型直接使用 SDK 的 `v1::schema`。provider 与凭据由 Goose 管理。权限出现在拥有它的 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为带 revision 的 `AgentUpdate`（`agent.watch()`），同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
 
 对于支持图像的后端和模型，提交里可以包含 `ContentBlock` 附件。`client.capabilities().await` 只初始化 ACP，不创建会话也不发送 prompt。能力也可以从 `agent.snapshot().capabilities()` 读取，并在连接结束时清空。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
 
@@ -72,6 +72,6 @@ ACP 启动有 15 秒上限，包含初始化。连接清理最多等 SDK 任务�
 
 模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的 agent 恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求留在快照里，即便经历 `Resync` 之后也能用来恢复草稿。
 
-用 `agent.submit(submission).await?` 直接等待并返回该轮的 `TurnResult`，不需要再读 transcript 猜测归属。`TurnResult` 包含本轮的 `id`、`outcome` 与在结算时固定下来的 `messages`，`answer()` 提取本轮 Assistant 正文（过滤 Thinking 和 Tool）。一次性任务用 `client.execute(submission).await?`，它创建临时 agent、执行一轮并返回 `TurnResult`。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。取消用 `agent.cancel().await?`。
+用 `agent.submit(submission).await?` 直接等待并返回该轮的 `TurnResult`，不需要再读 transcript 猜测归属。`TurnResult` 包含本轮的 `id`、`outcome` 与在结算时固定下来的 `messages`。只在合适的时候重试：`Rejected` 表示提交确定没有发出；`Interrupted` 表示执行结果未知。取消用 `agent.cancel().await?`。
 
-transcript 是共享的，不是复制的：`AgentSnapshot::messages()` 交出的就是 agent 发布的那个 `Arc`，所以流式到达的一个 chunk 只让屏幕上的一条消息视图更新，而不是复制整段历史。
+transcript 是共享的，不是整段复制的：`AgentUpdate::messages()` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。

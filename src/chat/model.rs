@@ -9,6 +9,7 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    #[cfg(test)]
     pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             provider_id: provider.into(),
@@ -29,14 +30,17 @@ impl ModelConfig {
         self.thinking_effort.as_deref().and_then(named)
     }
 
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.provider().is_none() && self.model().is_none() && self.effort().is_none()
+    }
+
+    #[cfg(test)]
     pub fn with_thinking_effort(mut self, effort: impl Into<String>) -> Self {
         self.thinking_effort = Some(effort.into());
         self
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.provider().is_none() && self.model().is_none() && self.effort().is_none()
-    }
 }
 
 fn named(value: &str) -> Option<&str> {

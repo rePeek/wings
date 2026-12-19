@@ -1,4 +1,4 @@
-use crate::agent::model::ModelConfig;
+use crate::chat::model::ModelConfig;
 use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

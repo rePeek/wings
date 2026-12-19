@@ -27,6 +27,7 @@ impl Submission {
         }
     }
 
+    #[cfg(test)]
     pub fn with_attachment(mut self, content: impl Into<acp::ContentBlock>) -> Self {
         self.attachments.push(content.into());
         self
@@ -55,7 +56,7 @@ impl Submission {
 #[cfg(test)]
 mod tests {
     use super::Submission;
-    use crate::agent::schema as acp;
+    use crate::chat::schema as acp;
 
     #[test]
     fn a_text_submission_is_all_input() {

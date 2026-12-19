@@ -1,5 +1,5 @@
-use crate::agent::AgentSnapshot;
-use crate::agent::transcript::{Message, TranscriptChange, TranscriptSnapshot};
+use crate::chat::AgentSnapshot;
+use crate::chat::transcript::{Message, TranscriptChange, TranscriptSnapshot};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -9,10 +9,6 @@ pub struct AgentChanges {
 }
 
 impl AgentChanges {
-    pub fn is_empty(&self) -> bool {
-        !self.state_changed && self.transcript.is_empty()
-    }
-
     pub(crate) fn merge(&mut self, other: Self) {
         self.state_changed |= other.state_changed;
         self.transcript.extend(other.transcript);
@@ -28,15 +24,7 @@ pub struct AgentUpdate {
 }
 
 impl AgentUpdate {
-    pub fn snapshot(&self) -> &AgentSnapshot {
-        &self.agent
-    }
-
-    pub fn transcript(&self) -> &TranscriptSnapshot {
-        &self.transcript
-    }
-
-    pub fn messages(&self) -> Arc<Vec<Message>> {
+    pub fn messages(&self) -> Arc<Vec<Arc<Message>>> {
         self.transcript.messages()
     }
 

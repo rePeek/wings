@@ -5,23 +5,40 @@
 //! a copy of its published snapshot; a blank conversation has no agent until its
 //! first prompt is sent, so the window can open without waiting on the backend.
 
-use crate::agent::schema::{
+
+#[cfg(test)]
+pub(crate) mod api_tests;
+pub(crate) mod client;
+pub(crate) mod model;
+pub(crate) mod options;
+pub(crate) mod permission;
+pub(crate) mod session;
+#[cfg(test)]
+pub(crate) mod session_and_capabilities;
+pub(crate) mod submission;
+#[cfg(test)]
+pub(crate) mod testing;
+pub(crate) mod transcript;
+pub(crate) mod update;
+
+pub use agent_client_protocol::v1::schema;
+pub use client::{AgentClient, Launch};
+pub use model::ModelConfig;
+pub use permission::{PermissionId, PermissionView};
+pub use session::{Agent, AgentError, AgentSnapshot, AgentStatus};
+pub use submission::Submission;
+#[cfg(test)]
+pub use transcript::MessageId;
+pub use transcript::{Message, MessageContent, Role, TranscriptChange};
+pub use update::AgentUpdate;
+
+use crate::chat::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
     SessionConfigSelectOptions,
-};
-use crate::agent::{
-    Agent, AgentClient, AgentError, AgentStatus, AgentUpdate, Message, ModelConfig,
-    TranscriptChange,
 };
 use gpui_kit::*;
 use std::rc::Rc;
 use std::sync::Arc;
-
-/// Draft changes the screen applies after accepting or failing a prompt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ChatEffect {
-    ClearDraft,
-}
 
 /// What Chat reports after the fact: a prompt that never reached the agent goes
 /// back to the composer, and a transcript change names the one message a screen
@@ -75,12 +92,12 @@ impl Chat {
     /// Accepts the draft and sends it. A blank conversation creates its agent
     /// asynchronously; an agent that will not take the prompt says so, and the
     /// text comes back.
-    pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> Vec<ChatEffect> {
+    pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if !matches!(self.state(), AgentStatus::Idle | AgentStatus::Disconnected)
             || text.trim().is_empty()
             || self.configuring()
         {
-            return vec![];
+            return false;
         }
         self.load_error = None;
         let existing = self.agent.clone();
@@ -127,7 +144,7 @@ impl Chat {
             }
         })
         .detach();
-        vec![ChatEffect::ClearDraft]
+        true
     }
 
     /// Stops the running turn. The agent drops the permission requests that
@@ -167,7 +184,7 @@ impl Chat {
     /// Shows a stored session. It keeps the model and directory Goose saved with
     /// it, and replaces what is shown only once its history is there.
     pub(crate) fn load_conversation(&mut self, session: String, cx: &mut Context<Self>) {
-        if self.state() != AgentStatus::Idle {
+        if !self.state().is_ready() {
             return;
         }
         self.loading = true;
@@ -245,7 +262,7 @@ impl Chat {
 
     /// The transcript as the agent published it. Shared, so a screen that only
     /// reads it costs nothing; there is no copy per frame.
-    pub(crate) fn messages(&self) -> Arc<Vec<Message>> {
+    pub(crate) fn messages(&self) -> Arc<Vec<Arc<Message>>> {
         self.update
             .as_ref()
             .map(|update| update.messages())
@@ -266,7 +283,7 @@ impl Chat {
     }
 
     #[cfg(test)]
-    pub(crate) fn id(&self) -> Option<crate::agent::schema::SessionId> {
+    pub(crate) fn id(&self) -> Option<crate::chat::schema::SessionId> {
         self.agent.as_ref().map(|agent| agent.session_id().clone())
     }
 
