@@ -620,8 +620,6 @@ mod tests {
         harness.wait_for_status(cx, ChatStatus::Executing);
         assert!(matches!(harness.next(cx), Command::Prompt { .. }));
         harness.wait_messages(cx, 2);
-
-        harness.wait_messages(cx, 2);
         harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
         harness.wait_for_status(cx, ChatStatus::Disconnected);
         harness.type_and_send(cx, "again");
@@ -968,6 +966,43 @@ mod tests {
         assert_eq!(messages[1].text(), "current answer");
         assert_eq!(harness.session_id(cx), Some(SESSION.to_owned()));
         harness.wait_for_draft(cx, "again");
+    }
+
+    #[gpui_kit::test]
+    fn a_loaded_session_commits_the_response_config_over_replayed_updates(cx: &mut TestAppContext) {
+        let harness = open_with_agents(
+            cx,
+            TestClient::with_capabilities(
+                cx.background_executor.clone(),
+                AgentCapabilities::new().load_session(true),
+            ),
+        );
+        harness.open_session_with_options(SESSION, vec![config_option("provider", "other")], cx);
+        harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
+        harness.wait_for_status(cx, ChatStatus::Disconnected);
+        harness.type_and_send(cx, "again");
+        harness.wait_for_status(cx, ChatStatus::Loading);
+        let Command::Load { session, .. } = harness.next(cx) else {
+            panic!("expected a load request");
+        };
+        harness.send(
+            BackendEvent::Session(SessionEvent::Update(Box::new(SessionNotification::new(
+                session.clone(),
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(vec![config_option(
+                    "provider", "stale",
+                )])),
+            )))),
+            cx,
+        );
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                id: session,
+                options: vec![config_option("provider", "final")],
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Executing);
+        assert_eq!(harness.config_ids(cx), vec!["provider".to_owned()]);
     }
 
     #[gpui_kit::test]

@@ -61,6 +61,7 @@ pub(crate) struct Chat {
     views: Rc<Vec<Entity<MessageView>>>,
     scroll: Entity<MessageScrollerState>,
     window: AnyWindowHandle,
+    pending_draft: Option<String>,
     _input: Subscription,
 }
 
@@ -105,6 +106,7 @@ impl Chat {
             views: Rc::new(Vec::new()),
             scroll,
             window: window.window_handle(),
+            pending_draft: None,
             _input: input_subscription,
         }
     }
@@ -112,12 +114,7 @@ impl Chat {
     /// Accepts the draft and sends it. A blank conversation creates its agent
     /// asynchronously; an agent that will not take the prompt says so, and the
     /// text comes back.
-    pub(crate) fn send(
-        &mut self,
-        text: String,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if !matches!(self.status, ChatStatus::Idle | ChatStatus::Disconnected)
             || text.trim().is_empty()
             || self.configuring()
@@ -175,7 +172,7 @@ impl Chat {
             Ok(setup) => self.adopt_setup(setup, cx),
             Err(error) => {
                 if self.session_id.is_some() {
-                    self.abandon_load(error, cx);
+                    self.on_disconnected(Some(error), cx);
                 } else {
                     self.status = ChatStatus::Idle;
                     self.reject_unsent(error, cx);
@@ -207,14 +204,11 @@ impl Chat {
         self.session_id = Some(session_id);
         self.status = ChatStatus::Loading;
         self.transcript = transcript;
-        self.config_options = config_options;
         self.error = None;
-        if kind == SessionKind::New {
-            self.permission_queue = PermissionQueue::new();
-        }
         for item in replay {
             self.apply_replay_item(item, cx);
         }
+        self.config_options = config_options;
         self.install_runner(connection, session, cx);
         self.apply_transcript_change(TranscriptChange::Reset, cx);
         self.status = ChatStatus::Idle;
@@ -235,10 +229,6 @@ impl Chat {
         self.transcript = Transcript::new();
         self.active_turn = None;
         self.error = None;
-        self.permission_queue.cancel();
-        self.connection = None;
-        self.commands = None;
-        self.session_task = None;
         self.history_incomplete = false;
         self.reload_messages(cx);
         cx.notify();
@@ -325,7 +315,7 @@ impl Chat {
         } else if let Some(turn) = cancel_turn {
             self.cancel_failure(error, turn, cx);
         } else {
-            self.disconnect(Some(error), cx);
+            self.on_disconnected(Some(error), cx);
         }
     }
 
@@ -382,24 +372,6 @@ impl Chat {
         }
     }
 
-    pub(crate) fn on_disconnected(&mut self, cx: &mut Context<Self>) {
-        self.permission_queue.cancel();
-        self.connection = None;
-        self.commands = None;
-        self.session_task = None;
-        self.runner_generation = self.runner_generation.wrapping_add(1);
-        if matches!(self.status, ChatStatus::Executing | ChatStatus::Cancelling) {
-            self.history_incomplete = true;
-        }
-        if self.status == ChatStatus::Loading {
-            self.abandon_load(AgentError::new("the connection dropped"), cx);
-        } else if matches!(self.status, ChatStatus::Idle | ChatStatus::Disconnected) {
-            self.disconnect(None, cx);
-        } else {
-            self.disconnect(Some(AgentError::new("the connection dropped")), cx);
-        }
-    }
-
     fn close_abandoned_setup(&self, setup: SessionSetup) {
         if setup.kind != SessionKind::New {
             return;
@@ -436,6 +408,7 @@ impl Chat {
                 .detach();
         }
         self.permission_queue.cancel();
+        self.connection = None;
         self.commands = None;
         self.session_task = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);

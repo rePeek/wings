@@ -3,7 +3,7 @@ use crate::chat::session::DispatchItem;
 use crate::chat::session::SessionKind;
 use crate::chat::tests::testing::{BackendEvent, Command, SessionEvent, TestClient};
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, McpServer, SessionCapabilities, SessionId,
+    AgentCapabilities, ContentChunk, McpServer, SessionCapabilities, SessionId,
     SessionNotification, SessionResumeCapabilities, SessionUpdate,
 };
 use std::path::PathBuf;
@@ -12,8 +12,9 @@ use std::path::PathBuf;
 async fn capabilities_and_create_session_use_options(_cx: &mut gpui_kit::TestAppContext) {
     let executor = _cx.background_executor.clone();
     let backend = TestClient::start(executor.clone());
-    let caps = backend.client().connection().await.unwrap().capabilities();
-    assert!(caps.prompt_capabilities.image);
+    let connection = backend.client().connection().await.unwrap();
+    assert!(connection.supports_load());
+    assert!(connection.supports_resume());
     assert!(backend.commands().is_empty());
 
     let working_dir = PathBuf::from("/tmp/wings-project");
@@ -246,34 +247,4 @@ async fn reload_loads_history_when_an_answer_was_interrupted_and_resumes_without
     assert_eq!(reloaded.kind, SessionKind::Resumed);
     assert!(reloaded.replay.is_empty());
     resume_only.client().shutdown().await;
-}
-
-#[gpui_kit::test]
-async fn unsupported_prompt_blocks_are_rejected_before_reaching_the_backend(
-    _cx: &mut gpui_kit::TestAppContext,
-) {
-    let executor = _cx.background_executor.clone();
-    use crate::chat::tests::testing::prompt_text;
-    let backend = TestClient::start(executor.clone());
-    let client = backend.client().clone();
-    let dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
-    let created = executor.clone().spawn(async move {
-        Chat::create_setup(&client, dir, Vec::new())
-            .await
-            .expect("session")
-    });
-    backend.create_request().await;
-    backend
-        .feed(BackendEvent::Session(SessionEvent::Created {
-            id: SessionId::new("one"),
-            options: vec![],
-        }))
-        .await;
-    let started = created.await;
-    assert_eq!(
-        prompt_text(&[ContentBlock::from("hello".to_owned())]),
-        "hello"
-    );
-    assert_eq!(started.session.session_id(), &SessionId::new("one"));
-    backend.client().shutdown().await;
 }

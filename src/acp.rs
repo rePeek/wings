@@ -122,10 +122,6 @@ impl Connection {
         &self.to
     }
 
-    pub(crate) fn capabilities(&self) -> Arc<AgentCapabilities> {
-        self.caps.clone()
-    }
-
     pub(crate) fn supports_load(&self) -> bool {
         self.caps.load_session
     }
@@ -363,14 +359,16 @@ mod goose_tests {
         let models: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(models_path).unwrap()).unwrap();
         let cpa = &models["providers"]["cpa"];
-        let agent = agent_config(None)
+        let mut agent = agent_config(None)
             .env("GOOSE_PROVIDER", "openai")
             .env("GOOSE_MODEL", cpa["models"][0]["id"].as_str().unwrap())
             .env(
                 "OPENAI_HOST",
                 cpa["baseUrl"].as_str().unwrap().trim_end_matches("/v1"),
-            )
-            .env("OPENAI_API_KEY", cpa["apiKey"].as_str().unwrap());
+            );
+        if let Some(api_key) = cpa["apiKey"].as_str() {
+            agent = agent.env("OPENAI_API_KEY", api_key);
+        }
         let result = block_on_without_tokio(async {
             Client
                 .v1()

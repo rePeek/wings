@@ -130,9 +130,9 @@ fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn a_streamed_chunk_touches_one_message(cx: &mut TestAppContext) {
     let (handle, chat, agents) = screen(cx);
-    cx.update_window(handle, |_, window, cx| {
+    cx.update_window(handle, |_, _, cx| {
         chat.update(cx, |chat, cx| {
-            chat.send("hello".to_owned(), window, cx);
+            chat.send("hello".to_owned(), cx);
         });
     })
     .unwrap();
@@ -163,6 +163,29 @@ fn a_streamed_chunk_touches_one_message(cx: &mut TestAppContext) {
         .unwrap();
     let views = cx.update(|cx| chat.read(cx).views());
     assert_eq!(views, 2, "one view for the prompt and one for the answer");
+}
+
+#[gpui_kit::test]
+fn a_sync_send_failure_inside_a_window_callback_restores_the_draft(cx: &mut TestAppContext) {
+    let (handle, chat, _agents) = screen(cx);
+    cx.update(|cx| {
+        chat.update(cx, |chat, _| {
+            chat.session_id = Some(SessionId::new("session"));
+        });
+    });
+    cx.update_window(handle, |_, _, cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.send("keep me".to_owned(), cx));
+        });
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(cx.update(|cx| chat.read(cx).draft(cx)), "keep me");
+    assert_eq!(
+        cx.update(|cx| chat.read(cx).state()),
+        crate::chat::ChatStatus::Disconnected
+    );
 }
 
 fn feed(agents: &TestClient, event: SessionEvent) {

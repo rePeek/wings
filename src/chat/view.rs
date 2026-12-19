@@ -52,9 +52,14 @@ impl Chat {
         let restored = self.merged_draft(text, cx);
         let input = self.input.clone();
         let window = self.window;
-        let _ = window.update(cx, |_, window, cx| {
-            input.update(cx, |input, cx| input.set_value(&restored, window, cx));
-        });
+        if window
+            .update(cx, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_value(&restored, window, cx));
+            })
+            .is_err()
+        {
+            self.pending_draft = Some(restored);
+        }
         cx.notify();
     }
 
@@ -92,7 +97,7 @@ impl Chat {
             return;
         }
         self.clear_input(window, cx);
-        if !self.send(text.clone(), window, cx) {
+        if !self.send(text.clone(), cx) {
             self.restore_draft_text_in(text, window, cx);
         }
     }
@@ -383,7 +388,11 @@ fn config_value_label(value: &SessionConfigOptionValue) -> String {
 }
 
 impl Render for Chat {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(draft) = self.pending_draft.take() {
+            self.input
+                .update(cx, |input, cx| input.set_value(draft, window, cx));
+        }
         div()
             .flex()
             .flex_col()

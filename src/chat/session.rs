@@ -121,25 +121,6 @@ impl Chat {
     }
 
     pub(crate) fn prepare_prompt(&mut self, cx: &mut Context<Self>) {
-        let unsupported = self.connection.as_ref().and_then(|connection| {
-            let caps = &connection.capabilities().prompt_capabilities;
-            let content = self.active_turn.as_ref()?.unsent.as_ref()?;
-            content.iter().find_map(|block| match block {
-                acp::ContentBlock::Image(_) if !caps.image => Some("image"),
-                acp::ContentBlock::Audio(_) if !caps.audio => Some("audio"),
-                acp::ContentBlock::Resource(_) if !caps.embedded_context => {
-                    Some("embedded resource")
-                }
-                _ => None,
-            })
-        });
-        if let Some(kind) = unsupported {
-            let error = AgentError::new(format!(
-                "the backend does not advertise support for {kind} content in prompts"
-            ));
-            self.reject_unsent(error, cx);
-            return;
-        }
         let Some(active) = &self.active_turn else {
             return;
         };
@@ -160,7 +141,7 @@ impl Chat {
         options: Vec<acp::SessionConfigOption>,
         cx: &mut Context<Self>,
     ) {
-        self.replace_options(options);
+        self.config_options = options;
         self.error = None;
         self.status = ChatStatus::Idle;
         cx.notify();
@@ -207,13 +188,14 @@ impl Chat {
         cx.notify();
     }
 
-    pub(crate) fn abandon_load(&mut self, error: AgentError, cx: &mut Context<Self>) {
-        self.status = ChatStatus::Disconnected;
-        self.reject_unsent(error, cx);
-        cx.notify();
-    }
+    pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
+        let was_loading = self.status == ChatStatus::Loading;
+        self.permission_queue.cancel();
+        self.connection = None;
+        self.commands = None;
+        self.session_task = None;
+        self.runner_generation = self.runner_generation.wrapping_add(1);
 
-    pub(crate) fn disconnect(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
         let answer_in_flight = matches!(self.status, ChatStatus::Cancelling)
             || (self.status == ChatStatus::Executing
                 && self
@@ -237,6 +219,8 @@ impl Chat {
             self.settle();
         } else if let Some(error) = error {
             self.error = Some(error);
+        } else if was_loading {
+            self.error = Some(AgentError::new("the connection dropped"));
         }
         cx.notify();
     }
@@ -256,7 +240,7 @@ impl Chat {
         let update = match update {
             acp::SessionUpdate::AvailableCommandsUpdate(_) => return,
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
-                self.replace_options(update.config_options);
+                self.config_options = update.config_options;
                 cx.notify();
                 return;
             }
@@ -347,10 +331,6 @@ impl Chat {
     fn settle(&mut self) {
         self.active_turn = None;
         self.permission_queue.cancel();
-    }
-
-    fn replace_options(&mut self, options: Vec<acp::SessionConfigOption>) {
-        self.config_options = options;
     }
 }
 
@@ -554,7 +534,9 @@ impl SessionTask {
                     let _ = ack.send(()).await;
                 }
                 Selected::Terminated => {
-                    update_chat(&chat, generation, cx, |chat, cx| chat.on_disconnected(cx));
+                    update_chat(&chat, generation, cx, |chat, cx| {
+                        chat.on_disconnected(None, cx);
+                    });
                     return;
                 }
                 Selected::Command(Some(SessionCommand::Prompt { turn, content })) => {
@@ -568,13 +550,12 @@ impl SessionTask {
                         }
                         Err(error) => {
                             let error = AgentError::from_any(error);
-                            if !update_chat(&chat, generation, cx, |chat, cx| {
+                            update_chat(&chat, generation, cx, |chat, cx| {
                                 if chat.active_turn_id() == Some(turn) {
-                                    chat.disconnect(Some(error), cx);
+                                    chat.on_disconnected(Some(error), cx);
                                 }
-                            }) {
-                                return;
-                            }
+                            });
+                            return;
                         }
                     }
                 }
@@ -653,7 +634,9 @@ async fn handle_session_message(
             }),
             Ok(None) => true,
             Err(_) => {
-                update_chat(chat, generation, cx, |chat, cx| chat.on_disconnected(cx));
+                update_chat(chat, generation, cx, |chat, cx| {
+                    chat.on_disconnected(None, cx);
+                });
                 false
             }
         },
@@ -666,7 +649,9 @@ async fn handle_session_message(
         }
         Ok(_) => true,
         Err(_) => {
-            update_chat(chat, generation, cx, |chat, cx| chat.on_disconnected(cx));
+            update_chat(chat, generation, cx, |chat, cx| {
+                chat.on_disconnected(None, cx);
+            });
             false
         }
     }
