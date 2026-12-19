@@ -8,21 +8,15 @@ just agent-configure    # 这台机器从未跑过 Goose 时执行一次
 just run
 ```
 
-没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json` 与 `model.json`。
+没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json`。
 
 ## 第一条消息发生了什么
 
-应用启动时只显示空白聊天，不发起 `session/new`。第一次发送消息时才通过 `session/new` 创建会话，从创建成功起就有确定的 `SessionId`，随后发送这条消息。创建后，`ModelConfig` 里非空的 provider、model、thinking_effort 依次通过标准的 `session/set_config_option` 生效；第一步 prompt 必须等到模型配置事务结束。若配置被拒绝，错误显示在输入框上方，**草稿会回来**，所以输入的内容不会丢。连接断开后下一次操作会重新加载或重建会话。
+应用启动时只显示空白聊天，不发起 `session/new`。第一次发送消息时才通过 `session/new` 创建会话，从创建成功起就有确定的 `SessionId`，随后直接发送这条消息；新会话使用 Goose 当时的默认配置。会话报告的配置项显示在输入区，用户的选择通过标准 `session/set_config_option` 发给 agent，成功后在 agent 返回或通知新配置时更新界面，失败则在输入框上方显示错误并保留原有选项。连接断开后下一次操作会重新加载或重建会话。
 
-## 选择模型
+## 模型配置
 
-provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goose configure` 配置。Wings 只认一个自己的文件 `model.json`，放在数据目录里（`WINGS_DATA_DIR`，否则是与 `config.json` 同级的平台数据目录）：
-
-```json
-{ "providerId": "openai", "modelId": "gpt-5", "thinkingEffort": "high" }
-```
-
-每个字段都是可选的，含义是**对 Goose 默认配置的覆盖**：字段为空跟随后端，非空则由标准 `session/set_config_option` 应用到会话（断线恢复时会重新应用）。没有文件、文件为空，或文件里什么都没指定，都表示“让 Goose 决定”：新会话按 Goose 自己的配置启动，输入区显示该会话实际在用什么。在输入区选定的模型会带到下一次 `Ctrl+N`。会话无法应用的模型会被报告出来，而不是被悄悄替换成默认值。
+provider、凭据、provider 列表和默认模型都归 Goose，用 `goose configure` 配置。Wings 不再保存或主动应用默认模型：新会话使用 Goose 当时的默认配置，输入区显示该会话实际在用的 `SessionConfigOption`。在输入区选择配置只会发送一次标准的 `session/set_config_option` 请求，等待 agent 确认或通知后更新界面；这个选择不会继承到下一次 `Ctrl+N`，重启 Wings 也不会覆盖 Goose 的默认配置。
 
 ## 已实现的基线
 
@@ -36,7 +30,7 @@ provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goos
 
 ## 验证
 
-`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并发送、输入区提交、同步拒绝保留草稿、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、配置响应与更新通知顺序、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
+`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并直接使用 agent 默认配置发送、输入区提交、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、配置响应与更新通知顺序、配置失败保留原选项、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
 
 下面这些会启动真正的 `goose acp` 二进制，默认被忽略：
 
@@ -52,13 +46,13 @@ cargo test -- --ignored --nocapture
 
 会话运行时都在 `src/chat/`，ACP 连接生命周期封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，向上提供 `Acp`——负责懒加载、重连与关闭的轻量连接服务。协议与进程管理直接由 SDK 提供，Wings 不再维护独立 agent crate 或自建运行时层。
 
-`Chat` 是唯一的聊天 Entity，直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 在自己启动的任务里调用 `SessionTask::run()`；每个活跃会话有一个 `SessionTask`，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。会话只通过命令通道接收 prompt/配置/取消，更新和权限通过 `WeakEntity<Chat>` 直接应用；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
+`Chat` 是唯一的聊天 Entity，直接持有 `Acp`、当前会话状态、transcript、活动 turn、agent 报告的会话配置项与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 在自己启动的任务里调用 `SessionTask::run()`；每个活跃会话有一个 `SessionTask`，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。会话只通过命令通道接收 prompt/配置/取消，更新和权限通过 `WeakEntity<Chat>` 直接应用；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
 
 丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复。空闲期间断线且历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时优先 `session/load` 并回放历史，后端没有 Load 能力才回退 `session/resume` 并提示历史可能不完整。重新加载会恢复创建会话时保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
 
 ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两秒，超时则 abort。这不是针对单个 turn 的超时。
 
-模型是一次事务：每一步之后都拿 agent 报告的结果核对，断线的会话恢复时会重跑。只有报告出来的配置项与要求的一致，prompt 才会发出。被拒绝的请求保留用于恢复草稿。
+模型等会话配置由 agent 管理：Wings 只展示 agent 报告的选项，把用户的选择发送给 agent，并根据响应或通知更新列表；Wings 不保存默认模型，也不会在创建、恢复或断线重连时主动重放配置。
 
 对于支持图像的后端和模型，提交里可以包含 `ContentBlock` 附件。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
 

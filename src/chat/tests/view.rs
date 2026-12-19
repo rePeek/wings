@@ -1,6 +1,6 @@
 use crate::chat::Chat;
 use crate::chat::tests::testing::{BackendEvent, Command, SessionEvent, TestClient};
-use crate::chat::{Message, MessageContent, MessageId, ModelConfig, Role};
+use crate::chat::{Message, MessageContent, MessageId, Role};
 use agent_client_protocol::v1::schema::SessionId;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
@@ -17,7 +17,6 @@ fn screen(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Chat>, 
                 cx.new(|cx| {
                     Chat::new(
                         client,
-                        ModelConfig::default(),
                         std::path::PathBuf::from("/tmp/wings-project"),
                         window,
                         cx,

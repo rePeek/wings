@@ -1,10 +1,6 @@
 use crate::acp::{Acp, Connection};
 use crate::chat::Chat;
 use crate::chat::messages::{Role, Transcript, TranscriptChange};
-use crate::model::{
-    ModelConfig, commit_config_choice, configuration_steps, model_before_config_choice,
-    reported_option, requested_model_is_applied,
-};
 use crate::permission::PendingPermission;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};
@@ -149,11 +145,6 @@ pub(crate) struct ActiveTurn {
     pub(crate) unsent: Option<Vec<acp::ContentBlock>>,
 }
 
-pub(crate) struct PendingConfigChoice {
-    pub(crate) id: String,
-    pub(crate) recovery_model: ModelConfig,
-}
-
 impl Chat {
     pub(crate) fn active_turn_id(&self) -> Option<TurnId> {
         self.active_turn.as_ref().map(|turn| turn.id)
@@ -162,21 +153,16 @@ impl Chat {
     pub(crate) fn init_state(
         &mut self,
         session_id: acp::SessionId,
-        requested: ModelConfig,
         working_dir: std::path::PathBuf,
         mcp_servers: Vec<acp::McpServer>,
     ) {
         self.session_id = Some(session_id);
         self.working_dir = working_dir;
         self.mcp_servers = mcp_servers;
-        self.requested = requested;
-        self.model_refused = None;
         self.config_options = Vec::new();
         self.status = ChatStatus::Loading;
         self.transcript = Transcript::new();
         self.active_turn = None;
-        self.pending_config = Vec::new();
-        self.pending_config_choice = None;
         self.error = None;
         self.permission_queue = Default::default();
         self.history_incomplete = false;
@@ -194,9 +180,6 @@ impl Chat {
         &mut self,
         content: Vec<acp::ContentBlock>,
     ) -> Result<Transition, AgentError> {
-        if let Some(error) = &self.model_refused {
-            return Err(error.clone());
-        }
         let refusal = match self.status {
             ChatStatus::Loading => Some("the agent is loading a session"),
             ChatStatus::Configuring if self.active_turn.is_some() => {
@@ -263,11 +246,7 @@ impl Chat {
         }
         self.replace_options(config_options);
         self.error = None;
-        self.model_refused = None;
-        self.pending_config = configuration_steps(&self.requested);
-        let mut transition = self.status_transition(ChatStatus::Idle);
-        transition.merge(self.advance_model_configuration());
-        transition
+        self.status_transition(ChatStatus::Idle)
     }
 
     pub(crate) fn begin_restore_state(
@@ -279,112 +258,28 @@ impl Chat {
         self.transcript = transcript;
         self.replace_options(config_options);
         self.error = None;
-        self.model_refused = None;
-        self.pending_config = if requested_model_is_applied(&self.requested, &self.config_options) {
-            Vec::new()
-        } else {
-            configuration_steps(&self.requested)
-        };
     }
 
     pub(crate) fn finish_restore_state(&mut self) -> Transition {
         self.restoring = false;
         let mut transition = Transition::default().transcript_change(TranscriptChange::Reset);
         transition.merge(self.status_transition(ChatStatus::Idle));
-        transition.merge(self.advance_model_configuration());
+        transition.merge(self.prepare_prompt_for());
         transition
-    }
-
-    fn advance_model_configuration(&mut self) -> Transition {
-        let mut transition = Transition::default();
-        loop {
-            let Some(step) = self.pending_config.first().cloned() else {
-                if requested_model_is_applied(&self.requested, &self.config_options) {
-                    self.model_refused = None;
-                }
-                transition.merge(self.prepare_pending_prompt());
-                return transition;
-            };
-            let current = reported_option(&self.config_options, step.id);
-            if current.as_deref() == Some(step.value.as_str()) {
-                self.pending_config.remove(0);
-                continue;
-            }
-            if current.is_none() {
-                self.pending_config.remove(0);
-                if step.required {
-                    let error = AgentError::new(format!(
-                        "the agent offers no {} option, so the model configuration cannot be applied",
-                        step.id
-                    ));
-                    transition.merge(self.refuse_model(error));
-                    return transition;
-                }
-                continue;
-            }
-            transition.merge(self.status_transition(ChatStatus::Configuring));
-            transition = transition.command(SessionCommand::SetConfigOption {
-                config_id: acp::SessionConfigId::new(step.id),
-                value: acp::SessionConfigOptionValue::value_id(step.value),
-            });
-            return transition;
-        }
     }
 
     pub(crate) fn on_config_response_state(
         &mut self,
         options: Vec<acp::SessionConfigOption>,
     ) -> Transition {
-        let step = self.pending_config.first().cloned();
         self.replace_options(options);
-        let mut transition = self.status_transition(ChatStatus::Idle);
-        if let Some(choice) = self.pending_config_choice.take()
-            && let Err(message) =
-                commit_config_choice(&mut self.requested, &self.config_options, &choice.id)
-        {
-            self.error = Some(AgentError::new(message));
-        }
-        let Some(step) = step else {
-            transition.merge(self.advance_model_configuration());
-            return transition;
-        };
-        self.pending_config.remove(0);
-        if reported_option(&self.config_options, step.id).as_deref() != Some(step.value.as_str()) {
-            let reported = reported_option(&self.config_options, step.id)
-                .unwrap_or_else(|| "nothing".to_owned());
-            let error = AgentError::new(format!(
-                "the agent reports {} '{reported}' after being asked for '{}'",
-                step.id, step.value
-            ));
-            if step.required {
-                transition.merge(self.refuse_model(error));
-                return transition;
-            }
-            self.error = Some(error);
-        }
-        transition.merge(self.advance_model_configuration());
-        transition
+        self.error = None;
+        self.status_transition(ChatStatus::Idle)
     }
 
     pub(crate) fn on_config_failure_state(&mut self, message: String) -> Transition {
-        self.pending_config_choice = None;
-        let error = AgentError::new(message);
-        self.error = Some(error.clone());
-        let mut transition = self.status_transition(ChatStatus::Idle);
-        let step = self.pending_config.first().cloned();
-        if let Some(step) = step {
-            self.pending_config.remove(0);
-            if step.required {
-                let error = AgentError::new(format!(
-                    "the agent refused the {} '{}': {error}",
-                    step.id, step.value
-                ));
-                transition.merge(self.refuse_model(error));
-                return transition;
-            }
-        }
-        transition.merge(self.advance_model_configuration());
-        transition
+        self.error = Some(AgentError::new(message));
+        self.status_transition(ChatStatus::Idle)
     }
 
     pub(crate) fn set_config_option_state(
@@ -395,7 +290,6 @@ impl Chat {
         if self.status != ChatStatus::Idle {
             return Err(AgentError::new("the agent is not idle"));
         }
-        let id = config_id.to_string();
         let Some(option) = self
             .config_options
             .iter()
@@ -418,12 +312,6 @@ impl Chat {
                 "the configuration value does not match the option type",
             ));
         }
-        if matches!(id.as_str(), "provider" | "model" | "thinking_effort") {
-            self.pending_config_choice = Some(PendingConfigChoice {
-                id: id.clone(),
-                recovery_model: model_before_config_choice(&self.requested, &self.config_options),
-            });
-        }
         self.error = None;
         let transition = self
             .status_transition(ChatStatus::Configuring)
@@ -433,7 +321,6 @@ impl Chat {
 
     pub(crate) fn abandon_load_state(&mut self, error: AgentError) -> Transition {
         self.error = Some(error.clone());
-        self.pending_config.clear();
         let mut transition = self.status_transition(ChatStatus::Disconnected);
         transition.merge(self.reject_unsent(error));
         transition
@@ -449,11 +336,6 @@ impl Chat {
         if answer_in_flight {
             self.history_incomplete = true;
         }
-        if let Some(choice) = self.pending_config_choice.take() {
-            self.requested = choice.recovery_model;
-        }
-        self.pending_config.clear();
-        self.model_refused = None;
         let mut transition = self.status_transition(ChatStatus::Disconnected);
         if let Some(active) = &self.active_turn {
             let reason = error.unwrap_or_else(|| AgentError::new("the connection dropped"));
@@ -574,19 +456,6 @@ impl Chat {
             .command(command)
     }
 
-    fn prepare_pending_prompt(&mut self) -> Transition {
-        self.prepare_prompt_for()
-    }
-
-    fn refuse_model(&mut self, error: AgentError) -> Transition {
-        self.pending_config.clear();
-        self.model_refused = Some(error.clone());
-        self.error = Some(error.clone());
-        let mut transition = self.status_transition(ChatStatus::Idle);
-        transition.merge(self.reject_unsent(error));
-        transition
-    }
-
     fn reject_unsent(&mut self, error: AgentError) -> Transition {
         let Some(content) = self
             .active_turn
@@ -612,11 +481,6 @@ impl Chat {
 
     fn replace_options(&mut self, options: Vec<acp::SessionConfigOption>) {
         self.config_options = options;
-        if self.model_refused.is_some()
-            && requested_model_is_applied(&self.requested, &self.config_options)
-        {
-            self.model_refused = None;
-        }
     }
 }
 

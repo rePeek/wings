@@ -1,5 +1,5 @@
-//! Chat business logic and view: the session the window is showing, the model a
-//! new conversation starts on, and the composer draft around it.
+//! Chat business logic and view: the session the window is showing and the
+//! composer draft around it.
 //!
 //! A blank conversation owns no agent session until its first prompt is sent.
 
@@ -9,7 +9,6 @@ pub(crate) mod session;
 pub(crate) mod tests;
 mod view;
 
-pub use crate::model::ModelConfig;
 pub use crate::permission::{PermissionId, PermissionView};
 #[cfg(test)]
 pub use messages::MessageId;
@@ -19,10 +18,8 @@ pub use session::{AgentError, ChatStatus};
 use crate::acp::{Acp, Connection};
 use crate::chat::messages::Transcript;
 use crate::chat::session::{
-    ActiveTurn, DispatchItem, PendingConfigChoice, SessionCommand, SessionKind, SessionSetup,
-    SessionTask, Transition,
+    ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask, Transition,
 };
-use crate::model::ConfigStep;
 use crate::permission::{PendingPermission, PermissionQueue};
 use crate::screen::message::MessageView;
 use agent_client_protocol::Agent as AgentRole;
@@ -43,21 +40,14 @@ use std::sync::Arc;
 
 pub(crate) struct Chat {
     acp: Acp,
-    /// The model the next conversation starts on when the agent reports no
-    /// options of its own: what `model.json` said.
-    model: ModelConfig,
 
     session_id: Option<SessionId>,
     working_dir: PathBuf,
     mcp_servers: Vec<McpServer>,
-    requested: ModelConfig,
-    model_refused: Option<AgentError>,
     config_options: Vec<SessionConfigOption>,
     status: ChatStatus,
     transcript: Transcript,
     active_turn: Option<ActiveTurn>,
-    pending_config: Vec<ConfigStep>,
-    pending_config_choice: Option<PendingConfigChoice>,
     error: Option<AgentError>,
     permission_queue: PermissionQueue,
     switching: bool,
@@ -82,7 +72,6 @@ pub(crate) struct Chat {
 impl Chat {
     pub(crate) fn new(
         acp: Acp,
-        model: ModelConfig,
         working_dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -102,18 +91,13 @@ impl Chat {
         let scroll = cx.new(|cx| MessageScrollerState::new(0, cx));
         Self {
             acp,
-            model: model.clone(),
             session_id: None,
             working_dir,
             mcp_servers: Vec::new(),
-            requested: model,
-            model_refused: None,
             config_options: Vec::new(),
             status: ChatStatus::Idle,
             transcript: Transcript::new(),
             active_turn: None,
-            pending_config: Vec::new(),
-            pending_config_choice: None,
             error: None,
             permission_queue: PermissionQueue::new(),
             switching: false,
@@ -210,10 +194,8 @@ impl Chat {
                 } = start;
                 self.stop_runner(Some(session.session_id()));
                 self.session_epoch = self.session_epoch.wrapping_add(1);
-                let model = self.next_model();
                 self.init_state(
                     session.session_id().clone(),
-                    model,
                     self.working_dir.clone(),
                     self.mcp_servers.clone(),
                 );
@@ -241,23 +223,18 @@ impl Chat {
         cx.notify();
     }
 
-    /// A new blank conversation on the model the agent is set to.
+    /// A new blank conversation on the agent's defaults.
     pub(crate) fn new_conversation(&mut self, cx: &mut Context<Self>) {
         if matches!(self.state(), ChatStatus::Executing | ChatStatus::Cancelling) {
             return;
         }
-        self.model = self.next_model();
         self.stop_runner(None);
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.session_id = None;
         self.status = ChatStatus::Idle;
-        self.requested = self.model.clone();
-        self.model_refused = None;
         self.config_options.clear();
         self.transcript = Transcript::new();
         self.active_turn = None;
-        self.pending_config.clear();
-        self.pending_config_choice = None;
         self.error = None;
         self.permission_queue.cancel();
         self.switching = false;
@@ -270,8 +247,8 @@ impl Chat {
         cx.notify();
     }
 
-    /// Shows a stored session. It keeps the model and directory Goose saved with
-    /// it, and replaces what is shown only once its history is there.
+    /// Shows a stored session. It replaces what is shown only once its history
+    /// is there.
     #[cfg(test)]
     pub(crate) fn load_conversation(&mut self, session: String, cx: &mut Context<Self>) {
         if !self.state().is_ready() {
@@ -332,12 +309,7 @@ impl Chat {
         self.stop_runner(Some(&session_id));
         self.session_epoch = self.session_epoch.wrapping_add(1);
         let working_dir = self.working_dir.clone();
-        self.init_state(
-            session_id,
-            ModelConfig::default(),
-            working_dir,
-            self.mcp_servers.clone(),
-        );
+        self.init_state(session_id, working_dir, self.mcp_servers.clone());
         self.switching = false;
         self.load_error = None;
         self.begin_restore_state(config_options, Transcript::new());
@@ -431,21 +403,6 @@ impl Chat {
     /// True while a config change is on its way to the agent.
     pub(crate) fn configuring(&self) -> bool {
         self.status == ChatStatus::Configuring
-    }
-
-    /// What a conversation created now would run on: the agent's confirmed
-    /// choices when it reports them, otherwise the model Wings started with.
-    fn next_model(&self) -> ModelConfig {
-        let choice = |id: &str| {
-            crate::model::reported_option(&self.config_options, id)
-                .filter(|current| !current.is_empty())
-        };
-        ModelConfig {
-            provider_id: choice("provider").unwrap_or_else(|| self.model.provider_id.clone()),
-            model_id: choice("model").unwrap_or_else(|| self.model.model_id.clone()),
-            thinking_effort: choice("thinking_effort")
-                .or_else(|| self.model.thinking_effort.clone()),
-        }
     }
 
     pub(crate) fn apply_transition(&mut self, mut transition: Transition, cx: &mut Context<Self>) {

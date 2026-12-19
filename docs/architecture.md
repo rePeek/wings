@@ -11,7 +11,6 @@ wings/
 │   ├── main.rs          窗口启动与全局 Acp 生命周期
 │   ├── acp.rs           ACP 启动、连接、能力与重连
 │   ├── config.rs        外观设置
-│   ├── model.rs         model.json 与模型配置事务
 │   ├── permission.rs    权限请求队列
 │   ├── keys.rs          按键绑定
 │   ├── theme.rs         主题
@@ -38,16 +37,14 @@ wings/
 | --- | --- | --- |
 | `src/acp.rs` | ACP 连接、初始化、能力与连接生命周期 | UI、窗口、应用的数据目录、会话业务 |
 | `src/chat/` | Chat 业务状态、会话创建/加载/恢复、会话任务、消息聚合、输入区与渲染 | 连接初始化实现、全局权限状态 |
-| `src/model.rs` | `ModelConfig`、`model.json` 读取与模型配置事务策略 | ACP 请求发送、UI |
 | `src/permission.rs` | 权限队列与请求生命周期 | 全局单例；队列由当前 `Chat` 持有 |
 | `src/config.rs`、`keys.rs`、`theme.rs` | 设置、按键、排版 | agent 或聊天逻辑 |
 | `src/screen/` | 主窗口、权限弹窗、消息视图、设置对话框 | 连接、会话生命周期 |
 
 - `src/acp.rs`：`Acp` 是应用只启动一次的服务，拥有可重连的连接槽，连接任务运行在 GPUI `BackgroundExecutor` 上。启动时不连接后端；第一次需要连接时才拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 是轻量 clone，仅包含 SDK 的 `ConnectionTo<Agent>` 与能力；`Acp::connection()` 负责懒加载与失效重连，`shutdown()` 阻止新连接并关闭当前连接。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
-- `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、待应用模型配置、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法按状态生成 `Transition`，由 `Chat` 自己应用并通知渲染。
+- `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、agent 报告的会话配置项、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法按状态生成 `Transition`，由 `Chat` 自己应用并通知渲染。
 - `src/chat/session.rs`：`Chat` 的会话生命周期与 `SessionTask`（独占 `ActiveSession<'static, Agent>`）。任务通过 `SessionTask::run()` 在 `read_update()`、配置结果、命令通道与连接终止之间选择，处理 prompt、`session/set_config_option`、取消和权限请求；ACP 更新与权限请求直接通过 `WeakEntity<Chat>` 应用，命令由 `Chat` 发送，用于解决 `ActiveSession` 的独占所有权与配置顺序。`ChatStatus`（`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`）也在这一文件。
 - `src/chat/messages.rs`：`Message` / `Transcript`，只是 ACP 流式更新的 UI 数据模型。它合并文本 chunk、关联 ACP `MessageId`、更新 `ToolCall`、区分正文与思考内容。Goose 自己管理对话上下文，Wings 不重建历史再发送给 Goose。用户消息的附件折叠来源记录在 `Message::attachment_start`，发送给 ACP 的只有原生 `ContentBlock`。
-- `src/model.rs`：`ModelConfig`（provider、model、可选 thinking effort）与模型配置事务策略（配置步骤、报告核对、选择回滚与提交）。空字段表示跟随后端；非空字段通过标准 `session/set_config_option` 应用。
 - `src/permission.rs`：按会话隔离的权限队列。同一时刻只有一个活动请求；每个请求带所属 session 与 `PermissionId`，过期弹窗无法答复替换它的请求。取消 turn 丢弃该会话待处理请求；连接丢失清空全部权限。
 - `src/chat/view.rs`：`impl Render for Chat` 与输入区、配置控件、虚拟化 transcript 渲染。`Chat` 本身就是 UI Entity，没有额外的屏幕状态同步层；`MessageView` 仍保持独立 Entity，并共享 `Arc<Message>`，让流式更新只重绘变化的那条消息。
 - `src/screen/`：`main.rs`（`MainScreen`：窗口、浮层、设置）、`message.rs`（`MessageView`，逐块折叠、附件折叠）、`permission.rs`（权限弹窗）、`settings/`（`SettingsScreen` 与 Appearance 页）。
@@ -57,7 +54,7 @@ wings/
 
 ## 会话流程
 
-第一次发送消息时才通过 `session/new` 创建会话，随后按后端报告的配置项依次应用 `provider`、`model`、`thinking_effort`，第一步 prompt 等到模型配置事务结束后才发出。一步算作已应用，是当 agent 报告了它，而不是当请求被接受；无法应用的模型会被报告，prompt 退回草稿，之后不匹配的 prompt 被拒绝。恢复的会话保留 Goose 保存的配置；断线恢复时重新应用会话创建时的模型要求。创建时使用的 MCP server 配置会保留用于后续断线恢复。
+第一次发送消息时才通过 `session/new` 创建会话，随后直接发送 prompt；新会话的 provider、model、thinking effort 等使用 Goose 当时的默认配置。Wings 只保存 agent 报告的 `SessionConfigOption`：用户选择某一项时发送一次标准 `session/set_config_option`，由 agent 的响应或更新通知替换列表，失败时保留原选项并显示错误。恢复的会话保留 Goose 保存的配置；创建时使用的 MCP server 配置会保留用于后续断线恢复。
 
 空白聊天不创建会话。连接断开后保留 `session_id` 与 transcript：下一条 prompt 触发恢复。空闲期间断线且本地历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时，只要后端支持就优先 `session/load` 并回放历史，没有 Load 能力才退回 `session/resume` 并保留“历史可能不完整”的提示。已经投递出去的 prompt 在断线时不重试，因为 Goose 可能已经执行了该轮的一部分。加载失败会把输入退回草稿；`Ctrl+N` 开启全新的空白会话。会话创建结果如果在异步返回时已经过期（例如用户已开启新会话），若后端声明支持 `session/close` 且它不是当前会话，则关闭这个被丢弃的会话。
 
@@ -93,7 +90,7 @@ Wings 没有自己的传输层、进程管理器或凭据；没有服务器、�
 
 ## 运行验证
 
-`just fmt-check`、`just check`、`just lint`、`just test` 从不启动真实 agent，也从不调用模型。测试通过本地 fake ACP peer（`src/chat/tests/testing.rs`）走真实 SDK 连接与 `ActiveSession` 路由，覆盖会话创建/加载/恢复、模型配置事务（含配置响应与更新通知的顺序）、权限队列、断线重连、草稿恢复与流式更新。会启动真实 `goose acp` 的测试默认被忽略，见 [agent.md](agent.md)。
+`just fmt-check`、`just check`、`just lint`、`just test` 从不启动真实 agent，也从不调用模型。测试通过本地 fake ACP peer（`src/chat/tests/testing.rs`）走真实 SDK 连接与 `ActiveSession` 路由，覆盖会话创建/加载/恢复、配置选择响应与更新通知的顺序、权限队列、断线重连、草稿恢复与流式更新。会启动真实 `goose acp` 的测试默认被忽略，见 [agent.md](agent.md)。
 
 ## 刻意缺失的东西
 

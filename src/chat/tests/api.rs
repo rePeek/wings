@@ -1,14 +1,8 @@
 use crate::acp::Acp;
-use crate::chat::{ChatStatus, Message, ModelConfig, TranscriptChange};
+use crate::chat::{ChatStatus, Message, TranscriptChange};
 
 #[test]
 fn the_public_api_needs_no_runtime() {
-    let model = ModelConfig::new("openai", "gpt-5");
-    assert_eq!(model.provider(), Some("openai"));
-    assert_eq!(model.model(), Some("gpt-5"));
-    assert!(!model.is_empty());
-    assert!(ModelConfig::default().is_empty());
-
     let status = ChatStatus::default();
     assert_eq!(status, ChatStatus::Idle);
     assert!(status.is_ready());
