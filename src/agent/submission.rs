@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Submission {
@@ -55,7 +55,7 @@ impl Submission {
 #[cfg(test)]
 mod tests {
     use super::Submission;
-    use crate::schema as acp;
+    use crate::agent::schema as acp;
 
     #[test]
     fn a_text_submission_is_all_input() {

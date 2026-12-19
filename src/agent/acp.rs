@@ -1,11 +1,13 @@
-use crate::client::Mail;
-use agent_client_protocol::schema::{ProtocolVersion, v1::*};
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo};
+use crate::agent::client::Mail;
+use agent_client_protocol::Error;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::*;
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
-use crate::permission::PermissionId;
+use crate::agent::permission::PermissionId;
 
 pub struct PendingPermission {
     id: PermissionId,
@@ -26,7 +28,7 @@ impl PendingPermission {
         self.request.clone()
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub(crate) fn for_testing(
         request: RequestPermissionRequest,
         reply: oneshot::Sender<RequestPermissionResponse>,
@@ -65,7 +67,7 @@ fn agent_config(root: Option<&std::path::Path>) -> AcpAgentConfig {
 }
 
 pub(crate) struct Connection {
-    to: ConnectionTo<Agent>,
+    to: agent_client_protocol::v1::ConnectionTo<Agent>,
     caps: Arc<AgentCapabilities>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), Error>>>,
@@ -102,7 +104,7 @@ impl Connection {
         let mut task = tokio::spawn(async move {
             let _running = task_running;
             Client
-                .builder()
+                .v1()
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
                         let _ = session_mail.try_send(Mail::Session(Box::new(notification)));
@@ -132,7 +134,7 @@ impl Connection {
                 )
                 .connect_with(
                     transport,
-                    move |connection: ConnectionTo<Agent>| async move {
+                    move |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
                         let _ = ready.send(connection);
                         let _ = stop_rx.await;
                         Ok(())
@@ -183,7 +185,7 @@ impl Connection {
         })
     }
 
-    pub(crate) fn to(&self) -> &ConnectionTo<Agent> {
+    pub(crate) fn to(&self) -> &agent_client_protocol::v1::ConnectionTo<Agent> {
         &self.to
     }
 
@@ -233,7 +235,7 @@ async fn stop_connection(
 }
 
 pub(crate) struct Closing {
-    to: ConnectionTo<Agent>,
+    to: agent_client_protocol::v1::ConnectionTo<Agent>,
     task_ended: watch::Receiver<()>,
 }
 
@@ -257,7 +259,7 @@ fn finished(result: Result<Result<(), Error>, tokio::task::JoinError>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::fixtures;
+    use crate::agent::testing::fixtures;
 
     #[test]
     fn permission_selection_maps_only_offered_option_ids() {
@@ -282,7 +284,7 @@ mod tests {
         let (permission, _reply) = fixtures::permission("one");
         assert_eq!(
             permission.session(),
-            &agent_client_protocol::schema::v1::SessionId::new("one")
+            &agent_client_protocol::v1::schema::SessionId::new("one")
         );
         let _ = PermissionId::next();
     }
@@ -307,10 +309,10 @@ mod tests {
     async fn a_missing_agent_binary_is_reported() {
         let agent = AcpAgent::new(AcpAgentConfig::new("wings-missing-agent-binary"));
         let result = Client
-            .builder()
+            .v1()
             .connect_with(
                 agent,
-                |_connection: ConnectionTo<Agent>| async move { Ok(()) },
+                |_connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move { Ok(()) },
             )
             .await;
         assert!(result.is_err(), "a missing agent must not connect");
@@ -345,10 +347,10 @@ mod goose_tests {
     #[ignore = "spawns goose acp; requires a configured provider"]
     async fn goose_initializes_over_stdio() {
         Client
-            .builder()
+            .v1()
             .connect_with(
                 AcpAgent::new(agent_config(None)),
-                |connection: ConnectionTo<Agent>| async move {
+                |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
                     let response = connection
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
                         .block_task()
@@ -365,10 +367,10 @@ mod goose_tests {
     #[ignore = "spawns goose acp; lists sessions over stdio"]
     async fn goose_lists_sessions_over_stdio() {
         Client
-            .builder()
+            .v1()
             .connect_with(
                 AcpAgent::new(agent_config(None)),
-                |connection: ConnectionTo<Agent>| async move {
+                |connection: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
                     let init = connection
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
                         .block_task()

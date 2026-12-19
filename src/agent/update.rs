@@ -1,5 +1,5 @@
 use crate::agent::AgentSnapshot;
-use crate::transcript::{Message, TranscriptChange, TranscriptSnapshot};
+use crate::agent::transcript::{Message, TranscriptChange, TranscriptSnapshot};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -1,14 +1,14 @@
-use crate::acp::Connection;
-use crate::agent::{
+use crate::agent::acp::Connection;
+use crate::agent::agent::{
     Agent, AgentError, AgentStatus, Request, SessionEntry, SessionState, Transition, TurnId,
     TurnResult,
 };
-use crate::options::AgentOptions;
-use crate::permission::{PermissionId, PermissionQueue};
-use crate::submission::Submission;
-use crate::transcript::Transcript;
+use crate::agent::options::AgentOptions;
+use crate::agent::permission::{PermissionId, PermissionQueue};
+use crate::agent::submission::Submission;
+use crate::agent::transcript::Transcript;
 use agent_client_protocol::Error;
-use agent_client_protocol::schema::v1::*;
+use agent_client_protocol::v1::schema::*;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ pub(crate) enum ClientCommand {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     TestNotice {
         mail: Mail,
         reply: oneshot::Sender<()>,
@@ -166,7 +166,7 @@ impl AgentClient {
             thread: Mutex::new(None),
         });
         let thread = std::thread::Builder::new()
-            .name("wings-agent".into())
+            .name("wings".into())
             .spawn(move || {
                 runtime.block_on(actor.run(mailbox));
                 runtime.shutdown_timeout(Duration::from_secs(2));
@@ -177,7 +177,7 @@ impl AgentClient {
         Ok(Self { inner })
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub(crate) fn from_parts(
         commands: async_channel::Sender<ClientCommand>,
         runtime: tokio::runtime::Handle,
@@ -197,7 +197,7 @@ impl AgentClient {
         self.inner.runtime.block_on(future)
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub(crate) fn commands_for_tests(&self) -> async_channel::Sender<ClientCommand> {
         self.inner.commands.clone()
     }
@@ -284,7 +284,7 @@ pub(crate) type Connect = Arc<
 
 pub(crate) enum Mail {
     Session(Box<SessionNotification>),
-    Permission(Box<crate::acp::PendingPermission>),
+    Permission(Box<crate::agent::acp::PendingPermission>),
     Outcome(Box<Outcome>),
 }
 
@@ -556,7 +556,7 @@ impl AgentRuntime {
                 session_id,
                 generation,
             } => self.release(&session_id, generation),
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(test)]
             ClientCommand::TestNotice { mail: item, reply } => {
                 self.on_mail(item, FollowUps::Dispatch);
                 let _ = reply.send(());
@@ -1282,7 +1282,7 @@ impl AgentRuntime {
     }
 
     fn register_response_callback<Response: Send + 'static>(
-        sent: Option<agent_client_protocol::SentRequest<Response>>,
+        sent: Option<agent_client_protocol::v1::SentRequest<Response>>,
         mail: async_channel::Sender<Mail>,
         map: impl FnOnce(Result<Response, Error>) -> Outcome + Send + 'static,
     ) -> Result<(), AgentError> {
@@ -1439,14 +1439,14 @@ async fn recv(inbox: Option<async_channel::Receiver<Mail>>) -> Option<Mail> {
     }
 }
 
-async fn closed(connection: Option<crate::acp::Closing>) {
+async fn closed(connection: Option<crate::agent::acp::Closing>) {
     match connection {
         Some(connection) => connection.wait().await,
         None => std::future::pending().await,
     }
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 impl AgentRuntime {
     pub(crate) fn for_testing(
         connect: Connect,

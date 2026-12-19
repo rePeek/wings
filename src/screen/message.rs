@@ -1,3 +1,5 @@
+use crate::agent::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
+use crate::agent::{Message, MessageContent, Role as MessageRole, Submission};
 use gpui_kit::{
     component::{
         ActiveTheme,
@@ -10,8 +12,6 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashMap;
-use wings_agent::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
-use wings_agent::{Message, MessageContent, Role as MessageRole, Submission};
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
@@ -271,10 +271,10 @@ impl Render for MessageView {
 #[cfg(test)]
 mod tests {
     use super::MessageView;
+    use crate::agent::{Message, MessageId, Role, Submission};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
     use std::sync::Arc;
-    use wings_agent::{Message, MessageId, Role, Submission};
 
     #[gpui_kit::test]
     fn attachments_can_be_expanded_and_collapsed(cx: &mut TestAppContext) {

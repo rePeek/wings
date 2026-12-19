@@ -1,5 +1,5 @@
-use crate::submission::Submission;
-use agent_client_protocol::schema::v1 as acp;
+use crate::agent::submission::Submission;
+use agent_client_protocol::v1::schema as acp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -280,7 +280,7 @@ impl TranscriptSnapshot {
 #[cfg(test)]
 mod tests {
     use super::{MessageContent, Role, Transcript};
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     fn chunk(text: &str) -> acp::SessionUpdate {
         acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(text.to_owned().into()))
@@ -321,7 +321,7 @@ mod tests {
             acp::ContentChunk::new("hi".into()),
         ));
         conversation.apply(chunk("hello"));
-        let submission = crate::Submission::text("second");
+        let submission = crate::agent::Submission::text("second");
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         let messages = conversation.shared();
@@ -335,11 +335,11 @@ mod tests {
     #[test]
     fn messages_of_different_conversations_are_never_reused() {
         let mut first = Transcript::new();
-        let submission = crate::Submission::text("one");
+        let submission = crate::agent::Submission::text("one");
         let content = submission.assemble();
         first.push_submission(submission, &content);
         let mut second = Transcript::new();
-        let submission = crate::Submission::text("two");
+        let submission = crate::agent::Submission::text("two");
         let content = submission.assemble();
         second.push_submission(submission, &content);
         assert_ne!(first.shared()[0].id, second.shared()[0].id);
@@ -349,7 +349,7 @@ mod tests {
 #[cfg(test)]
 mod tool_identity_tests {
     use super::*;
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     #[test]
     fn tool_updates_find_the_card_by_protocol_id() {
@@ -384,7 +384,7 @@ mod tool_identity_tests {
 #[cfg(test)]
 mod change_tests {
     use super::{Transcript, TranscriptChange};
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     fn text(text: &str) -> acp::SessionUpdate {
         acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(text.to_owned().into()))
@@ -403,7 +403,7 @@ mod change_tests {
         );
         assert_eq!(conversation.shared()[0].text(), "one two");
 
-        let submission = crate::Submission::text("next");
+        let submission = crate::agent::Submission::text("next");
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         assert_eq!(
@@ -416,7 +416,7 @@ mod change_tests {
 #[cfg(test)]
 mod structured_tests {
     use super::{MessageContent, Transcript};
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     #[test]
     fn a_tool_call_keeps_its_status_and_structured_values() {
@@ -463,12 +463,12 @@ mod structured_tests {
 #[cfg(test)]
 mod first_block_tests {
     use super::{Transcript, TranscriptChange};
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     #[test]
     fn a_tool_call_that_opens_a_message_is_an_append() {
         let mut conversation = Transcript::new();
-        let submission = crate::Submission::text("please read this");
+        let submission = crate::agent::Submission::text("please read this");
         let content = submission.assemble();
         conversation.push_submission(submission, &content);
         assert_eq!(

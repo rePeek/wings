@@ -1,3 +1,4 @@
+use crate::agent::schema::SessionInfo;
 use crate::keys::{PickerDown, PickerOpen, PickerUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -8,7 +9,6 @@ use gpui_kit::{
     },
     *,
 };
-use wings_agent::schema::SessionInfo;
 
 /// Reports which stored session to open, or that a new one is wanted.
 pub(crate) struct SessionPicker {

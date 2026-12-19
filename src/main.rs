@@ -1,3 +1,4 @@
+mod agent;
 mod chat;
 mod config;
 mod follow;
@@ -6,8 +7,8 @@ mod model;
 mod screen;
 mod theme;
 
+use self::agent::{AgentClient, Launch};
 use gpui_kit::*;
-use wings_agent::{AgentClient, Launch};
 
 fn main() {
     // Reads what the window remembered; an unreadable file falls back to defaults.

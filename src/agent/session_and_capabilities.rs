@@ -1,22 +1,22 @@
-#![cfg(feature = "testing")]
-
-use agent_client_protocol::schema::v1::{
+use crate::agent::agent::TurnOutcome;
+use crate::agent::options::AgentOptions;
+use crate::agent::schema::{
+    ContentBlock, ListSessionsRequest, McpServer, SessionConfigId, SessionConfigOptionValue,
+    SessionId, SessionInfo, StopReason,
+};
+use crate::agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
+use crate::agent::{AgentStatus, Submission};
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, PromptResponse, StopReason as AcpStopReason,
 };
 use serde_json::json;
 use std::path::PathBuf;
-use wings_agent::schema::{
-    ContentBlock, ListSessionsRequest, McpServer, SessionConfigId, SessionConfigOptionValue,
-    SessionId, SessionInfo, StopReason,
-};
-use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-use wings_agent::{AgentOptions, AgentStatus, Submission, TurnOutcome};
 
 fn block(value: serde_json::Value) -> ContentBlock {
     serde_json::from_value(value).expect("valid content block")
 }
 
-fn option(value: serde_json::Value) -> wings_agent::schema::SessionConfigOption {
+fn option(value: serde_json::Value) -> crate::agent::schema::SessionConfigOption {
     serde_json::from_value(value).expect("valid config option")
 }
 
@@ -91,22 +91,22 @@ async fn turn_result_carries_only_its_own_answer_and_filters_tool_and_thinking()
     };
     assert_eq!(session, SessionId::new("one"));
     assert_eq!(content, vec![ContentBlock::from("first".to_owned())]);
-    let update = |update: wings_agent::schema::SessionUpdate| {
+    let update = |update: crate::agent::schema::SessionUpdate| {
         BackendEvent::Session(SessionEvent::Update(Box::new(
-            wings_agent::schema::SessionNotification::new(session.clone(), update),
+            crate::agent::schema::SessionNotification::new(session.clone(), update),
         )))
     };
     backend
         .feed(update(
-            wings_agent::schema::SessionUpdate::AgentThoughtChunk(
-                wings_agent::schema::ContentChunk::new("hidden".into()),
+            crate::agent::schema::SessionUpdate::AgentThoughtChunk(
+                crate::agent::schema::ContentChunk::new("hidden".into()),
             ),
         ))
         .await;
     backend
         .feed(update(
-            wings_agent::schema::SessionUpdate::AgentMessageChunk(
-                wings_agent::schema::ContentChunk::new("visible".into()),
+            crate::agent::schema::SessionUpdate::AgentMessageChunk(
+                crate::agent::schema::ContentChunk::new("visible".into()),
             ),
         ))
         .await;
@@ -121,7 +121,7 @@ async fn turn_result_carries_only_its_own_answer_and_filters_tool_and_thinking()
         result
             .messages
             .iter()
-            .any(|message| message.role == wings_agent::Role::Assistant)
+            .any(|message| message.role == crate::agent::Role::Assistant)
     );
 
     let agent2 = backend.open_session("two").await;
@@ -257,7 +257,7 @@ async fn config_options_are_typed_and_reported_in_snapshots() {
         .wait(&agent, |update| {
             matches!(
                 update.agent.config_options()[0].kind,
-                wings_agent::schema::SessionConfigKind::Select(_)
+                crate::agent::schema::SessionConfigKind::Select(_)
             )
         })
         .await;
@@ -274,7 +274,7 @@ async fn listing_preserves_cursor_directory_and_failures() {
     assert_eq!(backend.next().await, Command::List(request.clone()));
     backend
         .feed(BackendEvent::Session(SessionEvent::Listed(
-            wings_agent::schema::ListSessionsResponse::new(vec![SessionInfo::new(
+            crate::agent::schema::ListSessionsResponse::new(vec![SessionInfo::new(
                 SessionId::new("one"),
                 directory.clone(),
             )])

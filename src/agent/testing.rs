@@ -1,11 +1,12 @@
-use crate::acp::{Connection, PendingPermission};
-use crate::agent::{Agent, AgentStatus};
-use crate::client::{AgentClient, AgentRuntime, ClientCommand, Mail};
-use crate::options::AgentOptions;
-use crate::permission::PermissionQueue;
-use crate::update::AgentUpdate;
+#![allow(dead_code)]
+use crate::agent::acp::{Connection, PendingPermission};
+use crate::agent::agent::{Agent, AgentStatus};
+use crate::agent::client::{AgentClient, AgentRuntime, ClientCommand, Mail};
+use crate::agent::options::AgentOptions;
+use crate::agent::permission::PermissionQueue;
+use crate::agent::update::AgentUpdate;
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::*;
+use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AgentRole, Channel, Error};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -160,7 +161,7 @@ impl TestClient {
         let (calls, call_rx) = async_channel::unbounded();
         let answers = Arc::new(Mutex::new(Answers::default()));
         let fake: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
-        let connect: crate::client::Connect = {
+        let connect: crate::agent::client::Connect = {
             let calls = calls.clone();
             let answers = answers.clone();
             let tasks = fake.clone();
@@ -447,7 +448,9 @@ async fn serve(
     }
 
     fn refused(message: String) -> Error {
-        agent_client_protocol::util::internal_error(message)
+        let mut error = Error::internal_error();
+        error.message = message;
+        error
     }
 
     let new_calls = calls.clone();
@@ -464,7 +467,7 @@ async fn serve(
     let close_calls = calls;
 
     AgentRole
-        .builder()
+        .v1()
         .on_receive_request(
             async move |_request: InitializeRequest, responder, _cx| {
                 responder.respond(

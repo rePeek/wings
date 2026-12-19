@@ -1,4 +1,5 @@
 use super::message::{self, MessageView};
+use crate::agent::{AgentStatus, Message, TranscriptChange};
 use crate::chat::ConfigOption;
 use crate::chat::{Chat, ChatEffect, ChatEvent};
 use gpui_kit::{
@@ -14,7 +15,6 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::rc::Rc;
-use wings_agent::{AgentStatus, Message, TranscriptChange};
 
 /// Business state supplied by Chat; presentation is derived here.
 #[derive(Clone, Debug, PartialEq)]
@@ -427,12 +427,12 @@ impl Render for ChatScreen {
 #[cfg(test)]
 mod tests {
     use super::ChatScreen;
+    use crate::agent::schema::SessionId;
+    use crate::agent::testing::{Command, SessionEvent, TestClient};
+    use crate::agent::{Message, MessageContent, MessageId, ModelConfig, Role};
     use crate::chat::Chat;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
-    use wings_agent::schema::SessionId;
-    use wings_agent::testing::{Command, SessionEvent, TestClient};
-    use wings_agent::{Message, MessageContent, MessageId, ModelConfig, Role};
 
     /// A screen showing one empty conversation, and the agent behind it.
     fn screen(
@@ -577,7 +577,7 @@ mod tests {
             }
         };
         assert!(matches!(next(cx), Command::New { .. }));
-        agents.feed_blocking(wings_agent::testing::BackendEvent::Session(
+        agents.feed_blocking(crate::agent::testing::BackendEvent::Session(
             SessionEvent::Created {
                 id: SessionId::new("stream-session"),
                 options: Vec::new(),
@@ -597,16 +597,16 @@ mod tests {
         assert_eq!(views, 2, "one view for the prompt and one for the answer");
     }
 
-    fn feed(agents: &TestClient, event: wings_agent::testing::SessionEvent) {
-        agents.feed_blocking(wings_agent::testing::BackendEvent::Session(event));
+    fn feed(agents: &TestClient, event: crate::agent::testing::SessionEvent) {
+        agents.feed_blocking(crate::agent::testing::BackendEvent::Session(event));
     }
 
-    fn chunk(session: &SessionId, text: &str) -> wings_agent::testing::SessionEvent {
-        wings_agent::testing::SessionEvent::Update(Box::new(
-            agent_client_protocol::schema::v1::SessionNotification::new(
-                agent_client_protocol::schema::v1::SessionId::new(session.to_string()),
-                agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
-                    agent_client_protocol::schema::v1::ContentChunk::new(text.to_owned().into()),
+    fn chunk(session: &SessionId, text: &str) -> crate::agent::testing::SessionEvent {
+        crate::agent::testing::SessionEvent::Update(Box::new(
+            agent_client_protocol::v1::schema::SessionNotification::new(
+                agent_client_protocol::v1::schema::SessionId::new(session.to_string()),
+                agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::v1::schema::ContentChunk::new(text.to_owned().into()),
                 ),
             ),
         ))

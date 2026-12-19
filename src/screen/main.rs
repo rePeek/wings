@@ -2,12 +2,12 @@ use super::chat::ChatScreen;
 use super::permission::{PermissionDialog, PermissionEvent};
 use super::picker::{PickerEvent, SessionPicker};
 use super::settings::SettingsScreen;
+use crate::agent::schema::{ListSessionsRequest, PermissionOptionId, SessionInfo};
+use crate::agent::{AgentClient, ModelConfig, PermissionId, PermissionView};
 use crate::chat::Chat;
 use crate::config::Config;
 use crate::keys::{Dismiss, NewSession, OpenSessions, OpenSettings};
 use gpui_kit::{component::WindowExt, *};
-use wings_agent::schema::{ListSessionsRequest, PermissionOptionId, SessionInfo};
-use wings_agent::{AgentClient, ModelConfig, PermissionId, PermissionView};
 
 /// Root of the application: assembles the chat and owns the overlay lifecycles.
 ///
@@ -261,7 +261,7 @@ impl MainScreen {
 
     fn apply_listing(
         &mut self,
-        page: Result<wings_agent::schema::ListSessionsResponse, wings_agent::AgentError>,
+        page: Result<crate::agent::schema::ListSessionsResponse, crate::agent::AgentError>,
         first_page: bool,
         cx: &mut Context<Self>,
     ) {
@@ -401,13 +401,13 @@ impl Render for MainScreen {
 #[cfg(test)]
 mod tests {
     use super::MainScreen;
+    use crate::agent::schema::{ListSessionsResponse, SessionId, SessionInfo};
+    use crate::agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
+    use crate::agent::{AgentStatus, Message, ModelConfig};
     use crate::config::Config;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
     use std::time::{Duration, Instant};
-    use wings_agent::schema::{ListSessionsResponse, SessionId, SessionInfo};
-    use wings_agent::testing::{BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient};
-    use wings_agent::{AgentStatus, Message, ModelConfig};
 
     const SESSION: &str = "session";
 
@@ -577,17 +577,17 @@ mod tests {
 
     fn history(session: &str, text: &str) -> BackendEvent {
         BackendEvent::Session(SessionEvent::Update(Box::new(
-            agent_client_protocol::schema::v1::SessionNotification::new(
-                agent_client_protocol::schema::v1::SessionId::new(session.to_owned()),
-                agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(
-                    agent_client_protocol::schema::v1::ContentChunk::new(text.to_owned().into()),
+            agent_client_protocol::v1::schema::SessionNotification::new(
+                agent_client_protocol::v1::schema::SessionId::new(session.to_owned()),
+                agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::v1::schema::ContentChunk::new(text.to_owned().into()),
                 ),
             ),
         )))
     }
 
-    fn prompt_text(content: &[wings_agent::schema::ContentBlock]) -> String {
-        wings_agent::testing::prompt_text(content)
+    fn prompt_text(content: &[crate::agent::schema::ContentBlock]) -> String {
+        crate::agent::testing::prompt_text(content)
     }
 
     #[gpui_kit::test]
@@ -631,8 +631,8 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Finished {
                 id: session,
-                result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
-                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                result: Ok(agent_client_protocol::v1::schema::PromptResponse::new(
+                    agent_client_protocol::v1::schema::StopReason::EndTurn,
                 )),
             }),
             cx,
@@ -664,8 +664,8 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Finished {
                 id: session,
-                result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
-                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                result: Ok(agent_client_protocol::v1::schema::PromptResponse::new(
+                    agent_client_protocol::v1::schema::StopReason::EndTurn,
                 )),
             }),
             cx,
@@ -754,8 +754,8 @@ mod tests {
         harness.send(
             BackendEvent::Session(SessionEvent::Finished {
                 id: SessionId::new(SESSION),
-                result: Ok(agent_client_protocol::schema::v1::PromptResponse::new(
-                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                result: Ok(agent_client_protocol::v1::schema::PromptResponse::new(
+                    agent_client_protocol::v1::schema::StopReason::EndTurn,
                 )),
             }),
             cx,
@@ -793,7 +793,7 @@ mod tests {
     fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (permission, mut reply) = wings_agent::testing::fixtures::permission(SESSION);
+        let (permission, mut reply) = crate::agent::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).permission.is_some())
@@ -814,7 +814,7 @@ mod tests {
     fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
-        let (permission, mut reply) = wings_agent::testing::fixtures::permission("other-session");
+        let (permission, mut reply) = crate::agent::testing::fixtures::permission("other-session");
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
         assert!(harness.no_commands());

@@ -1,35 +1,35 @@
 # Wings 架构
 
-Wings 是一个 Rust 2024 的包、一个窗口：一个安静的 ACP 客户端，用来阅读和继续 agent 对话。外部的 Goose 进程负责 agent 循环、provider、工具、上下文和会话持久化；Wings 负责窗口、它的交互状态，以及对话的呈现方式。GPUI Kit 0.12 提供 UI，官方 ACP SDK 2.2.0 提供协议。没有 Rig，没有 Bevy ECS，没有 Web 运行时，也没有自研的运行时层。
+Wings 是一个 Rust 2024 的包、一个窗口：一个安静的 ACP 客户端，用来阅读和继续 agent 对话。外部的 Goose 进程负责 agent 循环、provider、工具、上下文和会话持久化；Wings 负责窗口、它的交互状态，以及对话的呈现方式。GPUI Kit 0.12 提供 UI，官方 ACP Rust SDK 5.9.0 提供协议。没有 Rig，没有 Bevy ECS，没有 Web 运行时，也没有自研的运行时层。
 
 ## 工作区
 
 ```
 wings/
 ├── Cargo.toml            应用
-├── crates/wings-agent/   agent 能力，不依赖 UI
+├── src/agent/             ACP 连接、会话运行时、权限与 transcript
 └── src/                  窗口、聊天、设置
 ```
 
-`wings-agent` 不依赖 GPUI、不依赖窗口、也不依赖 Wings 的数据目录。是应用依赖它，而不是反过来。这条边界由 Cargo 强制执行，所以在 agent crate 里误写 `use gpui_kit` 是编译错误，而不是评审时才会发现的问题。
+`src/agent/` 是应用内部的 agent 模块，不依赖 GPUI、窗口或 Wings 的数据目录；协议与进程层直接用官方 `agent-client-protocol` SDK，不再维护独立 crate。
 
 ## 分层
 
 | 层 | 拥有 | 不得拥有 |
 | --- | --- | --- |
-| `wings-agent`（`crates/`） | ACP 连接、client、各个 agent、transcript、权限、模型值 | UI、窗口、应用的数据目录 |
+| `src/agent/` | ACP 连接、client、各个 agent、transcript、权限、模型值 | UI、窗口、应用的数据目录 |
 | `src/follow.rs` | 在窗口线程之外等待 agent 运行时 | agent 状态 |
 | `src/config.rs`、`keys.rs`、`theme.rs` | 设置、action、排版 | agent 或聊天逻辑 |
 | `src/chat/` | 显示哪个 agent、新会话的起始模型、草稿 | ACP 调用、布局 |
 | `src/screen/` | 绘制、用户输入 | 连接、agent 生命周期 |
 
-- `crates/wings-agent/src/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置，以及权限与初始化处理。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
-- `crates/wings-agent/src/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。启动时不连接后端；第一次创建或打开会话时才打开连接，断开后下一次操作重新打开；请求由 actor 发出，结果回来时带着它所属的会话标记，所以协议自己的 request id 从不离开连接。
-- `crates/wings-agent/src/agent.rs`：`Agent`，一个绑定固定 `SessionId` 的可克隆句柄，以及由运行时拥有的 `SessionState` / `SessionEntry`。会话创建成功后才返回 `Agent`；每个会话最多一个 agent，状态从 `Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected` 到 `Closed`。`submit()` 在内部确定本轮消息起点并在结算时返回 `TurnResult`。调用方读 `snapshot()` / `transcript()` / `current()`，或跟随 `watch()`。
-- `crates/wings-agent/src/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
-- `crates/wings-agent/src/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；运行时组装时输入在前。
-- `crates/wings-agent/src/transcript.rs`：transcript，以及它对外公开的唯一类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc` 交出，所以一段回答无论正文、推理和工具调用如何交错，都是一条消息，读取只需一次引用计数。它本身保持私有：调用方读消息，永远不碰写入端。
-- `crates/wings-agent/src/permission.rs`：按 Session 隔离的内部审批队列。每个会话同一时刻只有一个活动请求，快照直接发布 ACP 原始 `RequestPermissionRequest`。
+- `src/agent/acp.rs`：与 ACP 有关的一切。一个活着的 `Connection`——SDK 的 `ConnectionTo<Agent>` 加上持有 `goose acp` 的任务——启动配置，以及权限与初始化处理。运行时直接通过连接发请求，两者之间没有第二层命令循环。这个模块之上的任何代码都不会点名某个协议方法。
+- `src/agent/client.rs`：`AgentClient`，应用只启动一次的服务，以及它背后的 actor。它拥有一个线程、一个 Tokio 运行时和一个命令通道：业务通道。启动时不连接后端；第一次创建或打开会话时才打开连接，断开后下一次操作重新打开；请求由 actor 发出，结果回来时带着它所属的会话标记，所以协议自己的 request id 从不离开连接。
+- `src/agent/agent.rs`：`Agent`，一个绑定固定 `SessionId` 的可克隆句柄，以及由运行时拥有的 `SessionState` / `SessionEntry`。会话创建成功后才返回 `Agent`；每个会话最多一个 agent，状态从 `Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected` 到 `Closed`。`submit()` 在内部确定本轮消息起点并在结算时返回 `TurnResult`。调用方读 `snapshot()` / `transcript()` / `current()`，或跟随 `watch()`。
+- `src/agent/model.rs`：`ModelConfig`——provider id、model id 和一个可选的思考强度。它是对后端默认配置的**可选覆盖**：空字段跟随后端，非空则通过标准 `session/set_config_option` 应用到会话。应用把自己的默认值存在哪里，是那个应用自己的事。
+- `src/agent/submission.rs`：`Submission`，业务请求的内容：用户 `input` 加上支持性 `attachments`，两者都是 ACP schema 的 `ContentBlock`。`with_attachment()` 追加附件；运行时组装时输入在前。
+- `src/agent/transcript.rs`：transcript，以及它对外公开的唯一类型——`Message`。`Transcript` 把流式 chunk 合并成由内容块组成的消息，并以 `Arc` 交出，所以一段回答无论正文、推理和工具调用如何交错，都是一条消息，读取只需一次引用计数。它本身保持私有：调用方读消息，永远不碰写入端。
+- `src/agent/permission.rs`：按 Session 隔离的内部审批队列。每个会话同一时刻只有一个活动请求，快照直接发布 ACP 原始 `RequestPermissionRequest`。
 - `src/model.rs`：从 Wings 的数据目录读 `model.json`，转成 crate 的 `ModelConfig`；文件不存在表示让 Goose 决定。
 - `src/follow.rs`：在后台任务里等待 agent 运行时的通道，因为 GPUI 要求唤醒发生在窗口线程上。
 - `src/config.rs`：Wings 自己的设置，只有外观。文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），文件读不出来时回落到默认值，而不是启动失败。
@@ -37,9 +37,9 @@ wings/
 - `src/chat/mod.rs`：`Chat`，聊天的业务对象。它持有一个 `Agent`、该 agent 快照的一份副本、新会话的起始模型，以及屏幕要应用的草稿效果。它不拥有 transcript，也不拥有会话生命周期。
 - `src/screen/`：`main.rs`（`MainScreen`：窗口与浮层）、`chat.rs`（`ChatScreen`：虚拟化 transcript 加输入区）、`message.rs`（`MessageView`，逐块折叠）、`permission.rs`、`picker.rs`（`SessionPicker`：分页的已存会话与 New session），以及 `settings/`（`SettingsScreen`，含 Models 与 Appearance 页）。
 
-`screen` 不说 ACP，`wings-agent` 既不导入 Wings 也不导入 GPUI；`chat` 持有可选的 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent 或权限，并在应用退出时停掉运行时。
+`screen` 不说 ACP，`src/agent/` 是应用内部模块，不依赖 GPUI；`chat` 持有可选的 `Agent`，从不绘制。`MainScreen` 决定哪些浮层打开，不涉及协议：client 由 `main` 启动，把每个后端事件路由到它所属的 agent 或权限，并在应用退出时停掉运行时。
 
-`wings-agent` 内部每个类型的结构与调用关系见 [`crates/wings-agent/README.md`](../crates/wings-agent/README.md)。
+`src/agent/` 内部按 ACP 连接、client actor、会话状态、transcript、权限和模型值拆分。
 
 ## 使用 agent
 
@@ -61,12 +61,7 @@ client.shutdown().await?;
 `Submission::text("...").with_attachment(...)` 追加。一次性执行用
 `client.execute("hello").await?`，它在句柄释放时会照常关闭后端会话。
 
-`crates/wings-agent/examples/chat.rs` 就是这个程序，并且能对着真实的 Goose 跑：
-
-```sh
-GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
-    cargo run -p wings-agent --example chat -- "hello"
-```
+原独立示例已随 `wings-agent` crate 一起移除；这些 API 现在位于应用的 `src/agent/` 模块内，仍可脱离 UI 用于同一进程中的集成测试。
 
 两个 agent 可以在一条连接上跑在不同的 provider 和模型上，各有自己的会话和上下文。provider、凭据和全局默认模型都归 Goose：Wings 不读取也不修改它们，只在 `ModelConfig` 非空时把要求交给标准的会话配置项。
 
@@ -234,7 +229,7 @@ Wings 只实现当前需要的 ACP V1 能力，不覆盖整个规范，也不提
 
 注册 SDK 有序响应回调失败时，会作为发送失败上报而不是被忽略，这样答案永远无法投递的请求不会显得像被接受了。
 
-传输关闭时，运行时先让连接任务结束，再读取它排队的一切。SDK 只有在派发循环——也就是运行响应回调的东西——结束之后才从连接返回，所以恰在管道关闭前得到答复的 turn 是*已完成*，而不是被中断。2.2.0 版 SDK 只为自己发起的有序请求关闭剩余的注册窗口（`prepare_request` 尚未公开）；升级 SDK 是重新审视这一点的地方。
+传输关闭时，运行时先让连接任务结束，再读取它排队的一切。SDK 只有在派发循环——也就是运行响应回调的东西——结束之后才从连接返回，所以恰在管道关闭前得到答复的 turn 是*已完成*，而不是被中断。5.9.0 版 SDK 只为自己发起的有序请求关闭剩余的注册窗口（`prepare_request` 尚未公开）；升级 SDK 是重新审视这一点的地方。
 
 ### 每个会话一次加载，每个请求一个归属者
 

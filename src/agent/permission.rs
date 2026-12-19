@@ -1,6 +1,6 @@
-use crate::acp::PendingPermission;
+use crate::agent::acp::PendingPermission;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,7 +121,7 @@ impl PermissionQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::fixtures;
+    use crate::agent::testing::fixtures;
 
     #[test]
     fn permissions_are_queued_independently_per_session() {

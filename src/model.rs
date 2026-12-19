@@ -5,9 +5,9 @@
 //! with; without one the choice belongs to Goose. The agent crate never reads
 //! this file: it only receives the [`ModelConfig`] this module produces.
 
+use crate::agent::ModelConfig;
 use serde_json::Value;
 use std::path::PathBuf;
-use wings_agent::ModelConfig;
 
 const FILE: &str = "model.json";
 

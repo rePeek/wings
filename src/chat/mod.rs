@@ -5,17 +5,17 @@
 //! a copy of its published snapshot; a blank conversation has no agent until its
 //! first prompt is sent, so the window can open without waiting on the backend.
 
-use gpui_kit::*;
-use std::rc::Rc;
-use std::sync::Arc;
-use wings_agent::schema::{
+use crate::agent::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
     SessionConfigSelectOptions,
 };
-use wings_agent::{
+use crate::agent::{
     Agent, AgentClient, AgentError, AgentStatus, AgentUpdate, Message, ModelConfig,
     TranscriptChange,
 };
+use gpui_kit::*;
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// Draft changes the screen applies after accepting or failing a prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,7 +266,7 @@ impl Chat {
     }
 
     #[cfg(test)]
-    pub(crate) fn id(&self) -> Option<wings_agent::schema::SessionId> {
+    pub(crate) fn id(&self) -> Option<crate::agent::schema::SessionId> {
         self.agent.as_ref().map(|agent| agent.session_id().clone())
     }
 

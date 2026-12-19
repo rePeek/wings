@@ -1,5 +1,5 @@
-use crate::model::ModelConfig;
-use agent_client_protocol::schema::v1 as acp;
+use crate::agent::model::ModelConfig;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

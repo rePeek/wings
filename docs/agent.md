@@ -8,7 +8,7 @@ just agent-configure    # 这台机器从未跑过 Goose 时执行一次
 just run
 ```
 
-没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `crates/wings-agent/src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json` 与 `model.json`。
+没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/agent/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json` 与 `model.json`。
 
 ## 第一条消息发生了什么
 
@@ -48,22 +48,13 @@ cargo test -- --ignored --nocapture
 
 仍需人工验证：对真实工具调用的权限互操作、live turn 期间的取消、以及 turn 进行中 agent 崩溃。
 
-## agent crate
+## agent 模块
 
-agent 做的事情都在 `crates/wings-agent` 里，它不依赖 GPUI：ACP 连接、client actor、各个 agent、权限队列和 transcript。Wings 依赖它，反过来不成立，这由 Cargo 强制。
+agent 做的事都在 `src/agent/`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，再向上提供 client actor、各会话的 agent、权限队列和 transcript。它不依赖 GPUI，协议与进程管理直接由 SDK 提供。`AgentClient` 负责运行时与会话创建、打开和查询；`Agent` 负责 turn、快照、会话配置和权限决策。类型直接使用 SDK 的 `v1::schema`（`SessionId`、`ContentBlock`、`SessionConfigOption`、`AvailableCommand` 等）。provider 与凭据由 Goose 管理。权限出现在拥有它的 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为带 revision 的 `AgentUpdate`（`agent.watch()`），同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
 
-v1 的公共 API 只讲 ACP V1，没有任何后端专有 RPC。它有两个服务句柄：`AgentClient` 负责运行时与会话创建、打开和查询；`Agent` 负责 turn、快照、会话配置和权限决策。公共签名直接使用 SDK 的 `wings_agent::schema` 类型（`SessionId`、`ContentBlock`、`SessionConfigOption`、`AvailableCommand` 等），不再维护一套重复的领域类型。provider 与凭据由 Goose 管理，Wings 既不读取也不修改它们。权限出现在拥有它的那个 `AgentSnapshot` 上，通过 `agent.resolve_permission()` 答复。一次状态变化发布为一个带 revision 的 `AgentUpdate`（`agent.watch()`），它同时带着 `AgentSnapshot` 与 `TranscriptSnapshot`。
+对于支持图像的后端和模型，提交里可以包含 `ContentBlock` 附件。`client.capabilities().await` 只初始化 ACP，不创建会话也不发送 prompt。能力也可以从 `agent.snapshot().capabilities()` 读取，并在连接结束时清空。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
 
-同一个 crate 可以脱离窗口使用：
-
-```sh
-GOOSE_PATH_ROOT=... GOOSE_PROVIDER=... GOOSE_MODEL=... \
-    cargo run -p wings-agent --example chat -- "hello"
-```
-
-对于支持图像的后端和模型，在 prompt 之前传 `--image ./picture.png`。`client.capabilities().await` 只初始化 ACP，不创建会话也不发送 prompt。能力同样可以通过 `agent.snapshot().capabilities()` 读取，并在连接结束时清空。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
-
-`cargo test -p wings-agent` 同样不需要 UI。会启动真实 agent 的测试和应用的测试一样被忽略；用 `GOOSE_PATH_ROOT`（以及模型路径所需的 `GOOSE_PROVIDER`/`GOOSE_MODEL`）运行，如上所述。
+会启动真实 agent 的测试和应用的测试一样被忽略；用 `GOOSE_PATH_ROOT`（以及模型路径所需的 `GOOSE_PROVIDER`/`GOOSE_MODEL`）运行 `cargo test -- --ignored --nocapture`，如上所述。
 
 ## 拆分带来了什么变化
 
