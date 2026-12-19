@@ -52,6 +52,10 @@ enum Reply {
     },
     Prompt(Result<PromptResponse, Error>),
     Config(Result<Vec<SessionConfigOption>, Error>),
+    ConfigAfterUpdate {
+        update: Box<SessionNotification>,
+        options: Vec<SessionConfigOption>,
+    },
     PromptStream {
         chunks: Vec<String>,
         result: Result<PromptResponse, Error>,
@@ -105,6 +109,10 @@ pub enum SessionEvent {
     },
     ConfigOptions {
         id: SessionId,
+        options: Vec<SessionConfigOption>,
+    },
+    ConfigOptionsAfterUpdate {
+        update: Box<SessionNotification>,
         options: Vec<SessionConfigOption>,
     },
     ConfigFailed {
@@ -298,6 +306,9 @@ impl TestClient {
             }
             SessionEvent::ConfigOptions { id: _, options } => {
                 self.answer(Kind::Config, Reply::Config(Ok(options)))
+            }
+            SessionEvent::ConfigOptionsAfterUpdate { update, options } => {
+                self.answer(Kind::Config, Reply::ConfigAfterUpdate { update, options })
             }
             SessionEvent::ConfigFailed { id: _, message } => self.fail(Kind::Config, message),
             SessionEvent::Update(_) => unreachable!("updates are delivered through the async feed"),
@@ -572,11 +583,20 @@ async fn serve(
                     id: request.config_id,
                     value: request.value,
                 });
+                let connection = cx.clone();
                 cx.spawn(async move {
                     match reply.await {
                         Ok(Reply::Config(Ok(options))) => responder
                             .respond(SetSessionConfigOptionResponse::new(options))
                             .map_err(Error::into_internal_error),
+                        Ok(Reply::ConfigAfterUpdate { update, options }) => {
+                            connection
+                                .send_notification(*update)
+                                .map_err(Error::into_internal_error)?;
+                            responder
+                                .respond(SetSessionConfigOptionResponse::new(options))
+                                .map_err(Error::into_internal_error)
+                        }
                         Ok(Reply::Config(Err(error))) => responder.respond_with_error(error),
                         Ok(Reply::Failed(message)) => {
                             responder.respond_with_error(refused(message))

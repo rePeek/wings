@@ -1,7 +1,7 @@
 use crate::chat::{Chat, ChatStatus, Message, TranscriptChange};
 use crate::screen::message::{self, MessageView};
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
 };
 use gpui_kit::{
     component::{
@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 impl Chat {
     pub(crate) fn hint(&self) -> Option<&'static str> {
@@ -37,19 +38,35 @@ impl Chat {
         self.set_input("", window, cx);
     }
 
-    /// Keep the undelivered prompt before any draft typed while waiting.
-    pub(crate) fn restore_draft_text(&mut self, text: String, cx: &mut Context<Self>) {
+    fn merged_draft(&self, text: String, cx: &App) -> String {
         let current = self.input.read(cx).value().to_string();
-        let restored = if current.is_empty() {
+        if current.is_empty() {
             text
         } else {
             format!("{text}\n\n{current}")
-        };
+        }
+    }
+
+    /// Keep the undelivered prompt before any draft typed while waiting.
+    pub(crate) fn restore_draft_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let restored = self.merged_draft(text, cx);
         let input = self.input.clone();
         let window = self.window;
         let _ = window.update(cx, |_, window, cx| {
             input.update(cx, |input, cx| input.set_value(&restored, window, cx));
         });
+        cx.notify();
+    }
+
+    pub(crate) fn restore_draft_text_in(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restored = self.merged_draft(text, cx);
+        self.input
+            .update(cx, |input, cx| input.set_value(&restored, window, cx));
         cx.notify();
     }
 
@@ -74,13 +91,14 @@ impl Chat {
         if text.trim().is_empty() {
             return;
         }
-        if self.send(text, cx) {
-            self.clear_input(window, cx);
+        self.clear_input(window, cx);
+        if !self.send(text.clone(), window, cx) {
+            self.restore_draft_text_in(text, window, cx);
         }
     }
 
     /// Reuses message views by id and keeps only changed messages measured again.
-    pub(crate) fn sync_messages(&mut self, messages: &[Message], cx: &mut Context<Self>) {
+    pub(crate) fn sync_messages(&mut self, messages: &[Arc<Message>], cx: &mut Context<Self>) {
         let old: HashMap<_, _> = self
             .views
             .iter()
@@ -92,7 +110,7 @@ impl Chat {
             .enumerate()
             .map(|(ix, message)| {
                 if let Some(view) = old.get(&message.id) {
-                    if view.read(cx).message != *message {
+                    if view.read(cx).message.as_ref() != message.as_ref() {
                         view.update(cx, |view, cx| {
                             view.message = message.clone();
                             cx.notify();
@@ -125,13 +143,8 @@ impl Chat {
     }
 
     pub(crate) fn reload_messages(&mut self, cx: &mut Context<Self>) {
-        let owned: Vec<Message> = self
-            .transcript
-            .shared()
-            .iter()
-            .map(|message| (**message).clone())
-            .collect();
-        self.sync_messages(&owned, cx);
+        let messages = self.transcript.shared();
+        self.sync_messages(&messages, cx);
     }
 
     /// Applies what the agent reported, touching the one message it names.
@@ -148,10 +161,9 @@ impl Chat {
         let Some(message) = messages.get(index).cloned() else {
             return self.reload_messages(cx);
         };
-        let message = (*message).clone();
         if index < self.views.len() {
             let view = self.views[index].clone();
-            if view.read(cx).message != message {
+            if view.read(cx).message.as_ref() != message.as_ref() {
                 view.update(cx, |view, cx| {
                     view.message = message;
                     cx.notify();
@@ -216,11 +228,12 @@ impl Chat {
                 let (current, choices) = config_choices(option);
                 let current = choices
                     .iter()
-                    .find(|(id, _)| *id == current)
+                    .find(|(value, _)| *value == current)
                     .map(|(_, label)| label.clone())
-                    .unwrap_or(current);
-                let config_id = option.id.to_string();
-                Button::new(SharedString::from(format!("config-{config_id}")))
+                    .unwrap_or_else(|| config_value_label(&current));
+                let config_id = option.id.clone();
+                let button_id = SharedString::from(format!("config-{}", option.id));
+                Button::new(button_id)
                     .ghost()
                     .icon(IconName::ChevronDown)
                     .label(format!("{} · {current}", option.name))
@@ -321,7 +334,12 @@ impl Chat {
     }
 }
 
-fn config_choices(option: &SessionConfigOption) -> (String, Vec<(String, String)>) {
+fn config_choices(
+    option: &SessionConfigOption,
+) -> (
+    SessionConfigOptionValue,
+    Vec<(SessionConfigOptionValue, String)>,
+) {
     match &option.kind {
         SessionConfigKind::Select(select) => {
             let values = match &select.options {
@@ -333,21 +351,34 @@ fn config_choices(option: &SessionConfigOption) -> (String, Vec<(String, String)
                 _ => Vec::new(),
             };
             (
-                select.current_value.to_string(),
+                SessionConfigOptionValue::value_id(select.current_value.clone()),
                 values
                     .into_iter()
-                    .map(|value| (value.value.to_string(), value.name))
+                    .map(|value| {
+                        (
+                            SessionConfigOptionValue::value_id(value.value.clone()),
+                            value.name,
+                        )
+                    })
                     .collect(),
             )
         }
         SessionConfigKind::Boolean(boolean) => (
-            boolean.current_value.to_string(),
+            SessionConfigOptionValue::boolean(boolean.current_value),
             vec![
-                ("true".to_owned(), "On".to_owned()),
-                ("false".to_owned(), "Off".to_owned()),
+                (SessionConfigOptionValue::boolean(true), "On".to_owned()),
+                (SessionConfigOptionValue::boolean(false), "Off".to_owned()),
             ],
         ),
-        _ => (String::new(), Vec::new()),
+        _ => (SessionConfigOptionValue::value_id(""), Vec::new()),
+    }
+}
+
+fn config_value_label(value: &SessionConfigOptionValue) -> String {
+    match value {
+        SessionConfigOptionValue::Boolean { value } => value.to_string(),
+        SessionConfigOptionValue::ValueId { value } => value.to_string(),
+        _ => String::new(),
     }
 }
 

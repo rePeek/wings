@@ -231,9 +231,9 @@ mod tests {
     use crate::chat::{ChatStatus, Message, ModelConfig};
     use crate::config::Config;
     use agent_client_protocol::v1::schema::{
-        AgentCapabilities, ContentChunk, SessionCapabilities, SessionConfigOption,
-        SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
-        SessionUpdate,
+        AgentCapabilities, ConfigOptionUpdate, ContentChunk, SessionCapabilities, SessionConfigId,
+        SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+        SessionNotification, SessionResumeCapabilities, SessionUpdate,
     };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
@@ -346,6 +346,11 @@ mod tests {
 
         fn draft(&self, cx: &mut TestAppContext) -> String {
             cx.update(|cx| self.app.read(cx).chat.read(cx).draft(cx))
+        }
+
+        fn config_ids(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.wait(cx, |_| true);
+            cx.update(|cx| self.app.read(cx).chat.read(cx).config_ids())
         }
 
         fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
@@ -1001,6 +1006,7 @@ mod tests {
         let harness = open(cx);
         harness.open_session(SESSION, cx);
         harness.send(history(SESSION, "current answer"), cx);
+        let old_view = cx.update(|cx| harness.app.read(cx).chat.read(cx).view(0));
 
         harness.load("session-b", cx);
         harness.send(history("session-b", "loaded history"), cx);
@@ -1019,6 +1025,93 @@ mod tests {
         harness.wait(cx, |cx| {
             cx.update(|cx| harness.app.read(cx).chat.read(cx).views() == 1)
         });
+        let new_view = cx.update(|cx| harness.app.read(cx).chat.read(cx).view(0));
+        assert_ne!(new_view, old_view);
         assert_eq!(harness.session_id(cx), Some("session-b".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn a_synchronous_send_rejection_keeps_the_draft(cx: &mut TestAppContext) {
+        let agents = TestClient::start(cx.background_executor.clone());
+        let harness = open_with_agents_and_model(cx, agents, ModelConfig::new("openai", "gpt-5"));
+        harness.type_and_send(cx, "hello");
+        let Command::New { .. } = harness.next(cx) else {
+            panic!("the first prompt creates the session");
+        };
+        harness.send(
+            BackendEvent::Session(SessionEvent::Created {
+                id: SessionId::new("session-1"),
+                options: vec![config_option("provider", "other")],
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Configuring);
+        let Command::SetConfigOption { id, .. } = harness.next(cx) else {
+            panic!("expected the provider change");
+        };
+        assert_eq!(id.to_string(), "provider");
+        harness.send(
+            BackendEvent::Session(SessionEvent::ConfigFailed {
+                id: SessionId::new("session-1"),
+                message: "provider refused".into(),
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Idle);
+        harness.wait_for_draft(cx, "hello");
+        assert!(harness.messages(cx).is_empty());
+
+        // Sending the restored draft again fails synchronously; the draft stays.
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        harness.wait(cx, |_| true);
+        assert_eq!(harness.draft(cx), "hello");
+        assert!(harness.no_commands());
+    }
+
+    #[gpui_kit::test]
+    fn a_config_response_wins_over_an_earlier_notification(cx: &mut TestAppContext) {
+        let harness = open(cx);
+        harness.load("session-1", cx);
+        harness.send(
+            BackendEvent::Session(SessionEvent::Loaded {
+                id: SessionId::new("session-1"),
+                options: vec![config_option("provider", "other")],
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Idle);
+        let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
+        chat.update(cx, |chat, cx| {
+            chat.set_config_choice(
+                SessionConfigId::new("provider"),
+                SessionConfigOptionValue::value_id("openai"),
+                cx,
+            );
+        });
+        harness.wait_for_status(cx, ChatStatus::Configuring);
+        let Command::SetConfigOption { id, .. } = harness.next(cx) else {
+            panic!("expected the provider change");
+        };
+        assert_eq!(id.to_string(), "provider");
+
+        let notified = vec![
+            config_option("provider", "openai"),
+            config_option("notified", "stale"),
+        ];
+        harness.send(
+            BackendEvent::Session(SessionEvent::ConfigOptionsAfterUpdate {
+                update: Box::new(SessionNotification::new(
+                    SessionId::new("session-1"),
+                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(notified)),
+                )),
+                options: vec![config_option("provider", "openai")],
+            }),
+            cx,
+        );
+        harness.wait_for_status(cx, ChatStatus::Idle);
+        assert_eq!(harness.config_ids(cx), vec!["provider".to_owned()]);
     }
 }

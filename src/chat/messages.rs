@@ -225,23 +225,28 @@ impl Transcript {
         content: acp::ContentBlock,
         message_id: Option<acp::MessageId>,
     ) -> Vec<TranscriptChange> {
-        let messages = Arc::make_mut(&mut self.messages);
-        let matches_local = messages.last().is_some_and(|last| {
-            last.role == Role::User
-                && last.local
-                && match (&message_id, &last.acp_id) {
-                    (Some(_), None) => true,
-                    (Some(id), Some(existing)) => id == existing,
-                    (None, _) => true,
+        let handled = {
+            let messages = Arc::make_mut(&mut self.messages);
+            if let Some(id) = message_id.as_ref() {
+                if let Some(index) = messages.iter().rposition(|message| {
+                    message.role == Role::User && message.acp_id.as_ref() == Some(id)
+                }) {
+                    messages[index].local
+                } else if let Some(index) = messages.iter().rposition(|message| {
+                    message.role == Role::User && message.local && message.acp_id.is_none()
+                }) {
+                    Arc::make_mut(&mut messages[index]).acp_id = Some(id.clone());
+                    true
+                } else {
+                    false
                 }
-        });
-        if matches_local {
-            if let Some(last) = messages.last_mut()
-                && last.acp_id.is_none()
-                && let Some(id) = message_id
-            {
-                Arc::make_mut(last).acp_id = Some(id);
+            } else {
+                messages
+                    .last()
+                    .is_some_and(|last| last.role == Role::User && last.local)
             }
+        };
+        if handled {
             return Vec::new();
         }
         self.append(Role::User, Block::Text, content, message_id)
@@ -556,6 +561,27 @@ mod message_id_tests {
         let messages = transcript.shared();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "hello");
+    }
+
+    #[test]
+    fn a_late_echo_adopts_the_local_message_after_a_reply_starts() {
+        let mut transcript = Transcript::new();
+        transcript.push_user(&[acp::ContentBlock::from("hello".to_owned())]);
+        transcript.apply(acp::SessionUpdate::AgentMessageChunk(chunk(
+            "hi there", None,
+        )));
+        transcript.apply(acp::SessionUpdate::UserMessageChunk(chunk(
+            "hello",
+            Some("u1"),
+        )));
+
+        let messages = transcript.shared();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[0].text(), "hello");
+        assert_eq!(messages[0].acp_id.as_ref().unwrap().0.as_ref(), "u1");
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[1].text(), "hi there");
     }
 }
 

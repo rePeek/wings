@@ -12,6 +12,7 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
@@ -19,14 +20,14 @@ pub(crate) const READING_WIDTH: f32 = 820.;
 /// One transcript message. Retained so streaming text keeps its identity and
 /// place; the blocks inside it fold independently.
 pub(crate) struct MessageView {
-    pub(crate) message: Message,
+    pub(crate) message: Arc<Message>,
     open: HashMap<usize, bool>,
     remeasure: Option<(WeakEntity<MessageScrollerState>, usize)>,
 }
 
 impl MessageView {
     pub(crate) fn new(
-        message: Message,
+        message: Arc<Message>,
         scroll: WeakEntity<MessageScrollerState>,
         row_ix: usize,
     ) -> Self {
@@ -293,7 +294,7 @@ mod tests {
         let (window, _) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|_| MessageView {
-                    message: Message {
+                    message: std::sync::Arc::new(Message {
                         id: MessageId::new(1),
                         acp_id: None,
                         role: Role::User,
@@ -303,7 +304,7 @@ mod tests {
                         ],
                         attachment_start: Some(1),
                         local: true,
-                    },
+                    }),
                     open: Default::default(),
                     remeasure: None,
                 })

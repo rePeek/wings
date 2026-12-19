@@ -4,6 +4,7 @@ use crate::chat::{Message, MessageContent, MessageId, ModelConfig, Role};
 use agent_client_protocol::v1::schema::SessionId;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, WindowOptions};
+use std::sync::Arc;
 
 /// A window showing one empty conversation, and the agent behind it.
 fn screen(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Chat>, TestClient) {
@@ -28,16 +29,18 @@ fn screen(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Chat>, 
     (handle, chat, agents)
 }
 
-fn messages(count: usize, prefix: &str) -> Vec<Message> {
+fn messages(count: usize, prefix: &str) -> Vec<Arc<Message>> {
     let base = prefix.bytes().map(u64::from).sum::<u64>() * 1000;
     (0..count)
-        .map(|ix| Message {
-            id: MessageId::new(base + ix as u64),
-            acp_id: None,
-            role: Role::Assistant,
-            content: vec![MessageContent::Text(format!("{prefix}: Message {ix}"))],
-            attachment_start: None,
-            local: false,
+        .map(|ix| {
+            Arc::new(Message {
+                id: MessageId::new(base + ix as u64),
+                acp_id: None,
+                role: Role::Assistant,
+                content: vec![MessageContent::Text(format!("{prefix}: Message {ix}"))],
+                attachment_start: None,
+                local: false,
+            })
         })
         .collect()
 }
@@ -57,7 +60,7 @@ fn transcript_updates_keep_message_identity_and_switch_removes_old_messages(
 
     let first = cx.update(|cx| chat.read(cx).view(0));
     let mut updated = messages(100, "session-a");
-    updated[0].content = vec![MessageContent::Text(format!(
+    Arc::make_mut(&mut updated[0]).content = vec![MessageContent::Text(format!(
         "{} streamed update",
         updated[0].text()
     ))];
@@ -93,10 +96,8 @@ fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext
     assert!(cx.update(|cx| chat.read(cx).is_following_tail(cx)));
 
     let mut streamed = messages(60, "session-a");
-    streamed.last_mut().unwrap().content = vec![MessageContent::Text(format!(
-        "{} stream",
-        streamed.last().unwrap().text()
-    ))];
+    let last = streamed.last_mut().unwrap();
+    Arc::make_mut(last).content = vec![MessageContent::Text(format!("{} stream", last.text()))];
     cx.update(|cx| chat.update(cx, |chat, cx| chat.sync_messages(&streamed, cx)));
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -109,14 +110,14 @@ fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext
     let reading = cx.update(|cx| chat.read(cx).scroll_top(cx));
 
     let mut more = streamed.clone();
-    more.push(Message {
+    more.push(Arc::new(Message {
         id: MessageId::new(999),
         acp_id: None,
         role: Role::Assistant,
         content: vec![MessageContent::Text("more output".into())],
         attachment_start: None,
         local: false,
-    });
+    }));
     cx.update(|cx| chat.update(cx, |chat, cx| chat.sync_messages(&more, cx)));
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -130,11 +131,12 @@ fn streaming_follows_only_when_the_reader_is_at_the_tail(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn a_streamed_chunk_touches_one_message(cx: &mut TestAppContext) {
     let (handle, chat, agents) = screen(cx);
-    cx.update(|cx| {
+    cx.update_window(handle, |_, window, cx| {
         chat.update(cx, |chat, cx| {
-            chat.send("hello".to_owned(), cx);
+            chat.send("hello".to_owned(), window, cx);
         });
-    });
+    })
+    .unwrap();
     let next = |cx: &mut TestAppContext| -> Command {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

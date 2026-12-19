@@ -20,7 +20,7 @@ use crate::acp::{Acp, Connection};
 use crate::chat::messages::Transcript;
 use crate::chat::session::{
     ActiveTurn, DispatchItem, PendingConfigChoice, SessionCommand, SessionKind, SessionSetup,
-    SessionTask, Transition, run_session,
+    SessionTask, Transition,
 };
 use crate::model::ConfigStep;
 use crate::permission::{PendingPermission, PermissionQueue};
@@ -28,8 +28,8 @@ use crate::screen::message::MessageView;
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
-    McpServer, PermissionOptionId, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionValue, SessionId,
+    McpServer, PermissionOptionId, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
+    SessionId,
 };
 use gpui_kit::component::{
     input::{InputEvent, TextareaState},
@@ -70,6 +70,7 @@ pub(crate) struct Chat {
     runner_generation: u64,
     session_epoch: u64,
     history_incomplete: bool,
+    restoring: bool,
 
     input: Entity<TextareaState>,
     views: Rc<Vec<Entity<MessageView>>>,
@@ -123,6 +124,7 @@ impl Chat {
             runner_generation: 0,
             session_epoch: 0,
             history_incomplete: false,
+            restoring: false,
             input,
             views: Rc::new(Vec::new()),
             scroll,
@@ -134,7 +136,12 @@ impl Chat {
     /// Accepts the draft and sends it. A blank conversation creates its agent
     /// asynchronously; an agent that will not take the prompt says so, and the
     /// text comes back.
-    pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn send(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !matches!(self.state(), ChatStatus::Idle | ChatStatus::Disconnected)
             || text.trim().is_empty()
             || self.configuring()
@@ -167,8 +174,7 @@ impl Chat {
         match self.submit_state(content) {
             Ok(transition) => self.apply_transition(transition, cx),
             Err(_) => {
-                self.restore_draft_text(text, cx);
-                cx.notify();
+                self.restore_draft_text_in(text, window, cx);
             }
         }
         true
@@ -356,26 +362,14 @@ impl Chat {
 
     pub(crate) fn set_config_choice(
         &mut self,
-        config_id: String,
-        value: String,
+        config_id: SessionConfigId,
+        value: SessionConfigOptionValue,
         cx: &mut Context<Self>,
     ) {
         if self.state() != ChatStatus::Idle || self.session_id.is_none() {
             return;
         }
-        let option = self
-            .config_options
-            .iter()
-            .find(|option| option.id.to_string() == config_id)
-            .cloned();
-        let value = match option.as_ref().map(|option| &option.kind) {
-            Some(SessionConfigKind::Boolean(_)) => {
-                SessionConfigOptionValue::boolean(value == "true")
-            }
-            _ => SessionConfigOptionValue::value_id(value),
-        };
-        let id = SessionConfigId::new(config_id);
-        if let Ok(transition) = self.set_config_option_state(id, value) {
+        if let Ok(transition) = self.set_config_option_state(config_id, value) {
             self.apply_transition(transition, cx);
         }
         cx.notify();
@@ -385,6 +379,14 @@ impl Chat {
     #[cfg(test)]
     pub(crate) fn messages(&self) -> Arc<Vec<Arc<Message>>> {
         self.transcript.shared()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_ids(&self) -> Vec<String> {
+        self.config_options
+            .iter()
+            .map(|option| option.id.to_string())
+            .collect()
     }
 
     pub(crate) fn permission(&self) -> Option<PermissionView> {
@@ -447,8 +449,10 @@ impl Chat {
     }
 
     pub(crate) fn apply_transition(&mut self, mut transition: Transition, cx: &mut Context<Self>) {
-        for change in transition.transcript.drain(..) {
-            self.apply_transcript_change(change, cx);
+        if !self.restoring {
+            for change in transition.transcript.drain(..) {
+                self.apply_transcript_change(change, cx);
+            }
         }
         if let Some(text) = transition.restore_draft.take() {
             self.restore_draft_text(text, cx);
@@ -564,15 +568,9 @@ impl Chat {
         self.commands = Some(commands_tx);
         let chat = cx.weak_entity();
         self.session_task = Some(cx.spawn(async move |_, cx| {
-            run_session(
-                connection,
-                SessionTask::new(session),
-                commands_rx,
-                chat,
-                generation,
-                cx,
-            )
-            .await;
+            SessionTask::new(session)
+                .run(connection, commands_rx, chat, generation, cx)
+                .await;
         }));
     }
 

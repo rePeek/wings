@@ -36,7 +36,7 @@ provider、凭据、provider 列表和全局默认模型都归 Goose，用 `goos
 
 ## 验证
 
-`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并发送、输入区提交、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
+`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并发送、输入区提交、同步拒绝保留草稿、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、配置响应与更新通知顺序、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
 
 下面这些会启动真正的 `goose acp` 二进制，默认被忽略：
 
@@ -52,7 +52,7 @@ cargo test -- --ignored --nocapture
 
 会话运行时都在 `src/chat/`，ACP 连接生命周期封装在 `src/acp.rs`：直接基于 `agent-client-protocol` 5.9.0 建立 ACP V1 连接，向上提供 `Acp`——负责懒加载、重连与关闭的轻量连接服务。协议与进程管理直接由 SDK 提供，Wings 不再维护独立 agent crate 或自建运行时层。
 
-`Chat` 是唯一的聊天 Entity，直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 自己启动并持有 `run_session()` 任务；每个活跃会话有一个 `SessionTask`，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。会话只通过命令通道接收 prompt/配置/取消，更新和权限通过 `WeakEntity<Chat>` 直接应用；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
+`Chat` 是唯一的聊天 Entity，直接持有 `Acp`、当前会话状态、transcript、活动 turn、模型配置与权限队列，并直接通过 ACP SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话。`Chat` 在自己启动的任务里调用 `SessionTask::run()`；每个活跃会话有一个 `SessionTask`，独占 SDK 的 `ActiveSession`：它读取会话更新与 `PromptResponse`、发送 prompt、设置会话配置项、取消执行，并把权限请求与结果回传给 `Chat`。会话只通过命令通道接收 prompt/配置/取消，更新和权限通过 `WeakEntity<Chat>` 直接应用；连接断开时抛出错，`Chat` 保留会话 id，下一条 prompt 触发重新连接。
 
 丢失连接的会话保留 `Disconnected` 状态；下一条 prompt 触发恢复。空闲期间断线且历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时优先 `session/load` 并回放历史，后端没有 Load 能力才回退 `session/resume` 并提示历史可能不完整。重新加载会恢复创建会话时保存的 MCP 配置；transcript 按 ACP `MessageId` 继续合并，避免重放历史被当成新消息。无法投递的 prompt 会退回草稿，未连接时的加载失败也不会清空原对话。
 
