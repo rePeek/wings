@@ -10,7 +10,7 @@ use agent_client_protocol::v1::schema::{
     SessionNotification, SessionResumeCapabilities, SessionUpdate,
 };
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, Focusable, TestAppContext, WindowOptions};
 use std::time::{Duration, Instant};
 
 const SESSION: &str = "session";
@@ -290,7 +290,9 @@ fn wings_starts_without_touching_the_agent(cx: &mut TestAppContext) {
 fn a_new_conversation_stays_blank_until_the_first_prompt(cx: &mut TestAppContext) {
     let harness = open(cx);
     cx.update_window(harness.handle, |_, window, cx| {
-        window.dispatch_action(Box::new(crate::keys::NewSession), cx);
+        harness.app.update(cx, |screen, cx| {
+            screen.new_session_action(&crate::keys::NewSession, window, cx)
+        });
     })
     .unwrap();
     assert_eq!(harness.state(cx), ChatStatus::Idle);
@@ -1002,4 +1004,74 @@ fn sidebar_toggles_without_recreating_chat_and_starts_new_session(cx: &mut TestA
         cx.update(|cx| harness.app.read(cx).content.entity_id()),
         chat_id
     );
+}
+
+#[gpui_kit::test]
+fn shortcuts_handle_sidebar_focus_and_new_session_across_focus(cx: &mut TestAppContext) {
+    let harness = open(cx);
+    harness.open_session("session-1", cx);
+    let chat_focus = cx.update(|cx| harness.app.read(cx).content.read(cx).focus_handle(cx));
+    let chat_id = cx.update(|cx| harness.app.read(cx).content.entity_id());
+
+    cx.update_window(harness.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-b", cx);
+        assert!(!harness.app.read(cx).sidebar_visible);
+        window.press("ctrl-b", cx);
+        assert!(harness.app.read(cx).sidebar_visible);
+
+        window.press("ctrl-1", cx);
+        assert!(chat_focus.is_focused(window));
+        window.blur(cx);
+        harness.app.update(cx, |screen, cx| {
+            screen.focus_content(&crate::keys::FocusContent, window, cx)
+        });
+        assert!(chat_focus.is_focused(window));
+
+        window.press("ctrl-n", cx);
+    })
+    .unwrap();
+    assert_eq!(harness.session_id(cx), None);
+
+    harness.open_session("session-1", cx);
+    cx.update_window(harness.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.blur(cx);
+        harness.app.update(cx, |screen, cx| {
+            screen.new_session_action(&crate::keys::NewSession, window, cx)
+        });
+    })
+    .unwrap();
+    assert_eq!(harness.session_id(cx), None);
+    assert_eq!(
+        cx.update(|cx| harness.app.read(cx).content.entity_id()),
+        chat_id
+    );
+}
+
+#[gpui_kit::test]
+fn streaming_updates_do_not_notify_screen(cx: &mut TestAppContext) {
+    let harness = open(cx);
+    harness.open_session("session-1", cx);
+    let title = cx.update(|cx| harness.app.read(cx).title.clone());
+    let updates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = updates.clone();
+    let subscription =
+        cx.update(|cx| cx.observe(&harness.app, move |_, _| count.set(count.get() + 1)));
+
+    harness.send(history("session-1", "streamed"), cx);
+    cx.update_window(harness.handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    assert!(
+        harness
+            .messages(cx)
+            .iter()
+            .any(|message| message.text().contains("streamed"))
+    );
+    assert_eq!(cx.update(|cx| harness.app.read(cx).title.clone()), title);
+    assert_eq!(updates.get(), 0, "streaming should not notify Screen");
+    drop(subscription);
 }
