@@ -1,10 +1,7 @@
-use super::permission::{PermissionDialog, PermissionEvent};
 use crate::acp::Acp;
 use crate::chat::Chat;
-use crate::chat::{PermissionId, PermissionView};
 use crate::keys::{Dismiss, NewSession};
-use agent_client_protocol::v1::schema::PermissionOptionId;
-use gpui_kit::{component::WindowExt, *};
+use gpui_kit::*;
 
 /// Root of the application: assembles the chat and owns the overlay lifecycles.
 ///
@@ -12,12 +9,6 @@ use gpui_kit::{component::WindowExt, *};
 /// application and the screen only reads what it publishes.
 pub(crate) struct MainScreen {
     chat: Entity<Chat>,
-    permission: Option<Entity<PermissionDialog>>,
-    /// The request the open dialog belongs to, so a stale answer is ignored.
-    permission_id: Option<PermissionId>,
-    permission_resolving: bool,
-    permission_subscription: Option<Subscription>,
-    _permissions: Subscription,
     _quit: Subscription,
 }
 
@@ -30,130 +21,15 @@ impl MainScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let chat = cx.new(|cx| Chat::new(acp, working_dir, window, cx));
-
-        let permission_listener = cx.observe_in(&chat, window, |screen, _, window, cx| {
-            screen.sync_permission(window, cx);
-        });
-
-        Self {
-            chat,
-            permission: None,
-            permission_id: None,
-            permission_resolving: false,
-            permission_subscription: None,
-            _permissions: permission_listener,
-            _quit: quit,
-        }
-    }
-
-    /// Keeps the permission dialog showing the request that is actually active:
-    /// a promoted request replaces the old dialog instead of reusing it.
-    fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let permission = self.chat.read(cx).permission();
-        if permission.as_ref().map(|request| request.id) == self.permission_id {
-            return;
-        }
-        self.close_permission(window, cx);
-        if let Some(permission) = permission {
-            self.show_permission(permission, window, cx);
-        }
-    }
-
-    fn show_permission(
-        &mut self,
-        permission: PermissionView,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let request_id = permission.id;
-        let description = permission
-            .request
-            .tool_call
-            .fields
-            .title
-            .clone()
-            .or_else(|| {
-                permission
-                    .request
-                    .tool_call
-                    .fields
-                    .kind
-                    .map(|kind| format!("{kind:?}"))
-            })
-            .unwrap_or_else(|| "The agent needs permission".to_owned());
-        let options = permission
-            .request
-            .options
-            .iter()
-            .map(|option| (option.option_id.to_string(), option.name.clone()))
-            .collect();
-        let dialog = cx.new(|_| PermissionDialog::new(description.into(), options));
-        self.permission_subscription =
-            Some(
-                cx.subscribe_in(&dialog, window, move |this, _, event, _, cx| {
-                    let selection = match event {
-                        PermissionEvent::Select(id) => Some(PermissionOptionId::new(id.clone())),
-                        PermissionEvent::Cancel => None,
-                    };
-                    this.resolve_permission(request_id, selection, cx);
-                }),
-            );
-        let weak = cx.entity().downgrade();
-        PermissionDialog::open(dialog.clone(), window, cx, move |_, cx| {
-            if let Some(owner) = weak.upgrade() {
-                owner.update(cx, |this, cx| this.resolve_permission(request_id, None, cx));
-            }
-        });
-        self.permission_id = Some(request_id);
-        self.permission = Some(dialog);
-    }
-
-    fn close_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.permission_id = None;
-        self.permission_resolving = false;
-        if self.permission.take().is_some() {
-            self.permission_subscription = None;
-            window.close_dialog(cx);
-        }
-    }
-
-    /// Answers the request the dialog was opened for. A dialog that outlived its
-    /// request names an id that is no longer the one on screen, and does nothing.
-    fn resolve_permission(
-        &mut self,
-        request: PermissionId,
-        selection: Option<PermissionOptionId>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.permission_id != Some(request) || self.permission_resolving {
-            return;
-        }
-        self.permission_resolving = true;
-        let resolved = self.chat.update(cx, |chat, cx| {
-            chat.resolve_permission(request, selection, cx)
-        });
-        if !resolved {
-            self.permission_resolving = false;
-        }
+        Self { chat, _quit: quit }
     }
 
     fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.chat.update(cx, |chat, cx| chat.new_conversation(cx));
     }
 
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Chat clears this session's permission requests, so Escape and the
-        // composer's Stop do exactly the same thing.
-        self.chat.update(cx, |chat, cx| chat.cancel(cx));
-        self.sync_permission(window, cx);
-    }
-
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(request) = self.permission_id {
-            self.resolve_permission(request, None, cx);
-            return;
-        }
-        self.cancel(window, cx);
+    fn dismiss(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| chat.dismiss(cx));
     }
 }
 
@@ -809,7 +685,7 @@ mod tests {
         let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         harness.wait(cx, |cx| {
-            cx.update(|cx| harness.app.read(cx).permission.is_some())
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).has_permission_dialog())
         });
 
         let chat = cx.update(|cx| harness.app.read(cx).chat.clone());
@@ -819,7 +695,7 @@ mod tests {
         harness.wait(cx, |cx| {
             cx.update(|cx| {
                 harness.app.read(cx).chat.read(cx).permission().is_none()
-                    && harness.app.read(cx).permission.is_none()
+                    && !harness.app.read(cx).chat.read(cx).has_permission_dialog()
             })
         });
     }
@@ -843,7 +719,7 @@ mod tests {
         reply.assert_cancelled();
         assert!(cx.update(|cx| {
             harness.app.read(cx).chat.read(cx).permission().is_none()
-                && harness.app.read(cx).permission.is_none()
+                && !harness.app.read(cx).chat.read(cx).has_permission_dialog()
         }));
     }
 
@@ -854,7 +730,7 @@ mod tests {
         let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         harness.wait(cx, |cx| {
-            cx.update(|cx| harness.app.read(cx).permission.is_some())
+            cx.update(|cx| harness.app.read(cx).chat.read(cx).has_permission_dialog())
         });
         cx.update_window(harness.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -862,7 +738,7 @@ mod tests {
         })
         .unwrap();
         harness.wait(cx, |cx| {
-            cx.update(|cx| harness.app.read(cx).permission.is_none())
+            cx.update(|cx| !harness.app.read(cx).chat.read(cx).has_permission_dialog())
         });
         reply.assert_selected("allow");
         assert!(harness.no_commands());
@@ -877,7 +753,7 @@ mod tests {
         harness.send(BackendEvent::Permission(Box::new(permission)), cx);
         reply.assert_cancelled();
         assert!(harness.no_commands());
-        assert!(cx.update(|cx| harness.app.read(cx).permission.is_none()));
+        assert!(cx.update(|cx| !harness.app.read(cx).chat.read(cx).has_permission_dialog()));
     }
 
     #[gpui_kit::test]

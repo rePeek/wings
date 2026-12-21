@@ -190,7 +190,7 @@ impl Chat {
 
     pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
         let was_loading = self.status == ChatStatus::Loading;
-        self.permission_queue.cancel();
+        self.cancel_permissions(cx);
         self.connection = None;
         self.commands = None;
         self.session_task = None;
@@ -216,7 +216,7 @@ impl Chat {
         } else if self.active_turn.is_some() {
             let reason = error.unwrap_or_else(|| AgentError::new("the connection dropped"));
             self.error = Some(AgentError::new(format!("{reason}; the answer is unknown")));
-            self.settle();
+            self.settle(cx);
         } else if let Some(error) = error {
             self.error = Some(error);
         } else if was_loading {
@@ -229,7 +229,7 @@ impl Chat {
         if self.status == ChatStatus::Executing
             && let Some(turn) = self.active_turn_id()
         {
-            self.permission_queue.cancel();
+            self.cancel_permissions(cx);
             self.status = ChatStatus::Cancelling;
             self.dispatch_command(SessionCommand::Cancel { turn }, cx);
         }
@@ -261,7 +261,7 @@ impl Chat {
         if self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
             return;
         }
-        self.permission_queue.cancel();
+        self.cancel_permissions(cx);
         match result {
             Err(error) => {
                 self.history_incomplete = true;
@@ -279,7 +279,7 @@ impl Chat {
             Ok(_) => {}
         }
         self.status = ChatStatus::Idle;
-        self.settle();
+        self.settle(cx);
         cx.notify();
     }
 
@@ -328,9 +328,9 @@ impl Chat {
         self.restore_draft_text(draft, cx);
     }
 
-    fn settle(&mut self) {
+    fn settle(&mut self, cx: &mut Context<Self>) {
         self.active_turn = None;
-        self.permission_queue.cancel();
+        self.cancel_permissions(cx);
     }
 }
 

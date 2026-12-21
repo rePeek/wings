@@ -4,25 +4,27 @@
 //! A blank conversation owns no agent session until its first prompt is sent.
 
 mod message;
+mod permission;
 pub(crate) mod session;
-pub(crate) mod transcript;
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) mod transcript;
 mod view;
 
 pub use crate::permission::{PermissionId, PermissionView};
+pub use session::{AgentError, ChatStatus};
 #[cfg(test)]
 pub use transcript::MessageId;
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
-pub use session::{AgentError, ChatStatus};
 
+use self::message::MessageView;
+use self::permission::ActivePermission;
 use crate::acp::{Acp, Connection};
-use crate::chat::transcript::Transcript;
 use crate::chat::session::{
     ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask,
 };
+use crate::chat::transcript::Transcript;
 use crate::permission::{PendingPermission, PermissionQueue};
-use self::message::MessageView;
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
@@ -50,6 +52,7 @@ pub(crate) struct Chat {
     active_turn: Option<ActiveTurn>,
     error: Option<AgentError>,
     permission_queue: PermissionQueue,
+    active_permission: Option<ActivePermission>,
 
     connection: Option<Connection>,
     commands: Option<async_channel::Sender<SessionCommand>>,
@@ -97,6 +100,7 @@ impl Chat {
             active_turn: None,
             error: None,
             permission_queue: PermissionQueue::new(),
+            active_permission: None,
             connection: None,
             commands: None,
             session_task: None,
@@ -200,7 +204,7 @@ impl Chat {
         } else {
             Transcript::new()
         };
-        self.stop_runner(Some(&session_id));
+        self.stop_runner(Some(&session_id), cx);
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.session_id = Some(session_id);
         self.status = ChatStatus::Loading;
@@ -226,7 +230,7 @@ impl Chat {
         if matches!(self.state(), ChatStatus::Executing | ChatStatus::Cancelling) {
             return;
         }
-        self.stop_runner(None);
+        self.stop_runner(None, cx);
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.session_id = None;
         self.status = ChatStatus::Idle;
@@ -284,6 +288,7 @@ impl Chat {
     ) -> bool {
         let resolved = self.permission_queue.resolve(id, selection);
         if resolved {
+            self.sync_permission_later(cx);
             cx.notify();
         }
         resolved
@@ -371,6 +376,7 @@ impl Chat {
         let before = self.permission_queue.view().map(|view| view.id);
         self.permission_queue.request(permission);
         if self.permission_queue.view().map(|view| view.id) != before {
+            self.sync_permission_later(cx);
             cx.notify();
         }
     }
@@ -393,7 +399,7 @@ impl Chat {
             .detach();
     }
 
-    fn stop_runner(&mut self, keep_session: Option<&SessionId>) {
+    fn stop_runner(&mut self, keep_session: Option<&SessionId>, cx: &mut Context<Self>) {
         let same_session = matches!(
             (&self.session_id, keep_session),
             (Some(old), Some(keep)) if old == keep
@@ -410,7 +416,7 @@ impl Chat {
                 ))
                 .detach();
         }
-        self.permission_queue.cancel();
+        self.cancel_permissions(cx);
         self.connection = None;
         self.commands = None;
         self.session_task = None;
