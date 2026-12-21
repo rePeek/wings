@@ -10,7 +10,6 @@ wings/
 ├── src/
 │   ├── main.rs          窗口启动与全局 Acp 生命周期
 │   ├── acp.rs           ACP 启动、连接、能力与重连
-│   ├── config.rs        外观设置
 │   ├── permission.rs    权限请求队列
 │   ├── keys.rs          按键绑定
 │   ├── theme.rs         主题
@@ -22,10 +21,9 @@ wings/
 │   │   └── tests/       Chat 与 UI 集成测试
 │   └── screen/
 │       ├── mod.rs
-│       ├── main.rs      MainScreen、浮层与设置
+│       ├── main.rs      MainScreen 与权限浮层
 │       ├── message.rs   MessageView
-│       ├── permission.rs
-│       └── settings/    SettingsScreen 与 Appearance 页
+│       └── permission.rs
 └── docs/
 ```
 
@@ -38,8 +36,8 @@ wings/
 | `src/acp.rs` | ACP 连接、初始化、能力与连接生命周期 | UI、窗口、应用的数据目录、会话业务 |
 | `src/chat/` | Chat 业务状态、会话创建/加载/恢复、会话任务、消息聚合、输入区与渲染 | 连接初始化实现、全局权限状态 |
 | `src/permission.rs` | 权限队列与请求生命周期 | 全局单例；队列由当前 `Chat` 持有 |
-| `src/config.rs`、`keys.rs`、`theme.rs` | 设置、按键、排版 | agent 或聊天逻辑 |
-| `src/screen/` | 主窗口、权限弹窗、消息视图、设置对话框 | 连接、会话生命周期 |
+| `src/keys.rs`、`theme.rs` | 按键、排版 | agent 或聊天逻辑 |
+| `src/screen/` | 主窗口、权限弹窗、消息视图 | 连接、会话生命周期 |
 
 - `src/acp.rs`：`Acp` 是应用只启动一次的服务，拥有可重连的连接槽，连接任务运行在 GPUI `BackgroundExecutor` 上。启动时不连接后端；第一次需要连接时才拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 是轻量 clone，仅包含 SDK 的 `ConnectionTo<Agent>` 与能力；`Acp::connection()` 负责懒加载与失效重连，`shutdown()` 阻止新连接并关闭当前连接。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
 - `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、agent 报告的会话配置项、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法直接修改自身状态、发送命令或退回草稿，并通知渲染，不再经过中间转换对象。
@@ -47,8 +45,8 @@ wings/
 - `src/chat/messages.rs`：`Message` / `Transcript`，只是 ACP 流式更新的 UI 数据模型。它合并文本 chunk、关联 ACP `MessageId`、更新 `ToolCall`、区分正文与思考内容。Goose 自己管理对话上下文，Wings 不重建历史再发送给 Goose。用户消息的附件折叠来源记录在 `Message::attachment_start`，发送给 ACP 的只有原生 `ContentBlock`。
 - `src/permission.rs`：按会话隔离的权限队列。同一时刻只有一个活动请求；每个请求带所属 session 与 `PermissionId`，过期弹窗无法答复替换它的请求。取消 turn 丢弃该会话待处理请求；连接丢失清空全部权限。
 - `src/chat/view.rs`：`impl Render for Chat` 与输入区、配置控件、虚拟化 transcript 渲染。`Chat` 本身就是 UI Entity，没有额外的屏幕状态同步层；`MessageView` 仍保持独立 Entity，并共享 `Arc<Message>`，让流式更新只重绘变化的那条消息。
-- `src/screen/`：`main.rs`（`MainScreen`：窗口、浮层、设置）、`message.rs`（`MessageView`，逐块折叠、附件折叠）、`permission.rs`（权限弹窗）、`settings/`（`SettingsScreen` 与 Appearance 页）。
-- `src/config.rs`：Wings 自己的外观设置；文件在平台数据目录（`WINGS_DATA_DIR` 可覆盖），读不出来时回落到默认值。`src/keys.rs`、`src/theme.rs`：action 绑定与初始排版/明暗主题。
+- `src/screen/`：`main.rs`（`MainScreen`：窗口与权限浮层）、`message.rs`（`MessageView`，逐块折叠、附件折叠）、`permission.rs`（权限弹窗）。
+- `src/keys.rs`、`src/theme.rs`：action 绑定与初始排版。
 
 `Acp` 由 `main` 创建一次，在应用退出时关闭。`MainScreen` 只决定哪些浮层打开并承载 `Chat`；会话工作目录在创建 `Chat` 时传入。
 
@@ -66,15 +64,15 @@ wings/
 
 ## GPUI 渲染
 
-`Chat` 自身实现 `Render`，没有额外的观察者或事件转发层。`Chat` 内部的 `views` 保存与 transcript 对齐的 `Entity<MessageView>`；流式更新只更新变化的那条 `MessageView` 并重绘，保留其余消息视图。`MainScreen` 显示当前权限视图并管理设置/权限浮层。
+`Chat` 自身实现 `Render`，没有额外的观察者或事件转发层。`Chat` 内部的 `views` 保存与 transcript 对齐的 `Entity<MessageView>`；流式更新只更新变化的那条 `MessageView` 并重绘，保留其余消息视图。`MainScreen` 显示当前权限视图并管理权限浮层。
 
 窗口只有一个阅读器。用户 turn 得到一个浅色表面；agent 回答按文档排版。推理和工具调用默认折叠。正文居中在可读行宽（820 px，`READING_WIDTH`），容器填满窗口。
 
 输入区是一个表面、一个动作位：空闲时发送，生成时停止，在 agent 确认 turn 结束前显示 `Stopping…` 且该位置禁用。输入框上方直接显示 agent 报告的 `SessionConfigOption`——模型、思考强度以及其他选项，每项一个控件；agent 不提供时就不显示。选择永远不会被乐观地应用：agent 的响应或更新通知会替换列表。选项来自 `session/new`、`session/load`/`session/resume` 的响应以及后续更新。
 
-有两个浮层：权限弹窗和设置。它们构建在框架的对话框层上，捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。
+只有一个浮层：权限弹窗。它构建在框架的对话框层上，捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。
 
-按键：`Ctrl+N` 新会话，`Ctrl+,` 设置（macOS 上 `Cmd+,`），`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭最上层浮层或取消正在运行的 turn。关闭浮层从不取消 turn。
+按键：`Ctrl+N` 新会话，`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭权限浮层或取消正在运行的 turn。关闭浮层从不取消 turn。
 
 ## 状态与取消
 
@@ -94,7 +92,7 @@ Wings 没有自己的传输层、进程管理器或凭据；没有服务器、�
 
 ## 刻意缺失的东西
 
-工作区管理、对话树、分支、agent 池、多个并发 turn、PTY/SSH、PDF/Markdown/性能视图、插件系统、命令面板、JSON 布局、自定义运行时，以及可配置的快捷键。删除已存会话也刻意不在这里：历史是 Goose 的，由它移除。
+工作区管理、对话树、分支、agent 池、多个并发 turn、设置界面与外观配置、PTY/SSH、PDF/Markdown/性能视图、插件系统、命令面板、JSON 布局、自定义运行时，以及可配置的快捷键。删除已存会话也刻意不在这里：历史是 Goose 的，由它移除。
 
 Provider 与认证管理也是刻意不在的：凭据、provider 列表和全局默认模型都归 Goose，由 `goose configure` 配置；Wings 只通过标准 ACP 消费会话级配置。
 

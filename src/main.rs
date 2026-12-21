@@ -1,6 +1,5 @@
 mod acp;
 mod chat;
-mod config;
 mod keys;
 mod permission;
 mod screen;
@@ -10,8 +9,6 @@ use self::acp::Acp;
 use gpui_kit::*;
 
 fn main() {
-    // Reads what the window remembered; an unreadable file falls back to defaults.
-    let config = config::Config::load();
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
         theme::init(cx);
@@ -44,13 +41,12 @@ fn main() {
             },
             cx,
             move |window, cx| {
-                let config = cx.new(|_| config);
                 let acp = acp.clone();
                 let working_dir = working_dir.clone();
                 let quit = std::cell::RefCell::new(Some(quit));
                 cx.new(|cx| {
                     let quit = quit.borrow_mut().take().expect("one window");
-                    screen::main::MainScreen::new(acp, working_dir, quit, config, window, cx)
+                    screen::main::MainScreen::new(acp, working_dir, quit, window, cx)
                 })
             },
         )

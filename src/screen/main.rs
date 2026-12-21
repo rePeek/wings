@@ -1,10 +1,8 @@
 use super::permission::{PermissionDialog, PermissionEvent};
-use super::settings::SettingsScreen;
 use crate::acp::Acp;
 use crate::chat::Chat;
 use crate::chat::{PermissionId, PermissionView};
-use crate::config::Config;
-use crate::keys::{Dismiss, NewSession, OpenSettings};
+use crate::keys::{Dismiss, NewSession};
 use agent_client_protocol::v1::schema::PermissionOptionId;
 use gpui_kit::{component::WindowExt, *};
 
@@ -13,9 +11,7 @@ use gpui_kit::{component::WindowExt, *};
 /// The agent side is not built or routed here: the client is started once by the
 /// application and the screen only reads what it publishes.
 pub(crate) struct MainScreen {
-    config: Entity<Config>,
     chat: Entity<Chat>,
-    settings: Option<Entity<SettingsScreen>>,
     permission: Option<Entity<PermissionDialog>>,
     /// The request the open dialog belongs to, so a stale answer is ignored.
     permission_id: Option<PermissionId>,
@@ -30,13 +26,9 @@ impl MainScreen {
         acp: Acp,
         working_dir: std::path::PathBuf,
         quit: Subscription,
-        config: Entity<Config>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Appearance is applied before anything draws, then remembered.
-        config.update(cx, |config, cx| config.apply(window, cx));
-
         let chat = cx.new(|cx| Chat::new(acp, working_dir, window, cx));
 
         let permission_listener = cx.observe_in(&chat, window, |screen, _, window, cx| {
@@ -44,9 +36,7 @@ impl MainScreen {
         });
 
         Self {
-            config,
             chat,
-            settings: None,
             permission: None,
             permission_id: None,
             permission_resolving: false,
@@ -76,7 +66,6 @@ impl MainScreen {
         cx: &mut Context<Self>,
     ) {
         let request_id = permission.id;
-        self.close_settings(window, cx);
         let description = permission
             .request
             .tool_call
@@ -149,9 +138,6 @@ impl MainScreen {
     }
 
     fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            return;
-        }
         self.chat.update(cx, |chat, cx| chat.new_conversation(cx));
     }
 
@@ -162,45 +148,9 @@ impl MainScreen {
         self.sync_permission(window, cx);
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Keep one application overlay active; permission requests take priority.
-        if !self.chat.read(cx).state().is_ready()
-            || self.settings.is_some()
-            || self.permission.is_some()
-        {
-            return;
-        }
-
-        let config = self.config.clone();
-        let settings = cx.new(|cx| SettingsScreen::new(config, cx));
-        let weak = cx.entity().downgrade();
-        SettingsScreen::open(settings.clone(), window, cx, move |_, cx| {
-            if let Some(owner) = weak.upgrade() {
-                owner.update(cx, |this, cx| {
-                    this.settings = None;
-                    cx.notify();
-                });
-            }
-        });
-        self.settings = Some(settings);
-        cx.notify();
-    }
-
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.take().is_some() {
-            window.close_dialog(cx);
-            cx.notify();
-        }
-    }
-
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The topmost overlay owns Escape; dismissing it never cancels the turn.
         if let Some(request) = self.permission_id {
             self.resolve_permission(request, None, cx);
-            return;
-        }
-        if self.settings.is_some() {
-            self.close_settings(window, cx);
             return;
         }
         self.cancel(window, cx);
@@ -214,9 +164,6 @@ impl Render for MainScreen {
             .size_full()
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| this.new_session(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
-            )
             .child(self.chat.clone())
     }
 }
@@ -228,7 +175,6 @@ mod tests {
         BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient,
     };
     use crate::chat::{ChatStatus, Message};
-    use crate::config::Config;
     use agent_client_protocol::v1::schema::{
         AgentCapabilities, ConfigOptionUpdate, SessionCapabilities, SessionConfigId,
         SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
@@ -259,16 +205,12 @@ mod tests {
         let (handle, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                    let config = cx.new(|_| {
-                        Config::with_path(std::env::temp_dir().join("wings-main-test.json"))
-                    });
                     let quit = cx.on_app_quit(|_| async {});
                     cx.new(|cx| {
                         MainScreen::new(
                             client,
                             std::path::PathBuf::from("/tmp/wings-project"),
                             quit,
-                            config,
                             window,
                             cx,
                         )

@@ -8,7 +8,7 @@ just agent-configure    # 这台机器从未跑过 Goose 时执行一次
 just run
 ```
 
-没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。`WINGS_DATA_DIR` 只影响 Wings 自己的 `config.json`。
+没有服务器、端口或密钥。Wings 需要 `PATH` 上有 `goose` 二进制（devShell 提供了），以及 Goose 里已配置的 provider。打包版本会让 `AcpAgent` 指向随包附带的二进制——见 `src/acp.rs` 里的 `agent_config()`。Goose 用它自己的配置目录（默认 `~/.config/goose`，`goose configure` 就写在那里）。Wings 不再覆盖这个位置：只有环境里显式设置了 `GOOSE_PATH_ROOT` 时才把它传下去。
 
 ## 第一条消息发生了什么
 
@@ -24,7 +24,7 @@ provider、凭据、provider 列表和默认模型都归 Goose，用 `goose conf
 
 关闭时要求 agent 取消正在运行的 turn、断开连接，并把等待上限压在两秒，避免残留任务挂住窗口；子进程随连接一起清理。
 
-空闲时按 `Ctrl+,`（macOS 上是 `Cmd+,`）打开原生设置对话框。外观设置切换浅色/深色和字号，不会启动 agent，并会被记住供下次运行使用。设置里没有模型或 provider 页：这些配置只属于 Goose。
+当前最小 MVP 不提供设置界面或外观配置；模型与 provider 配置只属于 Goose。
 
 未实现：会话选择器与已存会话浏览、重命名或删除已存会话、同时存在多个会话、切换不同的 agent。连接断开后会话保留：下一条消息会重新加载它，并且绝不重放丢失的那条 prompt，因为 Goose 可能已经执行了该轮的一部分。
 
