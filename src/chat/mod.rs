@@ -24,6 +24,7 @@ use crate::chat::session::{
     ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask,
 };
 use crate::chat::transcript::Transcript;
+use crate::content::Content;
 use crate::permission::{PendingPermission, PermissionQueue};
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
@@ -421,5 +422,17 @@ impl Chat {
         self.commands = None;
         self.session_task = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
+    }
+}
+
+impl Focusable for Chat {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+}
+
+impl Content for Chat {
+    fn title(&self, _cx: &App) -> SharedString {
+        "New Chat".into()
     }
 }

@@ -1,5 +1,6 @@
 mod acp;
 mod chat;
+mod content;
 mod keys;
 mod permission;
 mod screen;
