@@ -1,6 +1,6 @@
 use crate::acp::{Acp, Connection};
 use crate::chat::Chat;
-use crate::chat::messages::{Role, TranscriptChange};
+use crate::chat::transcript::{Role, TranscriptChange};
 use crate::permission::PendingPermission;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};

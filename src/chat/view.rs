@@ -1,5 +1,5 @@
 use crate::chat::{Chat, ChatStatus, Message, TranscriptChange};
-use crate::screen::message::{self, MessageView};
+use super::message::{self, MessageView};
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
 };

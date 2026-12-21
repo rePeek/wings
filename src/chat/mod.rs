@@ -3,25 +3,26 @@
 //!
 //! A blank conversation owns no agent session until its first prompt is sent.
 
-pub(crate) mod messages;
+mod message;
 pub(crate) mod session;
+pub(crate) mod transcript;
 #[cfg(test)]
 pub(crate) mod tests;
 mod view;
 
 pub use crate::permission::{PermissionId, PermissionView};
 #[cfg(test)]
-pub use messages::MessageId;
-pub use messages::{Message, MessageContent, Role, TranscriptChange};
+pub use transcript::MessageId;
+pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 pub use session::{AgentError, ChatStatus};
 
 use crate::acp::{Acp, Connection};
-use crate::chat::messages::Transcript;
+use crate::chat::transcript::Transcript;
 use crate::chat::session::{
     ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask,
 };
 use crate::permission::{PendingPermission, PermissionQueue};
-use crate::screen::message::MessageView;
+use self::message::MessageView;
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
