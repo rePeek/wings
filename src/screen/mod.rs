@@ -1,3 +1,4 @@
+mod sidebar;
 mod titlebar;
 
 #[cfg(test)]
@@ -32,6 +33,11 @@ impl<C: Content> Screen<C> {
             _quit: quit,
         }
     }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        cx.notify();
+    }
 }
 
 impl<C: Content> Render for Screen<C> {
@@ -49,7 +55,9 @@ impl<C: Content> Render for Screen<C> {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.sidebar_visible, |this| this)
+                    .when(self.sidebar_visible, |this| {
+                        this.child(self.render_sidebar(cx))
+                    })
                     .child(
                         div()
                             .flex_1()

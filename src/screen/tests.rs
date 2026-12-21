@@ -971,3 +971,35 @@ fn a_config_response_wins_over_an_earlier_notification(cx: &mut TestAppContext) 
     harness.wait_for_status(cx, ChatStatus::Idle);
     assert_eq!(harness.config_ids(cx), vec!["provider".to_owned()]);
 }
+
+#[gpui_kit::test]
+fn sidebar_toggles_without_recreating_chat_and_starts_new_session(cx: &mut TestAppContext) {
+    let harness = open(cx);
+    harness.open_session("session-1", cx);
+    let chat_id = cx.update(|cx| harness.app.read(cx).content.entity_id());
+
+    cx.update_window(harness.handle, |_, window, cx| {
+        window.render_frame(cx);
+        harness
+            .app
+            .update(cx, |screen, cx| screen.toggle_sidebar(cx));
+        window.render_frame(cx);
+        assert!(!harness.app.read(cx).sidebar_visible);
+        harness
+            .app
+            .update(cx, |screen, cx| screen.toggle_sidebar(cx));
+        window.render_frame(cx);
+        assert!(harness.app.read(cx).sidebar_visible);
+
+        harness
+            .app
+            .update(cx, |screen, cx| screen.new_session(window, cx));
+    })
+    .unwrap();
+
+    assert_eq!(harness.session_id(cx), None);
+    assert_eq!(
+        cx.update(|cx| harness.app.read(cx).content.entity_id()),
+        chat_id
+    );
+}
