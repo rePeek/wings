@@ -7,6 +7,8 @@ mod screen;
 mod theme;
 
 use self::acp::Acp;
+use self::chat::Chat;
+use self::screen::Screen;
 use gpui_kit::*;
 
 fn main() {
@@ -45,9 +47,10 @@ fn main() {
                 let acp = acp.clone();
                 let working_dir = working_dir.clone();
                 let quit = std::cell::RefCell::new(Some(quit));
-                cx.new(|cx| {
+                let chat = cx.new(|cx| Chat::new(acp, working_dir, window, cx));
+                cx.new(|_| {
                     let quit = quit.borrow_mut().take().expect("one window");
-                    screen::main::MainScreen::new(acp, working_dir, quit, window, cx)
+                    Screen::new(chat, quit)
                 })
             },
         )

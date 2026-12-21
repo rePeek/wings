@@ -1,5 +1,6 @@
 use super::message::{self, MessageView};
 use crate::chat::{Chat, ChatStatus, Message, TranscriptChange};
+use crate::keys::{Dismiss, NewSession};
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
 };
@@ -394,11 +395,14 @@ impl Render for Chat {
                 .update(cx, |input, cx| input.set_value(draft, window, cx));
         }
         div()
+            .key_context("WingsChat")
             .flex()
             .flex_col()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.new_conversation(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss(cx)))
             .child(div().flex_1().min_h_0().child(self.render_transcript(cx)))
             .child(self.render_composer(cx))
     }
