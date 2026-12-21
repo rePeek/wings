@@ -9,6 +9,7 @@ mod theme;
 use self::acp::Acp;
 use self::chat::Chat;
 use self::screen::Screen;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
@@ -36,11 +37,8 @@ fn main() {
         });
         open_window(
             WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Wings".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+                window_min_size: None,
+                ..TitleBar::window_options()
             },
             cx,
             move |window, cx| {
@@ -48,9 +46,9 @@ fn main() {
                 let working_dir = working_dir.clone();
                 let quit = std::cell::RefCell::new(Some(quit));
                 let chat = cx.new(|cx| Chat::new(acp, working_dir, window, cx));
-                cx.new(|_| {
+                cx.new(|cx| {
                     let quit = quit.borrow_mut().take().expect("one window");
-                    Screen::new(chat, quit)
+                    Screen::new(chat, quit, cx)
                 })
             },
         )

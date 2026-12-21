@@ -1,4 +1,3 @@
-
 use super::Screen;
 use crate::chat::Chat;
 use crate::chat::tests::testing::{
@@ -44,7 +43,7 @@ fn open_with_agents(cx: &mut TestAppContext, agents: TestClient) -> Harness {
                         cx,
                     )
                 });
-                cx.new(|_| Screen::new(chat, quit))
+                cx.new(|cx| Screen::new(chat, quit, cx))
             })
         })
         .unwrap();
