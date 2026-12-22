@@ -1,34 +1,27 @@
-use super::Screen;
-use crate::content::Content;
 use crate::keys::NewSession;
-use gpui_kit::base::StyledExt;
 use gpui_kit::{
+    base::StyledExt,
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent},
     },
     prelude::FluentBuilder,
     *,
 };
 
-impl<C: Content> Screen<C> {
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(260.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .bg(cx.theme().tokens.sidebar)
-            .text_color(cx.theme().sidebar_foreground)
-            .border_r_1()
-            .border_color(cx.theme().tokens.sidebar_border)
-            .child(self.render_sidebar_header(cx))
-            .child(div().flex_1().min_h_0().child(self.render_sidebar_body(cx)))
-            .child(self.render_sidebar_footer(cx))
+pub(crate) struct Sidebar {
+    focus: FocusHandle,
+}
+
+impl Sidebar {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+        }
     }
 
-    fn render_sidebar_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -43,7 +36,9 @@ impl<C: Content> Screen<C> {
                     .w_full()
                     .icon(IconName::Plus)
                     .label("New Session")
-                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.dispatch_action(Box::new(NewSession), cx);
+                    })),
             )
             .child(
                 div()
@@ -60,7 +55,7 @@ impl<C: Content> Screen<C> {
             )
     }
 
-    fn render_sidebar_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -82,17 +77,66 @@ impl<C: Content> Screen<C> {
             )
     }
 
-    fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .p_2()
             .border_t_1()
             .border_color(cx.theme().tokens.sidebar_border)
             .child(sidebar_item("Settings", IconName::Settings, false, cx))
     }
+}
 
-    pub(super) fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.content.read(cx).focus_handle(cx);
-        focus.dispatch_action(&NewSession, window, cx);
+impl Focusable for Sidebar {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for Sidebar {}
+
+impl BasePanel for Sidebar {
+    fn panel_name(&self) -> &'static str {
+        "Sidebar"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for Sidebar {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Sidebar"
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+
+    fn title_bar(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().tokens.sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .child(self.render_header(cx))
+            .child(div().flex_1().min_h_0().child(self.render_body(cx)))
+            .child(self.render_footer(cx))
     }
 }
 

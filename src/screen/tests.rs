@@ -17,7 +17,8 @@ const SESSION: &str = "session";
 
 struct Harness {
     handle: AnyWindowHandle,
-    app: Entity<Screen<Chat>>,
+    app: Entity<Screen>,
+    chat: Entity<Chat>,
     agents: TestClient,
 }
 
@@ -31,6 +32,8 @@ fn open_with_agents(cx: &mut TestAppContext, agents: TestClient) -> Harness {
         crate::keys::bind_keys(cx);
     });
     let client = agents.client().clone();
+    let captured_chat = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let capture = captured_chat.clone();
     let (handle, app) = cx
         .update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
@@ -43,13 +46,16 @@ fn open_with_agents(cx: &mut TestAppContext, agents: TestClient) -> Harness {
                         cx,
                     )
                 });
-                cx.new(|cx| Screen::new(chat, quit, cx))
+                *capture.borrow_mut() = Some(chat.clone());
+                let sidebar = cx.new(|cx| crate::sidebar::Sidebar::new(cx));
+                cx.new(|cx| Screen::new(sidebar, chat, quit, window, cx))
             })
         })
         .unwrap();
     Harness {
         handle,
         app,
+        chat: captured_chat.borrow_mut().take().unwrap(),
         agents,
     }
 }
@@ -76,15 +82,13 @@ impl Harness {
 
     fn state(&self, cx: &mut TestAppContext) -> ChatStatus {
         self.wait(cx, |_| true);
-        cx.update(|cx| self.app.read(cx).content.read(cx).state())
+        cx.update(|cx| self.chat.read(cx).state())
     }
 
     fn messages(&self, cx: &mut TestAppContext) -> Vec<Message> {
         self.wait(cx, |_| true);
         cx.update(|cx| {
-            self.app
-                .read(cx)
-                .content
+            self.chat
                 .read(cx)
                 .messages()
                 .iter()
@@ -95,28 +99,21 @@ impl Harness {
 
     fn session_id(&self, cx: &mut TestAppContext) -> Option<String> {
         self.wait(cx, |_| true);
-        cx.update(|cx| {
-            self.app
-                .read(cx)
-                .content
-                .read(cx)
-                .id()
-                .map(|id| id.to_string())
-        })
+        cx.update(|cx| self.chat.read(cx).id().map(|id| id.to_string()))
     }
 
     fn draft(&self, cx: &mut TestAppContext) -> String {
-        cx.update(|cx| self.app.read(cx).content.read(cx).draft(cx))
+        cx.update(|cx| self.chat.read(cx).draft(cx))
     }
 
     fn config_ids(&self, cx: &mut TestAppContext) -> Vec<String> {
         self.wait(cx, |_| true);
-        cx.update(|cx| self.app.read(cx).content.read(cx).config_ids())
+        cx.update(|cx| self.chat.read(cx).config_ids())
     }
 
     fn config_value(&self, cx: &mut TestAppContext, id: &str) -> Option<String> {
         self.wait(cx, |_| true);
-        cx.update(|cx| self.app.read(cx).content.read(cx).config_value(id))
+        cx.update(|cx| self.chat.read(cx).config_value(id))
     }
 
     fn type_and_send(&self, cx: &mut TestAppContext, text: &str) {
@@ -134,7 +131,7 @@ impl Harness {
 
     fn wait_messages(&self, cx: &mut TestAppContext, count: usize) {
         self.wait(cx, |cx| {
-            cx.update(|cx| self.app.read(cx).content.read(cx).messages().len()) == count
+            cx.update(|cx| self.chat.read(cx).messages().len()) == count
         });
     }
 
@@ -165,7 +162,7 @@ impl Harness {
 
     fn wait_for_status(&self, cx: &mut TestAppContext, status: ChatStatus) {
         self.wait(cx, |cx| {
-            cx.update(|cx| self.app.read(cx).content.read(cx).state()) == status
+            cx.update(|cx| self.chat.read(cx).state()) == status
         });
     }
 
@@ -469,9 +466,7 @@ fn resuming_without_load_keeps_the_incomplete_history_notice(cx: &mut TestAppCon
     assert_eq!(prompt_text(&content), "again");
     let error = cx.update(|cx| {
         harness
-            .app
-            .read(cx)
-            .content
+            .chat
             .read(cx)
             .error()
             .map(|error| error.message().to_owned())
@@ -639,29 +634,17 @@ fn cancel_answers_a_pending_permission(cx: &mut TestAppContext) {
     let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
     harness.send(BackendEvent::Permission(Box::new(permission)), cx);
     harness.wait(cx, |cx| {
-        cx.update(|cx| {
-            harness
-                .app
-                .read(cx)
-                .content
-                .read(cx)
-                .has_permission_dialog()
-        })
+        cx.update(|cx| harness.chat.read(cx).has_permission_dialog())
     });
 
-    let chat = cx.update(|cx| harness.app.read(cx).content.clone());
+    let chat = harness.chat.clone();
     chat.update(cx, |chat, cx| chat.cancel(cx));
     assert_eq!(harness.next(cx), Command::Cancel(SESSION.into()));
     reply.assert_cancelled();
     harness.wait(cx, |cx| {
         cx.update(|cx| {
-            harness.app.read(cx).content.read(cx).permission().is_none()
-                && !harness
-                    .app
-                    .read(cx)
-                    .content
-                    .read(cx)
-                    .has_permission_dialog()
+            harness.chat.read(cx).permission().is_none()
+                && !harness.chat.read(cx).has_permission_dialog()
         })
     });
 }
@@ -675,7 +658,7 @@ fn permissions_are_cancelled_while_stopping(cx: &mut TestAppContext) {
     assert!(matches!(harness.next(cx), Command::Prompt { .. }));
     harness.wait_messages(cx, 2);
 
-    let chat = cx.update(|cx| harness.app.read(cx).content.clone());
+    let chat = harness.chat.clone();
     chat.update(cx, |chat, cx| chat.cancel(cx));
     assert_eq!(harness.next(cx), Command::Cancel(SESSION.into()));
     harness.wait_for_status(cx, ChatStatus::Cancelling);
@@ -684,13 +667,8 @@ fn permissions_are_cancelled_while_stopping(cx: &mut TestAppContext) {
     harness.send(BackendEvent::Permission(Box::new(permission)), cx);
     reply.assert_cancelled();
     assert!(cx.update(|cx| {
-        harness.app.read(cx).content.read(cx).permission().is_none()
-            && !harness
-                .app
-                .read(cx)
-                .content
-                .read(cx)
-                .has_permission_dialog()
+        harness.chat.read(cx).permission().is_none()
+            && !harness.chat.read(cx).has_permission_dialog()
     }));
 }
 
@@ -701,14 +679,7 @@ fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
     let (permission, mut reply) = crate::chat::tests::testing::fixtures::permission(SESSION);
     harness.send(BackendEvent::Permission(Box::new(permission)), cx);
     harness.wait(cx, |cx| {
-        cx.update(|cx| {
-            harness
-                .app
-                .read(cx)
-                .content
-                .read(cx)
-                .has_permission_dialog()
-        })
+        cx.update(|cx| harness.chat.read(cx).has_permission_dialog())
     });
     cx.update_window(harness.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -716,14 +687,7 @@ fn choosing_a_permission_answers_with_its_option_id(cx: &mut TestAppContext) {
     })
     .unwrap();
     harness.wait(cx, |cx| {
-        cx.update(|cx| {
-            !harness
-                .app
-                .read(cx)
-                .content
-                .read(cx)
-                .has_permission_dialog()
-        })
+        cx.update(|cx| !harness.chat.read(cx).has_permission_dialog())
     });
     reply.assert_selected("allow");
     assert!(harness.no_commands());
@@ -738,14 +702,7 @@ fn permission_for_another_session_is_declined(cx: &mut TestAppContext) {
     harness.send(BackendEvent::Permission(Box::new(permission)), cx);
     reply.assert_cancelled();
     assert!(harness.no_commands());
-    assert!(cx.update(|cx| {
-        !harness
-            .app
-            .read(cx)
-            .content
-            .read(cx)
-            .has_permission_dialog()
-    }));
+    assert!(cx.update(|cx| { !harness.chat.read(cx).has_permission_dialog() }));
 }
 
 #[gpui_kit::test]
@@ -877,7 +834,7 @@ fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
     harness.open_session(SESSION, cx);
     harness.send(history(SESSION, "current answer"), cx);
     harness.wait_messages(cx, 2);
-    let old_view = cx.update(|cx| harness.app.read(cx).content.read(cx).view(0));
+    let old_view = cx.update(|cx| harness.chat.read(cx).view(0));
     harness.send(BackendEvent::Connection(ConnectionEvent::Disconnected), cx);
     harness.wait_for_status(cx, ChatStatus::Disconnected);
     harness.type_and_send(cx, "again");
@@ -903,7 +860,7 @@ fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
     assert_eq!(messages[0].text(), "loaded history");
     assert_eq!(messages[1].text(), "again");
     // The screen replaced the previous conversation instead of keeping it.
-    let new_view = cx.update(|cx| harness.app.read(cx).content.read(cx).view(0));
+    let new_view = cx.update(|cx| harness.chat.read(cx).view(0));
     assert_ne!(new_view, old_view);
     assert_eq!(harness.session_id(cx), Some(SESSION.to_owned()));
 }
@@ -912,7 +869,7 @@ fn a_successful_load_commits_the_streamed_history(cx: &mut TestAppContext) {
 fn a_refused_config_choice_keeps_the_session_options(cx: &mut TestAppContext) {
     let harness = open(cx);
     harness.open_session_with_options("session-1", vec![config_option("provider", "other")], cx);
-    let chat = cx.update(|cx| harness.app.read(cx).content.clone());
+    let chat = harness.chat.clone();
     chat.update(cx, |chat, cx| {
         chat.set_config_choice(
             SessionConfigId::new("provider"),
@@ -934,7 +891,7 @@ fn a_refused_config_choice_keeps_the_session_options(cx: &mut TestAppContext) {
     );
     harness.wait_for_status(cx, ChatStatus::Idle);
     assert_eq!(harness.config_ids(cx), vec!["provider".to_owned()]);
-    let error = cx.update(|cx| harness.app.read(cx).content.read(cx).error());
+    let error = cx.update(|cx| harness.chat.read(cx).error());
     assert!(error.is_some_and(|error| error.message().contains("provider refused")));
 }
 
@@ -942,7 +899,7 @@ fn a_refused_config_choice_keeps_the_session_options(cx: &mut TestAppContext) {
 fn a_config_response_wins_over_an_earlier_notification(cx: &mut TestAppContext) {
     let harness = open(cx);
     harness.open_session_with_options("session-1", vec![config_option("provider", "other")], cx);
-    let chat = cx.update(|cx| harness.app.read(cx).content.clone());
+    let chat = harness.chat.clone();
     chat.update(cx, |chat, cx| {
         chat.set_config_choice(
             SessionConfigId::new("provider"),
@@ -978,20 +935,20 @@ fn a_config_response_wins_over_an_earlier_notification(cx: &mut TestAppContext) 
 fn sidebar_toggles_without_recreating_chat_and_starts_new_session(cx: &mut TestAppContext) {
     let harness = open(cx);
     harness.open_session("session-1", cx);
-    let chat_id = cx.update(|cx| harness.app.read(cx).content.entity_id());
+    let chat_id = harness.chat.entity_id();
 
     cx.update_window(harness.handle, |_, window, cx| {
         window.render_frame(cx);
         harness
             .app
-            .update(cx, |screen, cx| screen.toggle_sidebar(cx));
+            .update(cx, |screen, cx| screen.toggle_sidebar(window, cx));
         window.render_frame(cx);
-        assert!(!harness.app.read(cx).sidebar_visible);
+        assert!(!harness.app.read(cx).sidebar_visible(cx));
         harness
             .app
-            .update(cx, |screen, cx| screen.toggle_sidebar(cx));
+            .update(cx, |screen, cx| screen.toggle_sidebar(window, cx));
         window.render_frame(cx);
-        assert!(harness.app.read(cx).sidebar_visible);
+        assert!(harness.app.read(cx).sidebar_visible(cx));
 
         harness
             .app
@@ -1000,25 +957,22 @@ fn sidebar_toggles_without_recreating_chat_and_starts_new_session(cx: &mut TestA
     .unwrap();
 
     assert_eq!(harness.session_id(cx), None);
-    assert_eq!(
-        cx.update(|cx| harness.app.read(cx).content.entity_id()),
-        chat_id
-    );
+    assert_eq!(harness.chat.entity_id(), chat_id);
 }
 
 #[gpui_kit::test]
 fn shortcuts_handle_sidebar_focus_and_new_session_across_focus(cx: &mut TestAppContext) {
     let harness = open(cx);
     harness.open_session("session-1", cx);
-    let chat_focus = cx.update(|cx| harness.app.read(cx).content.read(cx).focus_handle(cx));
-    let chat_id = cx.update(|cx| harness.app.read(cx).content.entity_id());
+    let chat_focus = cx.update(|cx| harness.chat.read(cx).focus_handle(cx));
+    let chat_id = harness.chat.entity_id();
 
     cx.update_window(harness.handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("ctrl-b", cx);
-        assert!(!harness.app.read(cx).sidebar_visible);
+        assert!(!harness.app.read(cx).sidebar_visible(cx));
         window.press("ctrl-b", cx);
-        assert!(harness.app.read(cx).sidebar_visible);
+        assert!(harness.app.read(cx).sidebar_visible(cx));
 
         window.press("ctrl-1", cx);
         assert!(chat_focus.is_focused(window));
@@ -1043,17 +997,13 @@ fn shortcuts_handle_sidebar_focus_and_new_session_across_focus(cx: &mut TestAppC
     })
     .unwrap();
     assert_eq!(harness.session_id(cx), None);
-    assert_eq!(
-        cx.update(|cx| harness.app.read(cx).content.entity_id()),
-        chat_id
-    );
+    assert_eq!(harness.chat.entity_id(), chat_id);
 }
 
 #[gpui_kit::test]
 fn streaming_updates_do_not_notify_screen(cx: &mut TestAppContext) {
     let harness = open(cx);
     harness.open_session("session-1", cx);
-    let title = cx.update(|cx| harness.app.read(cx).title.clone());
     let updates = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = updates.clone();
     let subscription =
@@ -1071,7 +1021,6 @@ fn streaming_updates_do_not_notify_screen(cx: &mut TestAppContext) {
             .iter()
             .any(|message| message.text().contains("streamed"))
     );
-    assert_eq!(cx.update(|cx| harness.app.read(cx).title.clone()), title);
     assert_eq!(updates.get(), 0, "streaming should not notify Screen");
     drop(subscription);
 }

@@ -1,5 +1,4 @@
 use super::Screen;
-use crate::content::Content;
 use gpui_kit::{
     base::StyledExt,
     component::{
@@ -9,14 +8,13 @@ use gpui_kit::{
     *,
 };
 
-impl<C: Content> Screen<C> {
+impl Screen {
     pub(super) fn render_titlebar(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let title = self.title.clone();
-        let sidebar_icon = if self.sidebar_visible {
+        let sidebar_icon = if self.sidebar_visible(cx) {
             IconName::PanelLeftClose
         } else {
             IconName::PanelLeftOpen
@@ -33,7 +31,9 @@ impl<C: Content> Screen<C> {
                         .ghost()
                         .small()
                         .icon(sidebar_icon)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                        ),
                 )
                 .child(div().font_semibold().flex_shrink_0().child("Wings"))
                 .child(
@@ -43,7 +43,7 @@ impl<C: Content> Screen<C> {
                             .truncate()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(title),
+                            .child("New Chat"),
                     ),
                 ),
         )

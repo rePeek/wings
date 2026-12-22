@@ -24,7 +24,6 @@ use crate::chat::session::{
     ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask,
 };
 use crate::chat::transcript::Transcript;
-use crate::content::Content;
 use crate::permission::{PendingPermission, PermissionQueue};
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
@@ -32,6 +31,7 @@ use agent_client_protocol::v1::schema::{
     McpServer, PermissionOptionId, SessionConfigOption, SessionId,
 };
 use gpui_kit::component::{
+    dock::{BasePanel, Panel, PanelControl, PanelEvent},
     input::{InputEvent, TextareaState},
     message_scroller::MessageScrollerState,
 };
@@ -431,8 +431,36 @@ impl Focusable for Chat {
     }
 }
 
-impl Content for Chat {
-    fn title(&self, _cx: &App) -> SharedString {
-        "New Chat".into()
+impl EventEmitter<PanelEvent> for Chat {}
+
+impl BasePanel for Chat {
+    fn panel_name(&self) -> &'static str {
+        "Chat"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for Chat {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "New Chat"
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+
+    fn title_bar(&self, _: &App) -> bool {
+        false
     }
 }
