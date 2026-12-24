@@ -18,14 +18,10 @@ pub struct PermissionView {
     pub request: acp::RequestPermissionRequest,
 }
 
-enum PermissionReply {
-    Responder(Box<Responder<acp::RequestPermissionResponse>>),
-}
-
 pub(crate) struct PendingPermission {
     id: PermissionId,
     request: acp::RequestPermissionRequest,
-    reply: PermissionReply,
+    responder: Box<Responder<acp::RequestPermissionResponse>>,
 }
 
 impl PendingPermission {
@@ -48,18 +44,14 @@ impl PendingPermission {
         Self {
             id: PermissionId::next(),
             request,
-            reply: PermissionReply::Responder(Box::new(responder)),
+            responder: Box::new(responder),
         }
     }
 
     pub(crate) fn select(self, id: Option<acp::PermissionOptionId>) {
         let outcome = permission_outcome(&self.request, id);
         let response = acp::RequestPermissionResponse::new(outcome);
-        match self.reply {
-            PermissionReply::Responder(responder) => {
-                let _ = responder.respond(response);
-            }
-        }
+        let _ = self.responder.respond(response);
     }
 }
 

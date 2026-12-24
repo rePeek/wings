@@ -1,5 +1,5 @@
 use crate::chat::Chat;
-use crate::keys::{FocusContent, NewSession, ToggleSidebar};
+use crate::keys::{APP_CONTEXT, FocusChat, NewSession, ToggleSidebar};
 use crate::sidebar::Sidebar;
 use gpui_kit::{
     base::StyledExt,
@@ -44,37 +44,22 @@ impl Screen {
         }
     }
 
-    pub(super) fn sidebar_visible(&self, cx: &App) -> bool {
+    fn is_sidebar_visible(&self, cx: &App) -> bool {
         self.dock.read(cx).is_dock_open(DockPlacement::Left)
     }
 
-    pub(super) fn toggle_sidebar(
-        &mut self,
-        _: &ToggleSidebar,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         self.dock.update(cx, |dock, cx| {
             dock.toggle_dock(DockPlacement::Left, window, cx);
         });
     }
 
-    pub(super) fn focus_content(
-        &mut self,
-        _: &FocusContent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn focus_chat(&mut self, _: &FocusChat, window: &mut Window, cx: &mut Context<Self>) {
         self.chat.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    pub(super) fn new_session(
-        &mut self,
-        _: &NewSession,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chat.update(cx, |chat, cx| chat.new_conversation(cx));
+    fn new_session(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, Chat::new_session);
         self.chat.read(cx).focus_handle(cx).focus(window, cx);
     }
 }
@@ -82,14 +67,14 @@ impl Screen {
 impl Render for Screen {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .key_context("WingsApp")
+            .key_context(APP_CONTEXT)
             .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::toggle_sidebar))
-            .on_action(cx.listener(Self::focus_content))
+            .on_action(cx.listener(Self::focus_chat))
             .on_action(cx.listener(Self::new_session))
             .child(self.render_titlebar(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
@@ -98,7 +83,7 @@ impl Render for Screen {
 
 impl Screen {
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar_icon = if self.sidebar_visible(cx) {
+        let sidebar_icon = if self.is_sidebar_visible(cx) {
             IconName::PanelLeftClose
         } else {
             IconName::PanelLeftOpen
@@ -115,6 +100,8 @@ impl Screen {
                         .ghost()
                         .small()
                         .icon(sidebar_icon)
+                        .accessibility_label("Toggle sidebar")
+                        .tooltip("Toggle sidebar")
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(ToggleSidebar), cx);
                         }),

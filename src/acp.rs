@@ -84,7 +84,7 @@ impl Connection {
                 .map_err(|error| error.to_string())?;
             if response.protocol_version != ProtocolVersion::V1 {
                 return Err(format!(
-                    "the backend negotiated unsupported ACP version {:?}",
+                    "The agent selected an unsupported ACP version: {:?}.",
                     response.protocol_version
                 ));
             }
@@ -94,7 +94,7 @@ impl Connection {
         let wait = std::pin::pin!(async move {
             timeout(&wait_executor, deadline, initialize)
                 .await
-                .unwrap_or_else(|| Err("ACP initialization timed out".into()))
+                .unwrap_or_else(|| Err("ACP initialization timed out.".into()))
         });
         let (result, task) = match select(task, wait).await {
             Either::Left((finished_result, _)) => return Err(finished(finished_result)),
@@ -169,7 +169,7 @@ pub(crate) async fn timeout<F: Future>(
 
 fn finished(result: Result<(), Error>) -> String {
     match result {
-        Ok(()) => "the agent stopped before the connection was ready".to_owned(),
+        Ok(()) => "The agent stopped before the connection was ready.".to_owned(),
         Err(error) => error.to_string(),
     }
 }
@@ -224,7 +224,7 @@ impl Acp {
     pub(crate) async fn connection(&self) -> Result<Connection, String> {
         let mut state = self.inner.state.lock().await;
         if state.closed {
-            return Err("the agent client is shut down".to_owned());
+            return Err("The agent client has shut down.".to_owned());
         }
         if let Some(running) = state.running.as_ref()
             && running.connection.is_alive()

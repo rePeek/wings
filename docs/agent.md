@@ -30,17 +30,9 @@ provider、凭据、provider 列表和默认模型都归 Goose，用 `goose conf
 
 ## 验证
 
-`just fmt-check`、`just check`、`just lint`、`just test` 从不启动 agent，也从不调用模型。UI 集成测试覆盖：启动时保持空白且不访问 agent、第一次提交才创建会话并直接使用 agent 默认配置发送、输入区提交、忙碌 turn 期间保留输入、Stop 取消、权限答复与队列、断线后重连、历史加载失败会恢复草稿、成功加载替换当前对话、配置响应与更新通知顺序、配置失败保留原选项、过期事件隔离、关闭浮层而不取消 turn、消息身份保持、以及尾部跟随的暂停。
+`just fmt-check`、`just check` 和 `just lint` 不启动 agent。当前没有自动化测试，`just test` 不验证会话行为。
 
-下面这些会启动真正的 `goose acp` 二进制，默认被忽略：
-
-```sh
-cargo test -- --ignored --nocapture
-```
-
-当前有两个 ignored 测试，都在 `src/acp.rs`：`goose_initializes_over_stdio` 只需要 Goose 已经配置好，验证 ACP 初始化和能力；`goose_runs_a_session_without_tokio_runtime` 使用本机 CPA 配置（`~/.pi/agent/models.json`）跑一个真实 prompt，验证无 Tokio Runtime 的会话路径。环境不满足时测试会失败，因此默认不运行。
-
-仍需人工验证：对真实工具调用的权限互操作、live turn 期间的取消、以及 turn 进行中 agent 崩溃。
+手动验证时用 `just run` 打开窗口。首次发送消息会启动 `goose acp` 并调用已配置的模型。检查新建会话、取消生成、权限答复和断线恢复。
 
 ## 会话运行时
 
@@ -57,5 +49,3 @@ ACP 启动包含初始化有 15 秒上限；连接清理最多等 SDK 任务两�
 对于支持图像的后端和模型，提交里可以包含 `ContentBlock` 附件。如果 ACP 没有声明支持，图像、音频和内嵌资源块会在派发前被拒绝。协议层支持并不保证模型支持。
 
 transcript 是共享的，不是整段复制的：`Chat` 交出 `Arc<Vec<Arc<Message>>>`，流式到达的一个 chunk 只更新正在生成的那条消息，外层 Vec 的写时复制只复制引用计数。消息同时记录本地 `MessageId` 与可选的 ACP `MessageId`；同一条 ACP 消息的后续 chunk 按 ID 合并，没有 ID 时沿用角色相邻消息的回退规则。
-
-真实 agent 测试默认被忽略；用 `cargo test -- --ignored --nocapture` 显式运行，如上所述。

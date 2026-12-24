@@ -35,10 +35,10 @@ impl Sidebar {
                     .small()
                     .w_full()
                     .icon(IconName::Plus)
-                    .label("New Session")
-                    .on_click(cx.listener(|_, _, window, cx| {
+                    .label("New session")
+                    .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(NewSession), cx);
-                    })),
+                    }),
             )
             .child(
                 div()
@@ -73,7 +73,7 @@ impl Sidebar {
                     .py_1()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No sessions yet"),
+                    .child("Session history unavailable"),
             )
     }
 

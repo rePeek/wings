@@ -16,14 +16,16 @@ wings/
 │   ├── chat/
 │   │   ├── mod.rs       Chat 业务逻辑
 │   │   ├── session.rs   会话生命周期与 SessionTask
-│   │   ├── messages.rs  ACP 流式更新到 UI 消息的聚合
-│   │   ├── view.rs      Chat 的 GPUI 渲染
-│   │   └── tests/       Chat 与 UI 集成测试
+│   │   ├── transcript.rs  ACP 流式更新与消息聚合
+│   │   ├── message.rs   单条消息渲染
+│   │   ├── permission.rs 权限弹窗
+│   │   └── view.rs      聊天记录与输入区渲染
+│   ├── sidebar.rs       侧栏与新会话按钮
 │   └── screen.rs        Screen：窗口、标题栏与 dock 布局
 └── docs/
 ```
 
-`src/chat/` 只有四个生产文件：`mod.rs`、`session.rs`、`messages.rs`、`view.rs`。协议与进程层直接用官方 `agent-client-protocol` SDK，不维护独立 crate。
+协议与进程层直接用官方 `agent-client-protocol` SDK，不维护独立 crate。
 
 ## 分层
 
@@ -37,14 +39,14 @@ wings/
 
 - `src/acp.rs`：`Acp` 是应用只启动一次的服务，拥有可重连的连接槽，连接任务运行在 GPUI `BackgroundExecutor` 上。启动时不连接后端；第一次需要连接时才拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 是轻量 clone，仅包含 SDK 的 `ConnectionTo<Agent>` 与能力；`Acp::connection()` 负责懒加载与失效重连，`shutdown()` 阻止新连接并关闭当前连接。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
 - `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、agent 报告的会话配置项、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法直接修改自身状态、发送命令或退回草稿，并通知渲染，不再经过中间转换对象。
-- `src/chat/session.rs`：`Chat` 的会话状态变更与 `SessionTask`（独占 `ActiveSession<'static, Agent>`）。创建、加载和恢复共用 `Chat::on_setup()` / `adopt_setup()` 初始化路径。任务通过 `SessionTask::run()` 在 `read_update()`、配置结果、命令通道与连接终止之间选择，处理 prompt、`session/set_config_option`、取消和权限请求；ACP 更新与权限请求直接通过 `WeakEntity<Chat>` 应用，命令由 `Chat` 发送，用于解决 `ActiveSession` 的独占所有权与配置顺序。`ChatStatus`（`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`）也在这一文件。
-- `src/chat/messages.rs`：`Message` / `Transcript`，只是 ACP 流式更新的 UI 数据模型。它合并文本 chunk、关联 ACP `MessageId`、更新 `ToolCall`、区分正文与思考内容。Goose 自己管理对话上下文，Wings 不重建历史再发送给 Goose。用户消息的附件折叠来源记录在 `Message::attachment_start`，发送给 ACP 的只有原生 `ContentBlock`。
+- `src/chat/session.rs`：`Chat` 的会话状态变更与 `SessionTask`（独占 `ActiveSession<'static, Agent>`）。创建、加载和恢复共用 `Chat::on_session_setup()` / `activate_session()` 初始化路径。任务通过 `SessionTask::run()` 在 `read_update()`、配置结果、命令通道与连接终止之间选择，处理 prompt、`session/set_config_option`、取消和权限请求；ACP 更新与权限请求直接通过 `WeakEntity<Chat>` 应用，命令由 `Chat` 发送，用于解决 `ActiveSession` 的独占所有权与配置顺序。`ChatStatus`（`Loading`、`Idle`、`Configuring`、`Executing`、`Cancelling`、`Disconnected`）也在这一文件。
+- `src/chat/transcript.rs`：`Message` / `Transcript`，只是 ACP 流式更新的 UI 数据模型。它合并文本 chunk、关联 ACP `MessageId`、更新 `ToolCall`、区分正文与思考内容。Goose 自己管理对话上下文，Wings 不重建历史再发送给 Goose。用户消息的附件折叠来源记录在 `Message::attachment_start`，发送给 ACP 的只有原生 `ContentBlock`。
 - `src/permission.rs`：按会话隔离的权限队列。同一时刻只有一个活动请求；每个请求带所属 session 与 `PermissionId`，过期弹窗无法答复替换它的请求。取消 turn 丢弃该会话待处理请求；连接丢失清空全部权限。
 - `src/chat/view.rs`：`impl Render for Chat` 与输入区、配置控件、虚拟化 transcript 渲染。`Chat` 本身就是 UI Entity，没有额外的屏幕状态同步层；`MessageView` 仍保持独立 Entity，并共享 `Arc<Message>`，让流式更新只重绘变化的那条消息。
 - `src/screen.rs`：`Screen`（窗口、标题栏、dock 布局与侧栏切换）。
 - `src/keys.rs`、`src/theme.rs`：action 绑定与初始排版。
 
-`Acp` 由 `main` 创建一次，在应用退出时关闭。`MainScreen` 只决定哪些浮层打开并承载 `Chat`；会话工作目录在创建 `Chat` 时传入。
+`Acp` 由 `main` 创建一次，在应用退出时关闭。`Screen` 用 Dock 布局 `Sidebar` 和 `Chat`，并处理窗口快捷键；会话工作目录在创建 `Chat` 时传入。
 
 ## 会话流程
 
@@ -52,15 +54,15 @@ wings/
 
 空白聊天不创建会话。连接断开后保留 `session_id` 与 transcript：下一条 prompt 触发恢复。空闲期间断线且本地历史完整时优先 `session/resume`（保留后端上下文、不重传历史）；回答生成期间断线导致历史可能不完整时，只要后端支持就优先 `session/load` 并回放历史，没有 Load 能力才退回 `session/resume` 并保留“历史可能不完整”的提示。已经投递出去的 prompt 在断线时不重试，因为 Goose 可能已经执行了该轮的一部分。加载失败会把输入退回草稿；`Ctrl+N` 开启全新的空白会话。会话创建结果如果在异步返回时已经过期（例如用户已开启新会话），若后端声明支持 `session/close` 且它不是当前会话，则关闭这个被丢弃的会话。
 
-会话任务携带 `runner_generation` / `session_epoch` 校验，旧连接或旧加载的迟到结果会被丢弃。创建、加载和恢复都先初始化会话，再进入同一 prompt 发送路径。
+`setup_generation` 用于丢弃过期的会话创建或恢复结果，`task_generation` 用于忽略旧会话任务发来的事件。创建、加载和恢复都先初始化会话，再进入同一 prompt 发送路径。
 
 ## 权限
 
-权限由会话任务通过 `dispatch_items()` 接收并按会话校验：session 不匹配的请求立刻取消。`PendingPermission` 保存原始 `RequestPermissionRequest` 与 responder；用户选择通过 `Chat::resolve_permission()` 答复。弹窗显示当前队列的首个请求，关闭弹窗或取消 turn 会取消尚未答复的请求。进入 `Cancelling` 后收到的新权限请求不再打开弹窗，而是直接回复取消；Cancel 只丢弃该会话的权限请求，连接丢失清空全部权限与能力。
+权限由会话任务通过 `dispatch_item()` 接收并按会话校验：session 不匹配的请求立刻取消。`PendingPermission` 保存原始 `RequestPermissionRequest` 与 responder；用户选择通过 `Chat::resolve_permission()` 答复。弹窗显示当前队列的首个请求，关闭弹窗或取消 turn 会取消尚未答复的请求。进入 `Cancelling` 后收到的新权限请求不再打开弹窗，而是直接回复取消；Cancel 只丢弃该会话的权限请求，连接丢失清空全部权限与能力。
 
 ## GPUI 渲染
 
-`Chat` 自身实现 `Render`，没有额外的观察者或事件转发层。`Chat` 内部的 `views` 保存与 transcript 对齐的 `Entity<MessageView>`；流式更新只更新变化的那条 `MessageView` 并重绘，保留其余消息视图。`MainScreen` 显示当前权限视图并管理权限浮层。
+`Chat` 自身实现 `Render`，没有额外的观察者或事件转发层。`Chat` 内部的 `views` 保存与 transcript 对齐的 `Entity<MessageView>`；流式更新只更新变化的那条 `MessageView` 并重绘，保留其余消息视图。`Chat` 按权限队列顺序管理弹窗。
 
 窗口只有一个阅读器。用户 turn 得到一个浅色表面；agent 回答按文档排版。推理和工具调用默认折叠。正文居中在可读行宽（820 px，`READING_WIDTH`），容器填满窗口。
 
@@ -68,13 +70,13 @@ wings/
 
 只有一个浮层：权限弹窗。它构建在框架的对话框层上，捕获焦点、用 `Escape` 关闭并恢复焦点。权限选项就是 agent 给出的那些。
 
-按键：`Ctrl+N` 新会话，`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭权限浮层或取消正在运行的 turn。关闭浮层从不取消 turn。
+按键：`Ctrl+B` 切换侧栏，`Ctrl+1` 聚焦聊天输入框，`Ctrl+N` 新会话，`Enter` 发送，`Shift+Enter` 换行，`Escape` 关闭权限浮层或取消正在运行的 turn。关闭浮层从不取消 turn。
 
 ## 状态与取消
 
 `ChatStatus` 描述当前会话的连接/turn 状态。取消是一种状态：`Cancelling` 挡住第二次 Cancel 和第二个 prompt，只有 agent 确认该 turn 结束之后才回到 `Idle`。取消失败只在仍属于当前 turn 且会话仍处于 `Cancelling` 时报告错误并退回 `Executing`；过期的失败事件被忽略。配置变更处于 `Configuring`，直到 agent 的答案到达，prompt 会等待它。
 
-会话任务与连接任务运行在 GPUI `BackgroundExecutor` 上，不阻塞窗口线程。`SessionTask::run()` 直接使用 SDK `ActiveSession`，不经过事件转发任务。
+`Chat` 用 `cx.spawn` 启动会话任务，连接任务运行在 GPUI `BackgroundExecutor` 上。`SessionTask::run()` 直接使用 SDK `ActiveSession`，不经过事件转发任务。
 
 ## 传输与生命周期
 
@@ -84,7 +86,7 @@ Wings 没有自己的传输层、进程管理器或凭据；没有服务器、�
 
 ## 运行验证
 
-`just fmt-check`、`just check`、`just lint`、`just test` 从不启动真实 agent，也从不调用模型。测试通过本地 fake ACP peer（`src/chat/tests/testing.rs`）走真实 SDK 连接与 `ActiveSession` 路由，覆盖会话创建/加载/恢复、配置选择响应与更新通知的顺序、权限队列、断线重连、草稿恢复与流式更新。会启动真实 `goose acp` 的测试默认被忽略，见 [agent.md](agent.md)。
+用 `just fmt-check`、`just check` 和 `just lint` 检查格式、编译和 Clippy。当前没有自动化测试。实际会话流程需手动验证，见 [agent.md](agent.md)。
 
 ## 刻意缺失的东西
 
@@ -98,7 +100,7 @@ Wings 是官方 SDK 之上的业务层，不是第二个协议客户端。凡是
 
 - `SessionId` 标识当前会话；会话选择器与 `session/list` 已移除，但内部按 id 加载/恢复路径仍保留。
 - `SessionConfigOption` 直接由 `Chat` 持有并渲染，不额外维护展示层结构。
-- `ToolCall` 与 `ContentBlock` 保留结构化取值；`messages.rs` 的消息层保存 `MessageContent` 包裹并关联 ACP `MessageId`，对外发送与接收仍使用 ACP schema 类型。
+- `ToolCall` 与 `ContentBlock` 保留结构化取值；`transcript.rs` 的消息层保存 `MessageContent` 包裹并关联 ACP `MessageId`，对外发送与接收仍使用 ACP schema 类型。
 
 **使用 `ActiveSession`。** 创建、加载和恢复会话通过 SDK 5.9 的 `SessionSetup` / `start_session()` 建立动态会话路由；每个活跃会话的 `SessionTask` 独占一个 `ActiveSession`，通过 `send_prompt_blocks()` 发送 prompt，通过 `read_update()` 读取更新和 `PromptResponse`。SDK 负责把 `session/update` 和权限请求路由到对应会话，不维护全局通知分发器或自研请求状态表。`session/load` 与回退加载时 SDK 缓存的重放通知由 `collect_replay()` 取出，避免加载响应前的历史丢失。
 

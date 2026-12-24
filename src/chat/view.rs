@@ -1,6 +1,6 @@
 use super::message::{self, MessageView};
 use crate::chat::{Chat, ChatStatus, Message, TranscriptChange};
-use crate::keys::Dismiss;
+use crate::keys::DismissPermissionOrCancelTurn;
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
 };
@@ -20,12 +20,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 impl Chat {
-    pub(crate) fn hint(&self) -> Option<&'static str> {
-        match self.state() {
-            ChatStatus::Loading => Some("Loading the session…"),
+    fn status_text(&self) -> Option<&'static str> {
+        match self.status {
+            ChatStatus::Loading if self.session_id.is_none() => Some("Starting session…"),
+            ChatStatus::Loading => Some("Restoring session…"),
             ChatStatus::Executing => Some("Generating…"),
             ChatStatus::Cancelling => Some("Stopping…"),
-            ChatStatus::Disconnected => Some("Disconnected · press Enter to reconnect"),
+            ChatStatus::Disconnected => Some("Disconnected · send a message to reconnect"),
             ChatStatus::Configuring | ChatStatus::Idle => None,
         }
     }
@@ -76,7 +77,7 @@ impl Chat {
     }
 
     pub(crate) fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state().is_ready() || self.configuring() {
+        if !self.status.is_ready_to_send() {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -84,7 +85,7 @@ impl Chat {
             return;
         }
         self.clear_input(window, cx);
-        if !self.send(text.clone(), cx) {
+        if !self.send_prompt(text.clone(), cx) {
             self.restore_draft_text_in(text, window, cx);
         }
     }
@@ -187,7 +188,7 @@ impl Chat {
                 .px_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .children(self.hint())
+                .children(self.status_text())
                 .into_any_element();
         }
         let messages = self.views.clone();
@@ -202,7 +203,7 @@ impl Chat {
         if self.config_options.is_empty() {
             return div().into_any_element();
         }
-        let enabled = self.state() == ChatStatus::Idle && !self.configuring();
+        let enabled = self.status == ChatStatus::Idle;
         let muted = cx.theme().muted_foreground;
         let chat = cx.entity();
         div()
@@ -252,26 +253,24 @@ impl Chat {
         let notice = self
             .error()
             .map(|error| SharedString::from(error.message().to_owned()));
-        let busy = self.state().is_busy();
-        let stopping = self.state().is_cancelling();
-        let status = match (busy, stopping, notice.is_none()) {
-            (true, true, true) => Some("Stopping…"),
-            (true, false, true) => Some("Generating…"),
-            _ => None,
+        let status = if self.status.is_turn_active() && notice.is_none() {
+            self.status_text()
+        } else {
+            None
         };
-        let action = if busy {
+        let action = if self.status.is_turn_active() {
             Button::new("submit")
                 .icon(IconName::Square)
                 .accessibility_label("Stop generating")
                 .tooltip("Stop")
-                .disabled(stopping)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+                .disabled(self.status == ChatStatus::Cancelling)
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_turn(cx)))
         } else {
             Button::new("submit")
                 .icon(IconName::ArrowUp)
                 .accessibility_label("Send message")
                 .tooltip("Send")
-                .disabled(!self.state().is_ready() || self.configuring())
+                .disabled(!self.status.is_ready_to_send())
                 .on_click(cx.listener(|this, _, window, cx| this.submit_input(window, cx)))
         };
         div().w_full().flex().justify_center().child(
@@ -360,7 +359,11 @@ impl Render for Chat {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss(cx)))
+            .on_action(
+                cx.listener(|this, _: &DismissPermissionOrCancelTurn, _, cx| {
+                    this.dismiss_permission_or_cancel_turn(cx)
+                }),
+            )
             .child(div().flex_1().min_h_0().child(self.render_transcript(cx)))
             .child(self.render_composer(cx))
     }

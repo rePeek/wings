@@ -34,15 +34,11 @@ pub enum ChatStatus {
 }
 
 impl ChatStatus {
-    pub fn is_busy(self) -> bool {
+    pub fn is_turn_active(self) -> bool {
         matches!(self, Self::Executing | Self::Cancelling)
     }
 
-    pub fn is_cancelling(self) -> bool {
-        self == Self::Cancelling
-    }
-
-    pub fn is_ready(self) -> bool {
+    pub fn is_ready_to_send(self) -> bool {
         matches!(self, Self::Idle | Self::Disconnected)
     }
 }
@@ -120,7 +116,7 @@ impl Chat {
         });
     }
 
-    pub(crate) fn prepare_prompt(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn dispatch_pending_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(active) = &self.active_turn else {
             return;
         };
@@ -191,7 +187,7 @@ impl Chat {
     pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
         let was_loading = self.status == ChatStatus::Loading;
         self.cancel_permissions(cx);
-        self.clear_runner();
+        self.clear_session_task();
 
         let answer_in_flight = matches!(self.status, ChatStatus::Cancelling)
             || (self.status == ChatStatus::Executing
@@ -208,21 +204,23 @@ impl Chat {
             .as_ref()
             .is_some_and(|active| active.unsent.is_some())
         {
-            let reason = error.unwrap_or_else(|| AgentError::new("the connection dropped"));
-            self.reject_unsent(reason, cx);
+            let reason = error.unwrap_or_else(|| AgentError::new("The connection dropped."));
+            self.restore_unsent_prompt(reason, cx);
         } else if self.active_turn.is_some() {
-            let reason = error.unwrap_or_else(|| AgentError::new("the connection dropped"));
-            self.error = Some(AgentError::new(format!("{reason}; the answer is unknown")));
-            self.settle(cx);
+            let reason = error.unwrap_or_else(|| AgentError::new("The connection dropped."));
+            self.error = Some(AgentError::new(format!(
+                "{reason} The agent may still be processing your message."
+            )));
+            self.clear_active_turn(cx);
         } else if let Some(error) = error {
             self.error = Some(error);
         } else if was_loading {
-            self.error = Some(AgentError::new("the connection dropped"));
+            self.error = Some(AgentError::new("The connection dropped."));
         }
         cx.notify();
     }
 
-    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         if self.status == ChatStatus::Executing
             && let Some(turn) = self.active_turn_id()
         {
@@ -276,7 +274,7 @@ impl Chat {
             Ok(_) => {}
         }
         self.status = ChatStatus::Idle;
-        self.settle(cx);
+        self.clear_active_turn(cx);
         cx.notify();
     }
 
@@ -293,7 +291,7 @@ impl Chat {
         cx.notify();
     }
 
-    pub(crate) fn record_prompt_handoff(&mut self, turn: TurnId, cx: &mut Context<Self>) {
+    fn mark_prompt_sent(&mut self, turn: TurnId, cx: &mut Context<Self>) {
         let Some(active) = self.active_turn.as_mut().filter(|active| active.id == turn) else {
             return;
         };
@@ -311,7 +309,7 @@ impl Chat {
         }
     }
 
-    pub(crate) fn reject_unsent(&mut self, error: AgentError, cx: &mut Context<Self>) {
+    pub(super) fn restore_unsent_prompt(&mut self, error: AgentError, cx: &mut Context<Self>) {
         self.error = Some(error);
         let Some(content) = self
             .active_turn
@@ -325,14 +323,14 @@ impl Chat {
         self.restore_draft_text(draft, cx);
     }
 
-    fn settle(&mut self, cx: &mut Context<Self>) {
+    fn clear_active_turn(&mut self, cx: &mut Context<Self>) {
         self.active_turn = None;
         self.cancel_permissions(cx);
     }
 }
 
 impl Chat {
-    pub(crate) async fn create_setup(
+    pub(super) async fn create_session(
         acp: &Acp,
         working_dir: std::path::PathBuf,
         mcp_servers: Vec<acp::McpServer>,
@@ -355,7 +353,7 @@ impl Chat {
         })
     }
 
-    pub(crate) async fn reload_setup(
+    pub(super) async fn restore_session(
         acp: &Acp,
         session: acp::SessionId,
         working_dir: std::path::PathBuf,
@@ -367,7 +365,7 @@ impl Chat {
         let can_resume = connection.supports_resume();
         if !can_load && !can_resume {
             return Err(AgentError::new(
-                "the backend does not advertise session loading",
+                "The agent does not support loading this session.",
             ));
         }
         let resume = can_resume && (!history_incomplete || !can_load);
@@ -531,7 +529,7 @@ impl SessionTask {
                     match task.session.send_prompt_blocks(content) {
                         Ok(()) => {
                             if !update_chat(&chat, generation, cx, |chat, cx| {
-                                chat.record_prompt_handoff(turn, cx);
+                                chat.mark_prompt_sent(turn, cx);
                             }) {
                                 return;
                             }
@@ -601,7 +599,7 @@ fn update_chat(
     };
     let mut matched = false;
     chat.update(cx, |chat, cx| {
-        if chat.runner_generation == generation {
+        if chat.task_generation == generation {
             matched = true;
             update(chat, cx);
         }
@@ -618,7 +616,7 @@ async fn handle_session_message(
     match message {
         Ok(SessionMessage::Message(dispatch)) => match dispatch_item(dispatch).await {
             Ok(Some(item)) => update_chat(chat, generation, cx, |chat, cx| {
-                chat.apply_replay_item(item, cx);
+                chat.apply_session_event(item, cx);
             }),
             Ok(None) => true,
             Err(_) => {

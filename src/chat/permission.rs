@@ -206,11 +206,11 @@ impl Chat {
         self.sync_permission_later(cx);
     }
 
-    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_permission_or_cancel_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(request) = self.active_permission.as_ref().map(|active| active.id) {
             self.on_permission_selected(request, None, cx);
             return;
         }
-        self.cancel(cx);
+        self.cancel_turn(cx);
     }
 }
