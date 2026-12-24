@@ -11,7 +11,9 @@ pub(crate) mod tests;
 pub(crate) mod transcript;
 mod view;
 
-pub use crate::permission::{PermissionId, PermissionView};
+pub use crate::permission::PermissionId;
+#[cfg(test)]
+use crate::permission::PermissionView;
 pub use session::{AgentError, ChatStatus};
 #[cfg(test)]
 pub use transcript::MessageId;
@@ -41,6 +43,12 @@ use std::rc::Rc;
 #[cfg(test)]
 use std::sync::Arc;
 
+struct RunningSession {
+    connection: Connection,
+    commands: async_channel::Sender<SessionCommand>,
+    _task: Task<()>,
+}
+
 pub(crate) struct Chat {
     acp: Acp,
 
@@ -55,9 +63,7 @@ pub(crate) struct Chat {
     permission_queue: PermissionQueue,
     active_permission: Option<ActivePermission>,
 
-    connection: Option<Connection>,
-    commands: Option<async_channel::Sender<SessionCommand>>,
-    session_task: Option<Task<()>>,
+    running: Option<RunningSession>,
     runner_generation: u64,
     session_epoch: u64,
     history_incomplete: bool,
@@ -102,9 +108,7 @@ impl Chat {
             error: None,
             permission_queue: PermissionQueue::new(),
             active_permission: None,
-            connection: None,
-            commands: None,
-            session_task: None,
+            running: None,
             runner_generation: 0,
             session_epoch: 0,
             history_incomplete: false,
@@ -277,6 +281,7 @@ impl Chat {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn permission(&self) -> Option<PermissionView> {
         self.permission_queue.view()
     }
@@ -320,8 +325,8 @@ impl Chat {
     }
 
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
-        if let Some(commands) = &self.commands
-            && commands.try_send(command).is_ok()
+        if let Some(running) = &self.running
+            && running.commands.try_send(command).is_ok()
         {
             return;
         }
@@ -354,17 +359,21 @@ impl Chat {
         session: agent_client_protocol::v1::ActiveSession<'static, AgentRole>,
         cx: &mut Context<Self>,
     ) {
-        self.connection = Some(connection.clone());
         self.runner_generation = self.runner_generation.wrapping_add(1);
         let generation = self.runner_generation;
         let (commands_tx, commands_rx) = async_channel::unbounded();
-        self.commands = Some(commands_tx);
         let chat = cx.weak_entity();
-        self.session_task = Some(cx.spawn(async move |_, cx| {
+        let task_connection = connection.clone();
+        let task = cx.spawn(async move |_, cx| {
             SessionTask::new(session)
-                .run(connection, commands_rx, chat, generation, cx)
+                .run(task_connection, commands_rx, chat, generation, cx)
                 .await;
-        }));
+        });
+        self.running = Some(RunningSession {
+            connection,
+            commands: commands_tx,
+            _task: task,
+        });
     }
 
     fn enqueue_permission(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
@@ -406,7 +415,7 @@ impl Chat {
             (Some(old), Some(keep)) if old == keep
         );
         if !same_session
-            && let Some(connection) = self.connection.clone()
+            && let Some(connection) = self.running.as_ref().map(|running| &running.connection)
             && connection.supports_close()
             && let Some(session) = self.session_id.clone()
         {
@@ -418,9 +427,11 @@ impl Chat {
                 .detach();
         }
         self.cancel_permissions(cx);
-        self.connection = None;
-        self.commands = None;
-        self.session_task = None;
+        self.clear_runner();
+    }
+
+    fn clear_runner(&mut self) {
+        self.running = None;
         self.runner_generation = self.runner_generation.wrapping_add(1);
     }
 }

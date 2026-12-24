@@ -191,10 +191,7 @@ impl Chat {
     pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
         let was_loading = self.status == ChatStatus::Loading;
         self.cancel_permissions(cx);
-        self.connection = None;
-        self.commands = None;
-        self.session_task = None;
-        self.runner_generation = self.runner_generation.wrapping_add(1);
+        self.clear_runner();
 
         let answer_in_flight = matches!(self.status, ChatStatus::Cancelling)
             || (self.status == ChatStatus::Executing

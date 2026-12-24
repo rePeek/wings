@@ -47,8 +47,7 @@ fn open_with_agents(cx: &mut TestAppContext, agents: TestClient) -> Harness {
                     )
                 });
                 *capture.borrow_mut() = Some(chat.clone());
-                let sidebar = cx.new(|cx| crate::sidebar::Sidebar::new(cx));
-                cx.new(|cx| Screen::new(sidebar, chat, quit, window, cx))
+                cx.new(|cx| Screen::new(chat, quit, window, cx))
             })
         })
         .unwrap();
@@ -288,7 +287,7 @@ fn a_new_conversation_stays_blank_until_the_first_prompt(cx: &mut TestAppContext
     let harness = open(cx);
     cx.update_window(harness.handle, |_, window, cx| {
         harness.app.update(cx, |screen, cx| {
-            screen.new_session_action(&crate::keys::NewSession, window, cx)
+            screen.new_session(&crate::keys::NewSession, window, cx)
         });
     })
     .unwrap();
@@ -937,24 +936,30 @@ fn sidebar_toggles_without_recreating_chat_and_starts_new_session(cx: &mut TestA
     harness.open_session("session-1", cx);
     let chat_id = harness.chat.entity_id();
 
+    let sidebar_visible =
+        |cx: &mut TestAppContext| cx.update(|cx| harness.app.read(cx).sidebar_visible(cx));
     cx.update_window(harness.handle, |_, window, cx| {
         window.render_frame(cx);
-        harness
-            .app
-            .update(cx, |screen, cx| screen.toggle_sidebar(window, cx));
-        window.render_frame(cx);
-        assert!(!harness.app.read(cx).sidebar_visible(cx));
-        harness
-            .app
-            .update(cx, |screen, cx| screen.toggle_sidebar(window, cx));
-        window.render_frame(cx);
-        assert!(harness.app.read(cx).sidebar_visible(cx));
-
-        harness
-            .app
-            .update(cx, |screen, cx| screen.new_session(window, cx));
+        window.click("sidebar-toggle", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    assert!(!sidebar_visible(cx));
+
+    cx.update_window(harness.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(sidebar_visible(cx));
+
+    cx.update_window(harness.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-new-session", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
     assert_eq!(harness.session_id(cx), None);
     assert_eq!(harness.chat.entity_id(), chat_id);
@@ -992,7 +997,7 @@ fn shortcuts_handle_sidebar_focus_and_new_session_across_focus(cx: &mut TestAppC
         window.render_frame(cx);
         window.blur(cx);
         harness.app.update(cx, |screen, cx| {
-            screen.new_session_action(&crate::keys::NewSession, window, cx)
+            screen.new_session(&crate::keys::NewSession, window, cx)
         });
     })
     .unwrap();

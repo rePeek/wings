@@ -11,7 +11,6 @@ mod theme;
 use self::acp::Acp;
 use self::chat::Chat;
 use self::screen::Screen;
-use self::sidebar::Sidebar;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
@@ -45,15 +44,8 @@ fn main() {
             },
             cx,
             move |window, cx| {
-                let acp = acp.clone();
-                let working_dir = working_dir.clone();
-                let quit = std::cell::RefCell::new(Some(quit));
                 let chat = cx.new(|cx| Chat::new(acp, working_dir, window, cx));
-                let sidebar = cx.new(|cx| Sidebar::new(cx));
-                cx.new(|cx| {
-                    let quit = quit.borrow_mut().take().expect("one window");
-                    Screen::new(sidebar, chat, quit, window, cx)
-                })
+                cx.new(|cx| Screen::new(chat, quit, window, cx))
             },
         )
         .expect("Failed to open Wings window");
