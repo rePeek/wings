@@ -45,6 +45,6 @@ fn main() {
                 cx.new(|cx| Screen::new(chat, quit, window, cx))
             },
         )
-        .expect("Failed to open Wings window");
+        .detach_and_log_err(cx);
     });
 }
