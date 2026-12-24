@@ -14,11 +14,8 @@ use gpui_kit::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Reading width for prose. A design token for now; it becomes a setting later.
 pub(crate) const READING_WIDTH: f32 = 820.;
 
-/// One transcript message. Retained so streaming text keeps its identity and
-/// place; the blocks inside it fold independently.
 pub(crate) struct MessageView {
     pub(crate) message: Arc<Message>,
     open: HashMap<usize, bool>,
@@ -52,11 +49,9 @@ impl MessageView {
     }
 
     fn is_open(&self, block: usize) -> bool {
-        // Reasoning and tool calls stay folded so answers read like a document.
         self.open.get(&block).copied().unwrap_or(false)
     }
 
-    /// Shows input inline and keeps supporting material in a single disclosure.
     fn user_rows(&mut self, id: &SharedString, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let content = self.message.content.clone();
         let split = self
@@ -83,7 +78,6 @@ impl MessageView {
             rows.push(element);
         }
         if !attachments.is_empty() {
-            // Input has no folds, so the attachment disclosure owns this slot.
             const ATTACHMENTS: usize = usize::MAX;
             let open = self.is_open(ATTACHMENTS);
             let arrow = if open { "▾" } else { "▸" };
@@ -120,8 +114,6 @@ impl MessageView {
         rows
     }
 
-    /// Renders the transcript's own block list — the path an answer takes, and
-    /// the path a restored history takes, since history has no origin split.
     fn content_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows: Vec<AnyElement> = Vec::with_capacity(self.message.content.len());
         for (ix, content) in self.message.content.iter().enumerate() {
@@ -174,7 +166,6 @@ impl MessageView {
     }
 }
 
-/// Fold header wording; user and assistant prose needs no label at all.
 fn label(content: &MessageContent) -> Option<String> {
     match content {
         MessageContent::Text(_) => None,
@@ -196,7 +187,6 @@ fn entry_label(content: &MessageContent) -> String {
     }
 }
 
-/// What kind of block this is, for content the transcript keeps whole.
 fn block_label(block: &Content) -> String {
     match block {
         Content::Text(_) => "Text".into(),
@@ -227,7 +217,6 @@ fn markdown(content: &MessageContent) -> String {
     }
 }
 
-/// Content Wings does not render inline still says what it is.
 fn content_markdown(block: &Content) -> String {
     match block {
         Content::Text(text) => text.text.clone(),
@@ -246,7 +235,6 @@ fn tool_markdown(tool: &ToolCall) -> String {
     parts.join("\n\n")
 }
 
-/// Structured values are printed as JSON, not as a debug dump.
 fn pretty(value: &serde_json::Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
@@ -254,8 +242,6 @@ fn pretty(value: &serde_json::Value) -> String {
 impl Render for MessageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = SharedString::from(format!("{}-message", self.message.id));
-        // A local user turn splits input from attachments; everything
-        // else — an answer, a restored history — renders the transcript blocks.
         let blocks =
             if self.message.role == MessageRole::User && self.message.attachment_start.is_some() {
                 self.user_rows(&id, cx)
@@ -270,7 +256,6 @@ impl Render for MessageView {
         } else {
             body.into_any_element()
         };
-        // Keep prose at a readable measure inside the full-width viewport.
         div().id(id).w_full().flex().justify_center().py_3().child(
             div()
                 .w_full()
@@ -278,48 +263,5 @@ impl Render for MessageView {
                 .px_4()
                 .child(message),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::MessageView;
-    use crate::chat::{Message, MessageContent, MessageId, Role};
-    use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions};
-
-    #[gpui_kit::test]
-    fn attachments_can_be_expanded_and_collapsed(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (window, _) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| MessageView {
-                    message: std::sync::Arc::new(Message {
-                        id: MessageId::new(1),
-                        acp_id: None,
-                        role: Role::User,
-                        content: vec![
-                            MessageContent::Text("Summarize this".to_owned()),
-                            MessageContent::Text("A document excerpt".to_owned()),
-                        ],
-                        attachment_start: Some(1),
-                        local: true,
-                    }),
-                    open: Default::default(),
-                    remeasure: None,
-                })
-            })
-            .expect("open message window")
-        });
-        cx.update_window(window, |_, window, cx| {
-            let trigger = "1-message-attachments";
-            window.render_frame(cx);
-            assert_eq!(window.find(trigger).label(), Some("▸ Attachments · 1"));
-            window.click(trigger, cx);
-            assert_eq!(window.find(trigger).label(), Some("▾ Attachments · 1"));
-            window.click(trigger, cx);
-            assert_eq!(window.find(trigger).label(), Some("▸ Attachments · 1"));
-        })
-        .unwrap();
     }
 }

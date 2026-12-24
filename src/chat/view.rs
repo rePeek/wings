@@ -48,7 +48,6 @@ impl Chat {
         }
     }
 
-    /// Keep the undelivered prompt before any draft typed while waiting.
     pub(crate) fn restore_draft_text(&mut self, text: String, cx: &mut Context<Self>) {
         let restored = self.merged_draft(text, cx);
         let input = self.input.clone();
@@ -76,19 +75,6 @@ impl Chat {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn draft(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
-    }
-
-    /// How many message views the transcript holds, for tests that check that a
-    /// change replaced the conversation instead of appending to it.
-    #[cfg(test)]
-    pub(crate) fn views(&self) -> usize {
-        self.views.len()
-    }
-
-    /// Accepts the draft; Chat clears it once it accepts the prompt.
     pub(crate) fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state().is_ready() || self.configuring() {
             return;
@@ -103,7 +89,6 @@ impl Chat {
         }
     }
 
-    /// Reuses message views by id and keeps only changed messages measured again.
     pub(crate) fn sync_messages(&mut self, messages: &[Arc<Message>], cx: &mut Context<Self>) {
         let old: HashMap<_, _> = self
             .views
@@ -153,7 +138,6 @@ impl Chat {
         self.sync_messages(&messages, cx);
     }
 
-    /// Applies what the agent reported, touching the one message it names.
     pub(crate) fn apply_transcript_change(
         &mut self,
         change: TranscriptChange,
@@ -214,13 +198,10 @@ impl Chat {
         .into_any_element()
     }
 
-    /// One control per config option the agent reported. Nothing is shown when
-    /// the agent offers nothing, so the composer stays a single surface.
     fn render_config_options(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.config_options.is_empty() {
             return div().into_any_element();
         }
-        // Changing a setting mid-turn would race the prompt it applies to.
         let enabled = self.state() == ChatStatus::Idle && !self.configuring();
         let muted = cx.theme().muted_foreground;
         let chat = cx.entity();
@@ -266,7 +247,6 @@ impl Chat {
             .into_any_element()
     }
 
-    /// Composer: one surface, one action slot that sends or stops.
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let notice = self
@@ -316,27 +296,6 @@ impl Chat {
                         .child(action),
                 ),
         )
-    }
-    #[cfg(test)]
-    pub(crate) fn view(&self, index: usize) -> Entity<MessageView> {
-        self.views[index].clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn scroll_to_item(&self, index: usize, cx: &mut Context<Self>) {
-        self.scroll
-            .clone()
-            .update(cx, |scroll, cx| scroll.scroll_to_item(index, cx));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_following_tail(&self, cx: &gpui_kit::App) -> bool {
-        self.scroll.read(cx).is_following_tail()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn scroll_top(&self, cx: &gpui_kit::App) -> usize {
-        self.scroll.read(cx).logical_scroll_top().item_ix
     }
 }
 

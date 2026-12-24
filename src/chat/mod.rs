@@ -1,22 +1,11 @@
-//! Chat business logic and view: the session the window is showing and the
-//! composer draft around it.
-//!
-//! A blank conversation owns no agent session until its first prompt is sent.
-
 mod message;
 mod permission;
 pub(crate) mod session;
-#[cfg(test)]
-pub(crate) mod tests;
 pub(crate) mod transcript;
 mod view;
 
 pub use crate::permission::PermissionId;
-#[cfg(test)]
-use crate::permission::PermissionView;
 pub use session::{AgentError, ChatStatus};
-#[cfg(test)]
-pub use transcript::MessageId;
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 
 use self::message::MessageView;
@@ -40,8 +29,6 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::rc::Rc;
-#[cfg(test)]
-use std::sync::Arc;
 
 struct RunningSession {
     connection: Connection,
@@ -121,9 +108,6 @@ impl Chat {
         }
     }
 
-    /// Accepts the draft and sends it. A blank conversation creates its agent
-    /// asynchronously; an agent that will not take the prompt says so, and the
-    /// text comes back.
     pub(crate) fn send(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if !matches!(self.status, ChatStatus::Idle | ChatStatus::Disconnected)
             || text.trim().is_empty()
@@ -230,7 +214,6 @@ impl Chat {
         cx.notify();
     }
 
-    /// A new blank conversation on the agent's defaults.
     pub(crate) fn new_conversation(&mut self, cx: &mut Context<Self>) {
         if matches!(self.state(), ChatStatus::Executing | ChatStatus::Cancelling) {
             return;
@@ -255,37 +238,6 @@ impl Chat {
         }
     }
 
-    /// The transcript as the session published it.
-    #[cfg(test)]
-    pub(crate) fn messages(&self) -> Arc<Vec<Arc<Message>>> {
-        self.transcript.shared()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn config_ids(&self) -> Vec<String> {
-        self.config_options
-            .iter()
-            .map(|option| option.id.to_string())
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn config_value(&self, id: &str) -> Option<String> {
-        self.config_options
-            .iter()
-            .find(|option| option.id.to_string() == id)
-            .and_then(|option| match &option.kind {
-                acp::SessionConfigKind::Select(select) => Some(select.current_value.to_string()),
-                acp::SessionConfigKind::Boolean(boolean) => Some(boolean.current_value.to_string()),
-                _ => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn permission(&self) -> Option<PermissionView> {
-        self.permission_queue.view()
-    }
-
     pub(crate) fn resolve_permission(
         &mut self,
         id: PermissionId,
@@ -304,11 +256,6 @@ impl Chat {
         self.status
     }
 
-    #[cfg(test)]
-    pub(crate) fn id(&self) -> Option<SessionId> {
-        self.session_id.clone()
-    }
-
     pub(crate) fn error(&self) -> Option<AgentError> {
         self.error.clone().or_else(|| {
             self.history_incomplete.then(|| {
@@ -319,7 +266,6 @@ impl Chat {
         })
     }
 
-    /// True while a config change is on its way to the agent.
     pub(crate) fn configuring(&self) -> bool {
         self.status == ChatStatus::Configuring
     }

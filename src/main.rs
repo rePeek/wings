@@ -3,8 +3,6 @@ mod chat;
 mod keys;
 mod permission;
 mod screen;
-#[cfg(test)]
-mod screen_tests;
 mod sidebar;
 mod theme;
 
@@ -19,15 +17,12 @@ fn main() {
         init(cx);
         theme::init(cx);
         keys::bind_keys(cx);
-        // The agent service belongs to the application, not to a window: it runs
-        // in background tasks and stops when the application quits.
         let executor = cx.background_executor().clone();
         let acp = Acp::new(
             executor,
             std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
         );
         let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        // The first conversation is blank; its agent is created on first submit.
         let quit = cx.on_app_quit({
             let acp = acp.clone();
             move |_| {

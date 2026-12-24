@@ -505,9 +505,6 @@ impl SessionTask {
                     }
                 }
                 Selected::Config((result, ack)) => {
-                    // The SDK holds the dispatch loop while this response is
-                    // handled, so drain updates routed before it before
-                    // releasing the event and acknowledging the response.
                     loop {
                         let Some(message) = try_read_update(&mut task.session) else {
                             break;

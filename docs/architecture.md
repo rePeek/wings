@@ -19,8 +19,7 @@ wings/
 │   │   ├── messages.rs  ACP 流式更新到 UI 消息的聚合
 │   │   ├── view.rs      Chat 的 GPUI 渲染
 │   │   └── tests/       Chat 与 UI 集成测试
-│   ├── screen.rs        Screen：窗口、标题栏与 dock 布局
-│   └── screen_tests.rs  Screen 与 UI 集成测试
+│   └── screen.rs        Screen：窗口、标题栏与 dock 布局
 └── docs/
 ```
 

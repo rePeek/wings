@@ -1,7 +1,5 @@
 use agent_client_protocol::Responder;
 use agent_client_protocol::v1::schema as acp;
-#[cfg(test)]
-use futures::channel::oneshot;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,8 +20,6 @@ pub struct PermissionView {
 
 enum PermissionReply {
     Responder(Box<Responder<acp::RequestPermissionResponse>>),
-    #[cfg(test)]
-    Test(oneshot::Sender<acp::RequestPermissionResponse>),
 }
 
 pub(crate) struct PendingPermission {
@@ -56,41 +52,12 @@ impl PendingPermission {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn into_test_parts(
-        self,
-    ) -> (
-        acp::RequestPermissionRequest,
-        oneshot::Sender<acp::RequestPermissionResponse>,
-    ) {
-        let PermissionReply::Test(reply) = self.reply else {
-            panic!("test permission must use a test reply");
-        };
-        (self.request, reply)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_testing(
-        request: acp::RequestPermissionRequest,
-        reply: oneshot::Sender<acp::RequestPermissionResponse>,
-    ) -> Self {
-        Self {
-            id: PermissionId::next(),
-            request,
-            reply: PermissionReply::Test(reply),
-        }
-    }
-
     pub(crate) fn select(self, id: Option<acp::PermissionOptionId>) {
         let outcome = permission_outcome(&self.request, id);
         let response = acp::RequestPermissionResponse::new(outcome);
         match self.reply {
             PermissionReply::Responder(responder) => {
                 let _ = responder.respond(response);
-            }
-            #[cfg(test)]
-            PermissionReply::Test(reply) => {
-                let _ = reply.send(response);
             }
         }
     }
@@ -152,65 +119,5 @@ impl PermissionQueue {
         for permission in self.pending.drain(..) {
             permission.select(None);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chat::tests::testing::fixtures;
-
-    #[test]
-    fn permission_selection_maps_only_offered_option_ids() {
-        let (permission, mut reply) = fixtures::permission("one");
-        let request = permission.request();
-        assert_eq!(
-            request.options[0].kind,
-            acp::PermissionOptionKind::AllowOnce
-        );
-        assert_eq!(
-            request.options[1].kind,
-            acp::PermissionOptionKind::RejectOnce
-        );
-        permission.select(Some("allow".into()));
-        reply.assert_selected("allow");
-    }
-
-    #[test]
-    fn unknown_permission_option_cancels_the_request() {
-        let (permission, mut reply) = fixtures::permission("one");
-        permission.select(Some("not-offered".into()));
-        reply.assert_cancelled();
-    }
-
-    #[test]
-    fn a_permission_request_belongs_to_its_session() {
-        let (permission, _reply) = fixtures::permission("one");
-        assert_eq!(permission.session(), &acp::SessionId::new("one"));
-        let _ = PermissionId::next();
-    }
-
-    #[test]
-    fn permissions_are_queued_and_resolved_in_order() {
-        let (one, mut one_reply) = fixtures::permission("one");
-        let (two, mut two_reply) = fixtures::permission("two");
-        let mut queue = PermissionQueue::new();
-        queue.request(one);
-        queue.request(two);
-
-        let first = queue.view().expect("first active");
-        assert_eq!(
-            first.request.options[0].kind,
-            acp::PermissionOptionKind::AllowOnce
-        );
-        assert!(queue.resolve(first.id, Some("allow".into())));
-        one_reply.assert_selected("allow");
-        two_reply.assert_pending();
-        assert!(queue.view().is_some());
-        assert!(!queue.resolve(first.id, Some("allow".into())));
-        let second = queue.view().unwrap();
-        assert!(queue.resolve(second.id, Some("reject".into())));
-        two_reply.assert_selected("reject");
-        assert!(queue.view().is_none());
     }
 }

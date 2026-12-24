@@ -9,7 +9,6 @@ use gpui_kit::{
     *,
 };
 
-/// Reports what the user chose; the app answers the agent's request.
 pub(crate) struct PermissionDialog {
     description: SharedString,
     options: Vec<(String, String)>,
@@ -83,7 +82,6 @@ impl PermissionDialog {
                 .content(move |content, _, _| content.child(body.clone()))
                 .on_cancel(move |_, window, cx| {
                     on_cancel(window, cx);
-                    // The owner closes this dialog before opening the next request.
                     false
                 })
         });
@@ -98,7 +96,6 @@ pub(super) struct ActivePermission {
 }
 
 impl Chat {
-    /// Schedules the dialog to follow the queue after the chat state settles.
     pub(super) fn sync_permission_later(&self, cx: &mut Context<Self>) {
         let window = self.window;
         let chat = cx.weak_entity();
@@ -111,8 +108,6 @@ impl Chat {
         .detach();
     }
 
-    /// Keeps the permission dialog showing the request that is actually active:
-    /// a promoted request replaces the old dialog instead of reusing it.
     pub(crate) fn sync_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let permission = self.permission_queue.view();
         if permission.as_ref().map(|request| request.id)
@@ -184,8 +179,6 @@ impl Chat {
         }
     }
 
-    /// Answers the request the dialog was opened for. A dialog that outlived its
-    /// request names an id that is no longer the one on screen, and does nothing.
     fn on_permission_selected(
         &mut self,
         request: PermissionId,
@@ -219,10 +212,5 @@ impl Chat {
             return;
         }
         self.cancel(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_permission_dialog(&self) -> bool {
-        self.active_permission.is_some()
     }
 }
