@@ -1,10 +1,12 @@
 mod acp;
 mod chat;
+mod dock;
 mod keys;
 mod permission;
 mod screen;
 mod sidebar;
 mod theme;
+mod titlebar;
 
 use self::acp::Acp;
 use self::chat::Chat;

@@ -1,0 +1,28 @@
+use crate::chat::Chat;
+use crate::sidebar::Sidebar;
+use gpui_kit::{
+    component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
+    *,
+};
+
+pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Entity<DockArea> {
+    let sidebar = cx.new(Sidebar::new);
+    let (dock, skin) = DockSkin::dock_area("wings", Some(1), window, cx);
+
+    skin.set_panel_style(PanelStyle::Auto, cx);
+    skin.set_toggle_button_visible(false, cx);
+    skin.set_split_divider_line_visible(false, cx);
+
+    let left = DockLayout::tabs().panel_view(panel_handle(sidebar), cx);
+    let center = DockLayout::tabs().panel_view(panel_handle(chat), cx);
+
+    dock.update(cx, |dock, cx| {
+        dock.set_center(center, window, cx);
+        dock.set_dock(DockPlacement::Left, left, window, cx);
+        dock.set_dock_size(DockPlacement::Left, px(260.), window, cx);
+        dock.set_dock_collapsible(DockPlacement::Left, true, window, cx);
+        dock.set_locked(true, window, cx);
+    });
+
+    dock
+}

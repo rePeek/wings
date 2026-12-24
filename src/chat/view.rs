@@ -357,7 +357,6 @@ impl Render for Chat {
             .flex()
             .flex_col()
             .size_full()
-            .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(
                 cx.listener(|this, _: &DismissPermissionOrCancelTurn, _, cx| {
