@@ -1,9 +1,9 @@
-use super::Screen;
 use crate::chat::Chat;
 use crate::chat::tests::testing::{
     BackendEvent, Command, ConnectionEvent, SessionEvent, TestClient,
 };
 use crate::chat::{ChatStatus, Message};
+use crate::screen::Screen;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ConfigOptionUpdate, SessionCapabilities, SessionConfigId,
     SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,

@@ -3,6 +3,8 @@ mod chat;
 mod keys;
 mod permission;
 mod screen;
+#[cfg(test)]
+mod screen_tests;
 mod sidebar;
 mod theme;
 

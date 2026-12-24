@@ -1,12 +1,9 @@
-mod titlebar;
-
-#[cfg(test)]
-mod tests;
-
 use crate::keys::{FocusContent, NewSession, ToggleSidebar};
 use gpui_kit::{
+    base::StyledExt,
     component::{
-        ActiveTheme,
+        ActiveTheme, IconName, Sizable, TitleBar,
+        button::{Button, ButtonVariants},
         dock::{DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelStyle, panel_handle},
     },
     *,
@@ -48,7 +45,7 @@ impl Screen {
         self.dock.read(cx).is_dock_open(DockPlacement::Left)
     }
 
-    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dock.update(cx, |dock, cx| {
             dock.toggle_dock(DockPlacement::Left, window, cx);
         });
@@ -72,7 +69,12 @@ impl Screen {
         Some(panel.focus_handle(cx))
     }
 
-    fn focus_content(&mut self, _: &FocusContent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_content(
+        &mut self,
+        _: &FocusContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(focus) = self.content_focus_handle(cx) {
             focus.focus(window, cx);
         }
@@ -85,7 +87,12 @@ impl Screen {
         }
     }
 
-    fn new_session_action(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn new_session_action(
+        &mut self,
+        _: &NewSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.new_session(window, cx);
     }
 }
@@ -104,5 +111,47 @@ impl Render for Screen {
             .on_action(cx.listener(Self::new_session_action))
             .child(self.render_titlebar(window, cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
+    }
+}
+
+impl Screen {
+    pub(super) fn render_titlebar(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sidebar_icon = if self.sidebar_visible(cx) {
+            IconName::PanelLeftClose
+        } else {
+            IconName::PanelLeftOpen
+        };
+        TitleBar::new().child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("sidebar-toggle")
+                        .ghost()
+                        .small()
+                        .icon(sidebar_icon)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                        ),
+                )
+                .child(div().font_semibold().flex_shrink_0().child("Wings"))
+                .child(
+                    div().flex().flex_1().min_w_0().justify_center().child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("New Chat"),
+                    ),
+                ),
+        )
     }
 }

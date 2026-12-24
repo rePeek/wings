@@ -19,11 +19,8 @@ wings/
 │   │   ├── messages.rs  ACP 流式更新到 UI 消息的聚合
 │   │   ├── view.rs      Chat 的 GPUI 渲染
 │   │   └── tests/       Chat 与 UI 集成测试
-│   └── screen/
-│       ├── mod.rs
-│       ├── main.rs      MainScreen 与权限浮层
-│       ├── message.rs   MessageView
-│       └── permission.rs
+│   ├── screen.rs        Screen：窗口、标题栏与 dock 布局
+│   └── screen_tests.rs  Screen 与 UI 集成测试
 └── docs/
 ```
 
@@ -37,7 +34,7 @@ wings/
 | `src/chat/` | Chat 业务状态、会话创建/加载/恢复、会话任务、消息聚合、输入区与渲染 | 连接初始化实现、全局权限状态 |
 | `src/permission.rs` | 权限队列与请求生命周期 | 全局单例；队列由当前 `Chat` 持有 |
 | `src/keys.rs`、`theme.rs` | 按键、排版 | agent 或聊天逻辑 |
-| `src/screen/` | 主窗口、权限弹窗、消息视图 | 连接、会话生命周期 |
+| `src/screen.rs` | 主窗口、标题栏、dock 布局 | 连接、会话生命周期 |
 
 - `src/acp.rs`：`Acp` 是应用只启动一次的服务，拥有可重连的连接槽，连接任务运行在 GPUI `BackgroundExecutor` 上。启动时不连接后端；第一次需要连接时才拉起 `goose acp`，连接失效后下一次操作重新连接。`Connection` 是轻量 clone，仅包含 SDK 的 `ConnectionTo<Agent>` 与能力；`Acp::connection()` 负责懒加载与失效重连，`shutdown()` 阻止新连接并关闭当前连接。权限请求由 `dispatch_item()` 转成 `PendingPermission`，持有原始 `RequestPermissionRequest` 与 SDK responder，未答复或非法选项一律回复取消。
 - `src/chat/mod.rs`：`Chat`，唯一的聊天 Entity。它直接持有 `Acp`、当前会话 id、`ChatStatus`、transcript、活动 turn、agent 报告的会话配置项、权限队列与会话任务句柄。它通过 SDK 的 `NewSessionRequest` / `LoadSessionRequest` / `ResumeSessionRequest` 创建、加载和恢复会话，直接处理提交、取消、权限与断线重连。业务方法直接修改自身状态、发送命令或退回草稿，并通知渲染，不再经过中间转换对象。
@@ -45,7 +42,7 @@ wings/
 - `src/chat/messages.rs`：`Message` / `Transcript`，只是 ACP 流式更新的 UI 数据模型。它合并文本 chunk、关联 ACP `MessageId`、更新 `ToolCall`、区分正文与思考内容。Goose 自己管理对话上下文，Wings 不重建历史再发送给 Goose。用户消息的附件折叠来源记录在 `Message::attachment_start`，发送给 ACP 的只有原生 `ContentBlock`。
 - `src/permission.rs`：按会话隔离的权限队列。同一时刻只有一个活动请求；每个请求带所属 session 与 `PermissionId`，过期弹窗无法答复替换它的请求。取消 turn 丢弃该会话待处理请求；连接丢失清空全部权限。
 - `src/chat/view.rs`：`impl Render for Chat` 与输入区、配置控件、虚拟化 transcript 渲染。`Chat` 本身就是 UI Entity，没有额外的屏幕状态同步层；`MessageView` 仍保持独立 Entity，并共享 `Arc<Message>`，让流式更新只重绘变化的那条消息。
-- `src/screen/`：`main.rs`（`MainScreen`：窗口与权限浮层）、`message.rs`（`MessageView`，逐块折叠、附件折叠）、`permission.rs`（权限弹窗）。
+- `src/screen.rs`：`Screen`（窗口、标题栏、dock 布局与侧栏切换）。
 - `src/keys.rs`、`src/theme.rs`：action 绑定与初始排版。
 
 `Acp` 由 `main` 创建一次，在应用退出时关闭。`MainScreen` 只决定哪些浮层打开并承载 `Chat`；会话工作目录在创建 `Chat` 时传入。
