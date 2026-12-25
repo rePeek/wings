@@ -1,4 +1,5 @@
 use crate::chat::Chat;
+use crate::content::ContentPanel;
 use crate::sidebar::Sidebar;
 use gpui_kit::{
     component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
@@ -7,6 +8,7 @@ use gpui_kit::{
 
 pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Entity<DockArea> {
     let sidebar = cx.new(Sidebar::new);
+    let content = cx.new(|cx| ContentPanel::new(chat, cx));
     let (dock, skin) = DockSkin::dock_area("wings", Some(1), window, cx);
 
     skin.set_panel_style(PanelStyle::Auto, cx);
@@ -14,7 +16,7 @@ pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Enti
     skin.set_split_divider_line_visible(false, cx);
 
     let left = DockLayout::tabs().panel_view(panel_handle(sidebar), cx);
-    let center = DockLayout::tabs().panel_view(panel_handle(chat), cx);
+    let center = DockLayout::tabs().panel_view(panel_handle(content), cx);
 
     dock.update(cx, |dock, cx| {
         dock.set_center(center, window, cx);

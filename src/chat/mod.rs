@@ -22,7 +22,6 @@ use agent_client_protocol::v1::schema::{
     McpServer, PermissionOptionId, SessionConfigOption, SessionId,
 };
 use gpui_kit::component::{
-    dock::{BasePanel, Panel, PanelControl, PanelEvent},
     input::{InputEvent, TextareaState},
     message_scroller::MessageScrollerState,
 };
@@ -352,39 +351,5 @@ impl Chat {
 impl Focusable for Chat {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
-    }
-}
-
-impl EventEmitter<PanelEvent> for Chat {}
-
-impl BasePanel for Chat {
-    fn panel_name(&self) -> &'static str {
-        "Chat"
-    }
-
-    fn closable(&self, _: &App) -> bool {
-        false
-    }
-
-    fn zoomable(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Panel for Chat {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Chat"
-    }
-
-    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        None
-    }
-
-    fn inner_padding(&self, _: &App) -> bool {
-        false
-    }
-
-    fn title_bar(&self, _: &App) -> bool {
-        false
     }
 }
