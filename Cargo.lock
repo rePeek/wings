@@ -8786,10 +8786,12 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "async-channel",
+ "dirs 6.0.0",
  "futures",
  "gpui-kit",
  "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

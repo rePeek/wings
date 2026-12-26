@@ -8,6 +8,7 @@ mod screen;
 mod sidebar;
 mod theme;
 mod titlebar;
+mod workspace;
 
 use self::acp::Acp;
 use self::chat::Chat;
