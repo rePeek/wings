@@ -12,13 +12,23 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+};
 
 pub(crate) struct Sidebar {
     focus: FocusHandle,
     chat: Entity<Chat>,
-    workspaces: Vec<Workspace>,
+    workspaces: Vec<PathBuf>,
     error: Option<SharedString>,
+}
+
+fn workspace_name(path: &Path) -> String {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => name.to_owned(),
+        None => path.to_string_lossy().into_owned(),
+    }
 }
 
 impl Sidebar {
@@ -80,12 +90,10 @@ impl Sidebar {
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
 
-        let rows = self.workspaces.iter().map(|workspace| {
-            let active = active_path
-                .as_deref()
-                .is_some_and(|path| path == workspace.path());
-            let name = workspace.name().to_owned();
-            let workspace = workspace.clone();
+        let rows = self.workspaces.iter().map(|path| {
+            let active = active_path.as_deref() == Some(path.as_path());
+            let name = workspace_name(path);
+            let path = path.clone();
             let sidebar = cx.entity();
             div()
                 .id(SharedString::from(format!("workspace-{name}")))
@@ -98,10 +106,8 @@ impl Sidebar {
                 .when(active, |this| this.bg(active_bg).text_color(active_fg))
                 .when(!active, |this| this.hover(|style| style.bg(hover_bg)))
                 .on_click(move |_, window, cx| {
-                    let workspace = workspace.clone();
-                    sidebar.update(cx, |sidebar, cx| {
-                        sidebar.request_switch(workspace, window, cx)
-                    });
+                    let path = path.clone();
+                    sidebar.update(cx, |sidebar, cx| sidebar.request_switch(path, window, cx));
                 })
                 .child(name)
         });
@@ -131,12 +137,7 @@ impl Sidebar {
             .children(rows)
     }
 
-    fn request_switch(
-        &mut self,
-        workspace: Workspace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn request_switch(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.chat.read(cx).can_switch_workspace() {
             window.push_notification(
                 Notification::warning("Cannot switch workspace while the agent is busy."),
@@ -148,27 +149,22 @@ impl Sidebar {
             .chat
             .read(cx)
             .workspace()
-            .is_some_and(|current| current.path() == workspace.path())
+            .is_some_and(|current| current.path() == path)
         {
             return;
         }
         if self.chat.read(cx).has_draft(cx) {
-            self.confirm_switch(workspace, window, cx);
+            self.confirm_switch(path, window, cx);
             return;
         }
-        self.switch_workspace(workspace, window, cx);
+        self.switch_workspace(path, window, cx);
     }
 
-    fn confirm_switch(
-        &mut self,
-        workspace: Workspace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_switch(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let sidebar = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let sidebar = sidebar.clone();
-            let workspace = workspace.clone();
+            let path = path.clone();
             dialog
                 .title("Switch workspace?")
                 .child("Your current draft will be discarded.")
@@ -181,21 +177,21 @@ impl Sidebar {
                         ),
                 )
                 .on_ok(move |_, window, cx| {
-                    let workspace = workspace.clone();
-                    sidebar.update(cx, |sidebar, cx| {
-                        sidebar.switch_workspace(workspace, window, cx)
-                    });
+                    let path = path.clone();
+                    sidebar.update(cx, |sidebar, cx| sidebar.switch_workspace(path, window, cx));
                     true
                 })
         });
     }
 
-    fn switch_workspace(
-        &mut self,
-        workspace: Workspace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn switch_workspace(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = match Workspace::open(path) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                window.push_notification(Notification::error(error.to_string()), cx);
+                return;
+            }
+        };
         let opened = self
             .chat
             .update(cx, |chat, cx| chat.open_workspace(workspace, cx));
@@ -242,23 +238,26 @@ impl Sidebar {
                         ),
                 )
                 .on_ok(move |_, window, cx| {
+                    let sidebar = sidebar.clone();
+                    if !sidebar.read(cx).chat.read(cx).can_switch_workspace() {
+                        window.push_notification(
+                            Notification::warning(
+                                "Cannot switch workspace while the agent is busy.",
+                            ),
+                            cx,
+                        );
+                        return false;
+                    }
                     let name = input_submit.read(cx).value().to_string();
                     match Workspace::create(&name) {
                         Ok(workspace) => {
-                            let opened = sidebar.update(cx, |sidebar, cx| {
-                                sidebar.refresh_workspaces(cx);
-                                sidebar
-                                    .chat
-                                    .update(cx, |chat, cx| chat.open_workspace(workspace, cx))
+                            let path = workspace.path().to_path_buf();
+                            sidebar.update(cx, |sidebar, cx| sidebar.refresh_workspaces(cx));
+                            window.defer(cx, move |window, cx| {
+                                sidebar.update(cx, |sidebar, cx| {
+                                    sidebar.request_switch(path, window, cx)
+                                });
                             });
-                            if !opened {
-                                window.push_notification(
-                                    Notification::warning(
-                                        "Cannot switch workspace while the agent is busy.",
-                                    ),
-                                    cx,
-                                );
-                            }
                             true
                         }
                         Err(error) => {

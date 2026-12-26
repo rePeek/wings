@@ -33,7 +33,6 @@ struct RunningSession {
 pub(crate) struct Chat {
     acp: Acp,
 
-    session_id: Option<SessionId>,
     workspace: Option<Workspace>,
     mcp_servers: Vec<McpServer>,
     config_options: Vec<SessionConfigOption>,
@@ -72,7 +71,6 @@ impl Chat {
         );
         Self {
             acp,
-            session_id: None,
             workspace: None,
             mcp_servers: Vec::new(),
             config_options: Vec::new(),
@@ -97,6 +95,10 @@ impl Chat {
         self.workspace.as_ref()
     }
 
+    fn session_id(&self) -> Option<&SessionId> {
+        self.workspace.as_ref()?.session_id()
+    }
+
     pub(crate) fn can_switch_workspace(&self) -> bool {
         !self.status.is_turn_active()
             && !matches!(self.status, ChatStatus::Loading | ChatStatus::Configuring)
@@ -116,7 +118,7 @@ impl Chat {
             return Some("Select or create a workspace to start.");
         }
         match self.status {
-            ChatStatus::Loading if self.session_id.is_none() => Some("Starting session…"),
+            ChatStatus::Loading if self.session_id().is_none() => Some("Starting session…"),
             ChatStatus::Loading => Some("Restoring session…"),
             ChatStatus::Executing => Some("Generating…"),
             ChatStatus::Cancelling => Some("Stopping…"),
@@ -203,7 +205,7 @@ impl Chat {
         let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
         self.start_turn(content);
 
-        if self.session_id.is_none() || self.status == ChatStatus::Disconnected {
+        if self.session_id().is_none() || self.status == ChatStatus::Disconnected {
             self.start_session_setup(false, cx);
         } else {
             self.dispatch_pending_prompt(cx);
@@ -227,7 +229,8 @@ impl Chat {
         match setup {
             Ok(setup) => self.activate_session(setup, cx),
             Err(error) => {
-                if self.session_id.is_some() {
+                if self.session_id().is_some() {
+                    self.history_incomplete = true;
                     self.on_disconnected(Some(error), cx);
                 } else {
                     self.status = ChatStatus::Idle;
@@ -275,7 +278,6 @@ impl Chat {
         }
         self.stop_session_task(Some(&session_id), cx);
         self.setup_generation = self.setup_generation.wrapping_add(1);
-        self.session_id = Some(session_id);
         self.status = ChatStatus::Loading;
         if kind != SessionKind::Resumed {
             self.history_incomplete = false;
@@ -300,7 +302,6 @@ impl Chat {
     fn reset_session(&mut self, cx: &mut Context<Self>) {
         self.stop_session_task(None, cx);
         self.setup_generation = self.setup_generation.wrapping_add(1);
-        self.session_id = None;
         self.status = ChatStatus::Idle;
         self.config_options.clear();
         self.transcript = Transcript::new();
@@ -322,10 +323,9 @@ impl Chat {
         }
         self.discard_draft(cx);
         self.reset_session(cx);
-        self.session_id = workspace.session_id().cloned();
         self.workspace = Some(workspace);
         self.reload_messages(cx);
-        if self.session_id.is_some() {
+        if self.session_id().is_some() {
             self.start_session_setup(true, cx);
         }
         self.notify(cx);
@@ -381,7 +381,7 @@ impl Chat {
             return;
         };
         self.status = ChatStatus::Loading;
-        let session_id = self.session_id.clone();
+        let session_id = self.session_id().cloned();
         let acp = self.acp.clone();
         let mcp_servers = self.mcp_servers.clone();
         let history_incomplete = self.history_incomplete;
@@ -435,8 +435,7 @@ impl Chat {
     }
 
     fn enqueue_permission(&mut self, permission: PendingPermission, cx: &mut Context<Self>) {
-        if self.session_id.as_ref() != Some(permission.session())
-            || self.status == ChatStatus::Cancelling
+        if self.session_id() != Some(permission.session()) || self.status == ChatStatus::Cancelling
         {
             permission.select(None);
             return;
@@ -454,7 +453,7 @@ impl Chat {
             return;
         }
         let session = setup.session.session_id().clone();
-        if self.session_id.as_ref() == Some(&session) || !setup.connection.supports_close() {
+        if self.session_id() == Some(&session) || !setup.connection.supports_close() {
             return;
         }
         let connection = setup.connection.clone();
@@ -469,13 +468,13 @@ impl Chat {
 
     fn stop_session_task(&mut self, keep_session: Option<&SessionId>, cx: &mut Context<Self>) {
         let same_session = matches!(
-            (&self.session_id, keep_session),
+            (self.session_id(), keep_session),
             (Some(old), Some(keep)) if old == keep
         );
         if !same_session
             && let Some(connection) = self.running.as_ref().map(|running| &running.connection)
             && connection.supports_close()
-            && let Some(session) = self.session_id.clone()
+            && let Some(session) = self.session_id().cloned()
         {
             connection
                 .to()

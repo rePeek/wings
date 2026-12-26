@@ -25,6 +25,7 @@ impl fmt::Display for WorkspaceError {
 impl std::error::Error for WorkspaceError {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
@@ -43,7 +44,7 @@ impl Workspace {
         root_from_home(&home)
     }
 
-    pub fn list() -> Result<Vec<Self>, WorkspaceError> {
+    pub fn list() -> Result<Vec<PathBuf>, WorkspaceError> {
         let root = Self::root()?;
         Self::list_in(&root)
     }
@@ -88,13 +89,6 @@ impl Workspace {
         Ok(Self { path, config })
     }
 
-    pub fn name(&self) -> &str {
-        self.path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -112,7 +106,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn list_in(root: &Path) -> Result<Vec<Self>, WorkspaceError> {
+    fn list_in(root: &Path) -> Result<Vec<PathBuf>, WorkspaceError> {
         let entries = fs::read_dir(root).map_err(|error| {
             WorkspaceError::new(format!(
                 "Could not read workspace directory {}: {error}",
@@ -133,12 +127,12 @@ impl Workspace {
                     entry.path().display()
                 ))
             })?;
-            if !file_type.is_dir() || !entry.path().join(CONFIG_FILE).is_file() {
-                continue;
+            let path = entry.path();
+            if file_type.is_dir() && path.join(CONFIG_FILE).is_file() {
+                workspaces.push(path);
             }
-            workspaces.push(Self::open(entry.path())?);
         }
-        workspaces.sort_by(|left, right| left.name().cmp(right.name()));
+        workspaces.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
         Ok(workspaces)
     }
 
@@ -202,6 +196,37 @@ fn validate_name(name: &str) -> Result<(), WorkspaceError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_workspaces_preserves_session_id() {
+        let root =
+            std::env::temp_dir().join(format!("wings-workspace-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        Workspace::create_in(&root, "a").unwrap();
+        Workspace::create_in(&root, "b").unwrap();
+        let id: SessionId = "session-a".into();
+        let mut a = Workspace::open(root.join("a")).unwrap();
+        a.set_session_id(id.clone()).unwrap();
+
+        assert_eq!(
+            Workspace::list_in(&root).unwrap(),
+            vec![root.join("a"), root.join("b")]
+        );
+        assert_eq!(Workspace::open(root.join("b")).unwrap().session_id(), None);
+        assert_eq!(
+            Workspace::open(root.join("a")).unwrap().session_id(),
+            Some(&id)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 fn write_config(path: &Path, config: &WorkspaceConfig) -> Result<(), WorkspaceError> {

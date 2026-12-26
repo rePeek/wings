@@ -155,7 +155,7 @@ impl Chat {
         value: acp::SessionConfigOptionValue,
         cx: &mut Context<Self>,
     ) {
-        if self.status != ChatStatus::Idle || self.session_id.is_none() {
+        if self.status != ChatStatus::Idle || self.session_id().is_none() {
             return;
         }
         let Some(option) = self
