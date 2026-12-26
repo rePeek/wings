@@ -4,13 +4,14 @@ use crate::chat::{Message, MessageContent, Role};
 use agent_client_protocol::v1::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
 use gpui_kit::{
     component::{
-        ActiveTheme,
+        ActiveTheme, IconName, Sizable,
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
         collapsible::Collapsible,
         message_scroller::MessageScrollerState,
         text::TextView,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use std::collections::HashSet;
@@ -105,35 +106,23 @@ impl Card {
         SharedString::default()
     }
 
-    fn render_collapsed(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_preview(&self) -> Option<AnyElement> {
+        let preview = self.preview_markdown();
+        if preview.is_empty() {
+            return None;
+        }
         let id = self
             .first_message_id()
             .map(|id| id.to_string())
             .unwrap_or_default();
-        div()
-            .id(SharedString::from(format!("card-row-{id}")))
-            .w_full()
-            .px_4()
-            .py_1p5()
-            .flex()
-            .justify_center()
-            .child(
-                surface(cx)
-                    .id(SharedString::from(format!("card-{id}")))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(false, cx)))
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("card-preview-{id}")),
-                            self.preview_markdown(),
-                        )
-                        .selectable(false)
-                        .w_full()
-                        .min_w_0()
-                        .max_lines(3),
-                    ),
-            )
-            .into_any_element()
+        Some(
+            TextView::markdown(SharedString::from(format!("card-preview-{id}")), preview)
+                .selectable(false)
+                .w_full()
+                .min_w_0()
+                .max_lines(3)
+                .into_any_element(),
+        )
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -204,7 +193,7 @@ impl Card {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1()
                 .children(rows)
                 .into_any_element(),
         )
@@ -228,7 +217,7 @@ impl Card {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1()
                 .children(rows)
                 .into_any_element(),
         )
@@ -320,7 +309,7 @@ impl Card {
         SharedString::from(prose.join("\n\n"))
     }
 
-    fn render_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_footer(&mut self) -> Option<AnyElement> {
         let text = self.copy_text();
         if text.is_empty() {
             return None;
@@ -332,14 +321,8 @@ impl Card {
         Some(
             div()
                 .flex()
-                .justify_between()
+                .justify_end()
                 .items_center()
-                .child(
-                    Button::new(SharedString::from(format!("card-collapse-{id}")))
-                        .ghost()
-                        .label("Collapse")
-                        .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(true, cx))),
-                )
                 .child(
                     Clipboard::new(SharedString::from(format!("card-copy-{id}")))
                         .value(text)
@@ -425,29 +408,52 @@ fn pretty(value: &serde_json::Value) -> String {
 
 impl Render for Card {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.collapsed {
-            return self.render_collapsed(cx);
-        }
         let id = self
             .first_message_id()
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let header = self.render_header(cx);
-        let body = self.render_body(cx);
-        let footer = self.render_footer(cx);
-        let divider = header.is_some() && body.is_some();
+        let collapsed = self.collapsed;
+        let prompt = self.render_header(cx);
+        let body = if collapsed {
+            self.render_preview()
+        } else {
+            self.render_body(cx)
+        };
+        let footer = (!collapsed).then(|| self.render_footer()).flatten();
+        let divider = prompt.is_some() && body.is_some();
+        let toggle = Button::new(SharedString::from(format!("card-toggle-{id}")))
+            .ghost()
+            .xsmall()
+            .icon(if collapsed {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            })
+            .tooltip(if collapsed { "Expand" } else { "Collapse" })
+            .accessibility_label(if collapsed { "Expand" } else { "Collapse" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                let collapsed = !this.collapsed;
+                this.set_collapsed(collapsed, cx);
+            }));
+        let header = div()
+            .flex()
+            .w_full()
+            .items_start()
+            .gap_2()
+            .when_some(prompt, |this, prompt| {
+                this.child(div().flex_1().min_w_0().child(prompt))
+            })
+            .child(div().flex_shrink_0().ml_auto().child(toggle));
         div()
             .id(SharedString::from(format!("card-row-{id}")))
             .w_full()
-            .px_4()
-            .py_1p5()
             .flex()
             .justify_center()
             .child(
                 div().w_full().max_w(content_width(cx)).child(
                     surface(cx)
                         .id(SharedString::from(format!("card-{id}")))
-                        .children(header)
+                        .child(header)
                         .children(divider.then(|| div().w_full().h(px(1.)).bg(cx.theme().border)))
                         .children(body)
                         .children(footer),

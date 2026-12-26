@@ -24,8 +24,9 @@ pub(super) fn surface(cx: &App) -> Div {
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
-        .p_4()
-        .gap_2()
+        .px_3()
+        .py_2()
+        .gap_1p5()
 }
 
 pub(super) fn content_width(cx: &App) -> Pixels {

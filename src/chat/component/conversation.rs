@@ -2,6 +2,7 @@ use super::{Card, content_width};
 use crate::chat::transcript::{MessageId, TranscriptChange};
 use crate::chat::{Message, Role};
 use gpui_kit::{
+    StyleRefinement,
     component::{
         ActiveTheme,
         message_scroller::{MessageScroller, MessageScrollerState},
@@ -276,6 +277,7 @@ impl Render for Conversation {
             cards[ix].clone()
         })
         .size_full()
+        .with_row_style(StyleRefinement::default().pb(px(8.)))
         .into_any_element()
     }
 }
