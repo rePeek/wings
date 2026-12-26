@@ -1,20 +1,19 @@
 mod component;
+pub(crate) mod conversation;
 mod permission;
 pub(crate) mod session;
-pub(crate) mod transcript;
 mod view;
 
 pub use crate::permission::PermissionId;
 pub use session::{AgentError, ChatStatus};
-pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 
-use self::component::{Composer, ComposerEvent, ComposerProps, Conversation};
+use self::component::{Composer, ComposerEvent, ComposerProps, ConversationView};
+use self::conversation::{Conversation, storage};
 use self::permission::ActivePermission;
 use crate::acp::{Acp, Connection};
 use crate::chat::session::{
     ActiveTurn, DispatchItem, SessionCommand, SessionKind, SessionSetup, SessionTask,
 };
-use crate::chat::transcript::Transcript;
 use crate::permission::{PendingPermission, PermissionQueue};
 use crate::workspace::Workspace;
 use agent_client_protocol::Agent as AgentRole;
@@ -37,7 +36,7 @@ pub(crate) struct Chat {
     mcp_servers: Vec<McpServer>,
     config_options: Vec<SessionConfigOption>,
     status: ChatStatus,
-    transcript: Transcript,
+    conversation: Conversation,
     active_turn: Option<ActiveTurn>,
     error: Option<AgentError>,
     permission_queue: PermissionQueue,
@@ -48,7 +47,7 @@ pub(crate) struct Chat {
     setup_generation: u64,
     history_incomplete: bool,
 
-    conversation: Entity<Conversation>,
+    viewer: Entity<ConversationView>,
     composer: Entity<Composer>,
     _composer: Subscription,
     window: AnyWindowHandle,
@@ -56,7 +55,7 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn new(acp: Acp, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let conversation = cx.new(Conversation::new);
+        let viewer = cx.new(ConversationView::new);
         let composer = cx.new(|cx| Composer::new(window, cx));
         let composer_subscription = cx.subscribe_in(
             &composer,
@@ -75,7 +74,7 @@ impl Chat {
             mcp_servers: Vec::new(),
             config_options: Vec::new(),
             status: ChatStatus::Idle,
-            transcript: Transcript::new(),
+            conversation: Conversation::new(),
             active_turn: None,
             error: None,
             permission_queue: PermissionQueue::new(),
@@ -84,7 +83,7 @@ impl Chat {
             task_generation: 0,
             setup_generation: 0,
             history_incomplete: false,
-            conversation,
+            viewer,
             composer,
             _composer: composer_subscription,
             window: window.window_handle(),
@@ -151,9 +150,8 @@ impl Chat {
             status_text,
             error,
         };
-        self.conversation.update(cx, |conversation, cx| {
-            conversation.set_empty_text(empty_text, cx)
-        });
+        self.viewer
+            .update(cx, |viewer, cx| viewer.set_empty_text(empty_text, cx));
         self.composer
             .update(cx, |composer, cx| composer.set_props(props, cx));
     }
@@ -164,29 +162,59 @@ impl Chat {
         self.notify(cx);
     }
 
-    pub(crate) fn reload_messages(&mut self, cx: &mut Context<Self>) {
-        let messages = self.transcript.shared();
-        self.conversation.update(cx, |conversation, cx| {
-            conversation.sync_messages(&messages, cx)
+    pub(super) fn sync_conversation_view(&mut self, cx: &mut Context<Self>) {
+        let mut blocks = self.conversation.blocks().to_vec();
+        let streaming = self.conversation.pending().map(|block| block.id.clone());
+        if let Some(pending) = self.conversation.pending() {
+            blocks.push(pending.clone());
+        }
+        self.viewer.update(cx, |viewer, cx| {
+            viewer.sync_blocks(&blocks, streaming.as_ref(), cx)
         });
-        self.notify(cx);
     }
 
-    pub(crate) fn apply_transcript_change(
-        &mut self,
-        change: TranscriptChange,
-        cx: &mut Context<Self>,
-    ) {
-        let messages = self.transcript.shared();
-        self.conversation.update(cx, |conversation, cx| {
-            conversation.apply_transcript_change(&messages, change, cx);
-        });
-        self.notify(cx);
+    pub(super) fn save_pending(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(pending) = self.conversation.pending().cloned() else {
+            return Ok(());
+        };
+        let path = self
+            .workspace
+            .as_ref()
+            .map(Workspace::conversation_path)
+            .ok_or_else(|| "No workspace is selected.".to_owned())?;
+        storage::append(&path, &pending).map_err(|error| error.to_string())?;
+        self.conversation.commit();
+        self.sync_conversation_view(cx);
+        Ok(())
+    }
+
+    fn load_conversation(&mut self, path: &std::path::Path) {
+        match storage::load(path) {
+            Ok(loaded) => {
+                self.conversation = Conversation::from_blocks(loaded.blocks);
+                self.error = loaded.warning.map(AgentError::new);
+            }
+            Err(error) => {
+                self.conversation = Conversation::new();
+                self.error = Some(AgentError::new(format!(
+                    "Could not load conversation: {error}"
+                )));
+            }
+        }
     }
 
     fn submit_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.status.is_ready_to_send() || self.workspace.is_none() || text.trim().is_empty() {
             return;
+        }
+        if self.conversation.pending().is_some() {
+            if let Err(error) = self.save_pending(cx) {
+                self.error = Some(AgentError::new(format!(
+                    "Could not save conversation: {error}"
+                )));
+                self.notify(cx);
+                return;
+            }
         }
         self.composer
             .update(cx, |composer, cx| composer.clear_input(window, cx));
@@ -202,8 +230,10 @@ impl Chat {
             return false;
         }
         self.error = None;
+        self.conversation.begin(text.clone());
         let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
         self.start_turn(content);
+        self.sync_conversation_view(cx);
 
         if self.session_id().is_none() || self.status == ChatStatus::Disconnected {
             self.start_session_setup(false, cx);
@@ -281,7 +311,6 @@ impl Chat {
         self.status = ChatStatus::Loading;
         if kind != SessionKind::Resumed {
             self.history_incomplete = false;
-            self.transcript = Transcript::new();
         }
         self.error = None;
         for item in replay {
@@ -293,7 +322,6 @@ impl Chat {
             self.config_options.clear();
         }
         self.start_session_task(connection, session, cx);
-        self.apply_transcript_change(TranscriptChange::Reset, cx);
         self.status = ChatStatus::Idle;
         self.dispatch_pending_prompt(cx);
         self.notify(cx);
@@ -304,7 +332,7 @@ impl Chat {
         self.setup_generation = self.setup_generation.wrapping_add(1);
         self.status = ChatStatus::Idle;
         self.config_options.clear();
-        self.transcript = Transcript::new();
+        self.conversation = Conversation::new();
         self.active_turn = None;
         self.error = None;
         self.history_incomplete = false;
@@ -321,10 +349,21 @@ impl Chat {
         {
             return true;
         }
+        if self.conversation.pending().is_some() {
+            if let Err(error) = self.save_pending(cx) {
+                self.error = Some(AgentError::new(format!(
+                    "Could not save conversation: {error}"
+                )));
+                self.notify(cx);
+                return false;
+            }
+        }
         self.discard_draft(cx);
         self.reset_session(cx);
+        let path = workspace.conversation_path();
         self.workspace = Some(workspace);
-        self.reload_messages(cx);
+        self.load_conversation(&path);
+        self.sync_conversation_view(cx);
         if self.session_id().is_some() {
             self.start_session_setup(true, cx);
         }

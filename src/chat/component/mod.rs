@@ -5,7 +5,7 @@ pub(super) mod permission;
 
 pub(super) use card::Card;
 pub(super) use composer::{Composer, ComposerEvent, ComposerProps};
-pub(super) use conversation::Conversation;
+pub(super) use conversation::ConversationView;
 
 use gpui_kit::{component::ActiveTheme, *};
 

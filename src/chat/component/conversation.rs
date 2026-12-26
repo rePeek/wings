@@ -1,6 +1,5 @@
 use super::{Card, content_width};
-use crate::chat::transcript::{MessageId, TranscriptChange};
-use crate::chat::{Message, Role};
+use crate::chat::conversation::{Block, BlockId};
 use gpui_kit::{
     StyleRefinement,
     component::{
@@ -10,81 +9,20 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashMap;
-use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct CardIndex {
-    starts: Vec<usize>,
-    len: usize,
-}
-
-impl CardIndex {
-    pub(super) fn from_messages(messages: &[Arc<Message>]) -> Self {
-        Self::from_roles(messages.iter().map(|message| message.role))
-    }
-
-    fn from_roles(roles: impl IntoIterator<Item = Role>) -> Self {
-        let mut starts = Vec::new();
-        let mut len = 0;
-        for role in roles {
-            if len == 0 || role == Role::User {
-                starts.push(len);
-            }
-            len += 1;
-        }
-        Self { starts, len }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.starts.len()
-    }
-
-    pub(super) fn message_len(&self) -> usize {
-        self.len
-    }
-
-    pub(super) fn start(&self, row: usize) -> usize {
-        self.starts[row]
-    }
-
-    pub(super) fn range(&self, row: usize) -> Range<usize> {
-        let start = self.starts[row];
-        let end = self.starts.get(row + 1).copied().unwrap_or(self.len);
-        start..end
-    }
-
-    pub(super) fn card_for(&self, message_index: usize) -> Option<usize> {
-        self.starts
-            .partition_point(|start| *start <= message_index)
-            .checked_sub(1)
-    }
-
-    pub(super) fn push(&mut self, start: usize, len: usize) {
-        self.starts.push(start);
-        self.len = len;
-    }
-
-    pub(super) fn set_len(&mut self, len: usize) {
-        self.len = len;
-    }
-}
-
-pub(crate) struct Conversation {
-    messages: Vec<Arc<Message>>,
+pub(crate) struct ConversationView {
+    blocks: Vec<Block>,
     cards: Rc<Vec<Entity<Card>>>,
-    index: CardIndex,
     scroll: Entity<MessageScrollerState>,
     empty_text: Option<SharedString>,
 }
 
-impl Conversation {
+impl ConversationView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            messages: Vec::new(),
+            blocks: Vec::new(),
             cards: Rc::new(Vec::new()),
-            index: CardIndex::default(),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             empty_text: None,
         }
@@ -97,30 +35,34 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn sync_messages(
+    pub(crate) fn sync_blocks(
         &mut self,
-        messages: &Arc<Vec<Arc<Message>>>,
+        blocks: &[Block],
+        streaming: Option<&BlockId>,
         cx: &mut Context<Self>,
     ) {
         let old_cards = self.cards.clone();
-        let old_len = self.index.len();
-        let old_by_id: HashMap<MessageId, Entity<Card>> = old_cards
+        let old_len = old_cards.len();
+        let old_by_id: HashMap<BlockId, Entity<Card>> = old_cards
             .iter()
-            .filter_map(|card| Some((card.read(cx).first_message_id()?, card.clone())))
+            .map(|card| (card.read(cx).block_id().clone(), card.clone()))
             .collect();
-        let next_index = CardIndex::from_messages(messages);
-        let next_len = next_index.len();
+
+        let starts_new_pending = blocks.last().is_some_and(|block| {
+            streaming == Some(&block.id) && !old_by_id.contains_key(&block.id)
+        });
+        if starts_new_pending && let Some(previous) = old_cards.last().cloned() {
+            previous.update(cx, |card, cx| card.set_collapsed(true, cx));
+        }
+
+        let next_len = blocks.len();
         let mut remeasure = Vec::new();
         let mut next = Vec::with_capacity(next_len);
-
-        for row in 0..next_len {
-            let slice = messages[next_index.range(row)].to_vec();
-            let reused = slice
-                .first()
-                .and_then(|message| old_by_id.get(&message.id).cloned());
-            if let Some(card) = reused {
+        for (row, block) in blocks.iter().enumerate() {
+            let is_streaming = streaming == Some(&block.id);
+            if let Some(card) = old_by_id.get(&block.id).cloned() {
                 let changed = card.update(cx, |card, cx| {
-                    let changed = card.set_messages(slice, row);
+                    let changed = card.set_block(block.clone(), row, is_streaming);
                     if changed {
                         cx.notify();
                     }
@@ -132,7 +74,7 @@ impl Conversation {
                 next.push(card);
             } else {
                 let scroll = self.scroll.downgrade();
-                next.push(cx.new(|_| Card::new(slice, scroll, row)));
+                next.push(cx.new(|_| Card::new(block.clone(), scroll, row, is_streaming)));
                 remeasure.push(row);
             }
         }
@@ -140,11 +82,10 @@ impl Conversation {
         let prefix = next
             .iter()
             .zip(old_cards.iter())
-            .take_while(|(a, b)| a == b)
+            .take_while(|(left, right)| left == right)
             .count();
+        self.blocks = blocks.to_vec();
         self.cards = Rc::new(next);
-        self.index = next_index;
-        self.messages = messages.to_vec();
         self.scroll.update(cx, |scroll, cx| {
             if prefix != old_len || next_len != old_len {
                 scroll.splice(prefix..old_len, next_len - prefix, cx);
@@ -155,102 +96,9 @@ impl Conversation {
         });
         cx.notify();
     }
-
-    pub(crate) fn apply_transcript_change(
-        &mut self,
-        messages: &Arc<Vec<Arc<Message>>>,
-        change: TranscriptChange,
-        cx: &mut Context<Self>,
-    ) {
-        let (index, appended) = match change {
-            TranscriptChange::Reset => return self.sync_messages(messages, cx),
-            TranscriptChange::Appended { index } => (index, true),
-            TranscriptChange::Updated { index } => (index, false),
-        };
-        let Some(message) = messages.get(index).cloned() else {
-            return self.sync_messages(messages, cx);
-        };
-        if appended && index == self.index.message_len() {
-            return self.append_card(messages, &message, index, cx);
-        }
-        if index >= self.index.message_len() {
-            return self.sync_messages(messages, cx);
-        }
-        let Some(row) = self.index.card_for(index) else {
-            return self.sync_messages(messages, cx);
-        };
-        let slice = messages[self.index.range(row)].to_vec();
-        let card = self.cards[row].clone();
-        let changed = card.update(cx, |card, cx| {
-            let changed = card.set_messages(slice, row);
-            if changed {
-                cx.notify();
-            }
-            changed
-        });
-        self.index.set_len(messages.len());
-        self.messages = messages.to_vec();
-        if changed {
-            self.scroll.update(cx, |scroll, cx| {
-                scroll.remeasure_items(row..row + 1, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    fn append_card(
-        &mut self,
-        messages: &Arc<Vec<Arc<Message>>>,
-        message: &Arc<Message>,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if message.role == Role::User || self.cards.is_empty() {
-            let start = if self.cards.is_empty() { 0 } else { index };
-
-            if message.role == Role::User && !self.cards.is_empty() {
-                let previous = self.cards.len() - 1;
-                let card = self.cards[previous].clone();
-                card.update(cx, |card, cx| card.set_collapsed(true, cx));
-            }
-
-            let row = self.cards.len();
-            let scroll = self.scroll.downgrade();
-            let card = cx.new(|_| Card::new(messages[start..].to_vec(), scroll, row));
-            let mut cards = self.cards.as_ref().clone();
-            cards.push(card);
-            self.cards = Rc::new(cards);
-            self.messages = messages.to_vec();
-            self.index.push(start, messages.len());
-            self.scroll
-                .update(cx, |scroll, cx| scroll.splice(row..row, 1, cx));
-            cx.notify();
-            return;
-        }
-
-        let row = self.cards.len() - 1;
-        let start = self.index.start(row);
-        let slice = messages[start..].to_vec();
-        let card = self.cards[row].clone();
-        let changed = card.update(cx, |card, cx| {
-            let changed = card.set_messages(slice, row);
-            if changed {
-                cx.notify();
-            }
-            changed
-        });
-        self.index.set_len(messages.len());
-        self.messages = messages.to_vec();
-        if changed {
-            self.scroll.update(cx, |scroll, cx| {
-                scroll.remeasure_items(row..row + 1, cx);
-            });
-        }
-        cx.notify();
-    }
 }
 
-impl Render for Conversation {
+impl Render for ConversationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.cards.is_empty() {
             let text = self
@@ -273,7 +121,7 @@ impl Render for Conversation {
         }
 
         let cards = self.cards.clone();
-        MessageScroller::new("transcript", self.scroll.clone(), move |ix, _, _| {
+        MessageScroller::new("conversation", self.scroll.clone(), move |ix, _, _| {
             cards[ix].clone()
         })
         .size_full()

@@ -1,6 +1,5 @@
 use crate::acp::{Acp, Connection};
 use crate::chat::Chat;
-use crate::chat::transcript::{Role, TranscriptChange};
 use crate::permission::PendingPermission;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};
@@ -208,9 +207,11 @@ impl Chat {
             self.restore_unsent_prompt(reason, cx);
         } else if self.active_turn.is_some() {
             let reason = error.unwrap_or_else(|| AgentError::new("The connection dropped."));
-            self.error = Some(AgentError::new(format!(
-                "{reason} The agent may still be processing your message."
-            )));
+            let mut message = format!("{reason} The agent may still be processing your message.");
+            if let Err(save_error) = self.save_pending(cx) {
+                message.push_str(&format!(" Could not save conversation: {save_error}"));
+            }
+            self.error = Some(AgentError::new(message));
             self.clear_active_turn(cx);
         } else if let Some(error) = error {
             self.error = Some(error);
@@ -232,19 +233,22 @@ impl Chat {
     }
 
     pub(crate) fn apply_update(&mut self, update: acp::SessionUpdate, cx: &mut Context<Self>) {
-        let update = match update {
-            acp::SessionUpdate::AvailableCommandsUpdate(_) => return,
+        match update {
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
                 self.config_options = update.config_options;
                 self.notify(cx);
-                return;
             }
-            update => update,
-        };
-        for change in self.transcript.apply(update) {
-            self.publish_change(change, cx);
+            acp::SessionUpdate::AgentMessageChunk(chunk) if self.status != ChatStatus::Loading => {
+                if let acp::ContentBlock::Text(text) = chunk.content {
+                    if self.conversation.pending().is_some() {
+                        self.conversation.append_answer(&text.text);
+                        self.sync_conversation_view(cx);
+                        self.notify(cx);
+                    }
+                }
+            }
+            _ => {}
         }
-        self.notify(cx);
     }
 
     pub(crate) fn finish_turn(
@@ -257,21 +261,26 @@ impl Chat {
             return;
         }
         self.cancel_permissions(cx);
-        match result {
+        let failure = match result {
             Err(error) => {
                 self.history_incomplete = true;
-                self.error = Some(AgentError::from_any(error));
+                Some(AgentError::from_any(error))
             }
-            Ok(response) if response.stop_reason == acp::StopReason::Cancelled => {
-                let replied = self
-                    .transcript
-                    .shared()
-                    .last()
-                    .is_some_and(|message| message.role != Role::User);
-                let change = self.transcript.push_stopped(replied);
-                self.publish_change(change, cx);
-            }
-            Ok(_) => {}
+            Ok(_) => None,
+        };
+        if let Err(save_error) = self.save_pending(cx) {
+            let message = match failure {
+                Some(error) => {
+                    format!(
+                        "{} Could not save conversation: {save_error}",
+                        error.message()
+                    )
+                }
+                None => format!("Could not save conversation: {save_error}"),
+            };
+            self.error = Some(AgentError::new(message));
+        } else if let Some(error) = failure {
+            self.error = Some(error);
         }
         self.status = ChatStatus::Idle;
         self.clear_active_turn(cx);
@@ -295,18 +304,8 @@ impl Chat {
         let Some(active) = self.active_turn.as_mut().filter(|active| active.id == turn) else {
             return;
         };
-        let Some(content) = active.unsent.take() else {
-            return;
-        };
-        let change = self.transcript.push_user(&content);
-        self.publish_change(change, cx);
+        active.unsent.take();
         self.notify(cx);
-    }
-
-    pub(crate) fn publish_change(&mut self, change: TranscriptChange, cx: &mut Context<Self>) {
-        if self.status != ChatStatus::Loading {
-            self.apply_transcript_change(change, cx);
-        }
     }
 
     pub(super) fn restore_unsent_prompt(&mut self, error: AgentError, cx: &mut Context<Self>) {
@@ -320,6 +319,8 @@ impl Chat {
         };
         let draft = content_text(&content);
         self.active_turn = None;
+        self.conversation.discard_pending();
+        self.sync_conversation_view(cx);
         self.restore_draft_text(draft, cx);
     }
 

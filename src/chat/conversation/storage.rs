@@ -1,0 +1,126 @@
+use super::{Block, ConversationError, validate_blocks};
+use serde_json;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+pub(crate) struct Loaded {
+    pub blocks: Vec<Block>,
+    pub warning: Option<String>,
+}
+
+pub(crate) fn load(path: &Path) -> Result<Loaded, ConversationError> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Loaded {
+                blocks: Vec::new(),
+                warning: None,
+            });
+        }
+        Err(error) => {
+            return Err(ConversationError::new(format!(
+                "Could not read conversation {}: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    let lines: Vec<&str> = contents.lines().collect();
+    let mut blocks = Vec::new();
+    let mut warning = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Block>(line) {
+            Ok(block) => blocks.push(block),
+            Err(error) => {
+                let is_last = lines[index + 1..].iter().all(|line| line.trim().is_empty());
+                if is_last {
+                    warning = Some(format!(
+                        "Ignored a damaged last conversation record: {error}"
+                    ));
+                    break;
+                }
+                return Err(ConversationError::new(format!(
+                    "Invalid conversation record at line {}: {error}",
+                    index + 1
+                )));
+            }
+        }
+    }
+    validate_blocks(&blocks)?;
+    Ok(Loaded { blocks, warning })
+}
+
+pub(crate) fn append(path: &Path, block: &Block) -> Result<(), ConversationError> {
+    let existing = load(path)?;
+    if existing.blocks.iter().any(|item| item.id == block.id) {
+        return Ok(());
+    }
+
+    let mut blocks = existing.blocks;
+    blocks.push(block.clone());
+    validate_blocks(&blocks)?;
+
+    if existing.warning.is_some() {
+        return write_all(path, &blocks);
+    }
+
+    let needs_newline = fs::read(path)
+        .map(|bytes| !bytes.is_empty() && bytes.last() != Some(&b'\n'))
+        .unwrap_or(false);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            ConversationError::new(format!(
+                "Could not open conversation {}: {error}",
+                path.display()
+            ))
+        })?;
+    let mut record = Vec::new();
+    if needs_newline {
+        record.push(b'\n');
+    }
+    record.extend(serde_json::to_vec(block).map_err(|error| {
+        ConversationError::new(format!("Could not encode conversation block: {error}"))
+    })?);
+    record.push(b'\n');
+    file.write_all(&record)
+        .and_then(|_| file.sync_data())
+        .map_err(|error| {
+            ConversationError::new(format!(
+                "Could not save conversation {}: {error}",
+                path.display()
+            ))
+        })
+}
+
+fn write_all(path: &Path, blocks: &[Block]) -> Result<(), ConversationError> {
+    let mut contents = Vec::new();
+    for block in blocks {
+        contents.extend(serde_json::to_vec(block).map_err(|error| {
+            ConversationError::new(format!("Could not encode conversation block: {error}"))
+        })?);
+        contents.push(b'\n');
+    }
+    let temp_path = path.with_file_name(format!(".conversation.jsonl.tmp.{}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&temp_path)?;
+        file.write_all(&contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(ConversationError::new(format!(
+            "Could not save conversation {}: {error}",
+            path.display()
+        )));
+    }
+    Ok(())
+}

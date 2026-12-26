@@ -15,7 +15,7 @@ impl Render for Chat {
                     this.dismiss_permission_or_cancel_turn(cx)
                 }),
             )
-            .child(div().flex_1().min_h_0().child(self.conversation.clone()))
+            .child(div().flex_1().min_h_0().child(self.viewer.clone()))
             .child(self.composer.clone())
     }
 }

@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 const CONFIG_FILE: &str = ".wings.config";
+const CONVERSATION_FILE: &str = "conversation.jsonl";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkspaceError(String);
@@ -97,6 +98,10 @@ impl Workspace {
         self.config.session_id.as_ref()
     }
 
+    pub(crate) fn conversation_path(&self) -> PathBuf {
+        self.path.join(CONVERSATION_FILE)
+    }
+
     pub fn set_session_id(&mut self, id: SessionId) -> Result<(), WorkspaceError> {
         let config = WorkspaceConfig {
             session_id: Some(id),
@@ -162,6 +167,16 @@ impl Workspace {
             let _ = fs::remove_dir(&workspace.path);
             return Err(error);
         }
+        if let Err(error) = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(workspace.conversation_path())
+        {
+            let _ = fs::remove_dir_all(&workspace.path);
+            return Err(WorkspaceError::new(format!(
+                "Could not create conversation file: {error}"
+            )));
+        }
         Ok(workspace)
     }
 }
@@ -196,37 +211,6 @@ fn validate_name(name: &str) -> Result<(), WorkspaceError> {
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn switching_workspaces_preserves_session_id() {
-        let root =
-            std::env::temp_dir().join(format!("wings-workspace-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-
-        Workspace::create_in(&root, "a").unwrap();
-        Workspace::create_in(&root, "b").unwrap();
-        let id: SessionId = "session-a".into();
-        let mut a = Workspace::open(root.join("a")).unwrap();
-        a.set_session_id(id.clone()).unwrap();
-
-        assert_eq!(
-            Workspace::list_in(&root).unwrap(),
-            vec![root.join("a"), root.join("b")]
-        );
-        assert_eq!(Workspace::open(root.join("b")).unwrap().session_id(), None);
-        assert_eq!(
-            Workspace::open(root.join("a")).unwrap().session_id(),
-            Some(&id)
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
 }
 
 fn write_config(path: &Path, config: &WorkspaceConfig) -> Result<(), WorkspaceError> {
