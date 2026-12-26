@@ -140,13 +140,13 @@ impl Chat {
         self.config_options = options;
         self.error = None;
         self.status = ChatStatus::Idle;
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn on_config_failure(&mut self, message: String, cx: &mut Context<Self>) {
         self.error = Some(AgentError::new(message));
         self.status = ChatStatus::Idle;
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn set_config_choice(
@@ -181,7 +181,7 @@ impl Chat {
         self.error = None;
         self.status = ChatStatus::Configuring;
         self.dispatch_command(SessionCommand::SetConfigOption { config_id, value }, cx);
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
@@ -217,7 +217,7 @@ impl Chat {
         } else if was_loading {
             self.error = Some(AgentError::new("The connection dropped."));
         }
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(super) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
@@ -228,7 +228,7 @@ impl Chat {
             self.status = ChatStatus::Cancelling;
             self.dispatch_command(SessionCommand::Cancel { turn }, cx);
         }
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn apply_update(&mut self, update: acp::SessionUpdate, cx: &mut Context<Self>) {
@@ -236,7 +236,7 @@ impl Chat {
             acp::SessionUpdate::AvailableCommandsUpdate(_) => return,
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
                 self.config_options = update.config_options;
-                cx.notify();
+                self.notify(cx);
                 return;
             }
             update => update,
@@ -244,7 +244,7 @@ impl Chat {
         for change in self.transcript.apply(update) {
             self.publish_change(change, cx);
         }
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn finish_turn(
@@ -275,7 +275,7 @@ impl Chat {
         }
         self.status = ChatStatus::Idle;
         self.clear_active_turn(cx);
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn cancel_failure(
@@ -288,7 +288,7 @@ impl Chat {
             self.error = Some(error);
             self.status = ChatStatus::Executing;
         }
-        cx.notify();
+        self.notify(cx);
     }
 
     fn mark_prompt_sent(&mut self, turn: TurnId, cx: &mut Context<Self>) {
@@ -300,7 +300,7 @@ impl Chat {
         };
         let change = self.transcript.push_user(&content);
         self.publish_change(change, cx);
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn publish_change(&mut self, change: TranscriptChange, cx: &mut Context<Self>) {

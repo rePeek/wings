@@ -1,5 +1,4 @@
-use super::view::{CONTENT_WIDTH, surface};
-use crate::chat::{Chat, ChatStatus};
+use super::{content_width, surface};
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
 };
@@ -8,29 +7,91 @@ use gpui_kit::{
         ActiveTheme, Disableable, IconName,
         alert::Alert,
         button::{Button, ButtonVariants},
-        input::Textarea,
+        input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
     },
     *,
 };
 
-impl Chat {
-    fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(text, window, cx));
-    }
+#[derive(Clone)]
+pub(crate) enum ComposerEvent {
+    Submit(String),
+    Stop,
+    ConfigSelected {
+        id: agent_client_protocol::v1::schema::SessionConfigId,
+        value: SessionConfigOptionValue,
+    },
+}
 
-    fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_input("", window, cx);
-    }
+pub(crate) struct ComposerProps {
+    pub(crate) config_options: Vec<SessionConfigOption>,
+    pub(crate) config_enabled: bool,
+    pub(crate) turn_active: bool,
+    pub(crate) can_send: bool,
+    pub(crate) cancelling: bool,
+    pub(crate) status_text: Option<SharedString>,
+    pub(crate) error: Option<SharedString>,
+}
 
-    fn merged_draft(&self, text: String, cx: &App) -> String {
-        let current = self.input.read(cx).value().to_string();
-        if current.is_empty() {
-            text
-        } else {
-            format!("{text}\n\n{current}")
+impl EventEmitter<ComposerEvent> for Composer {}
+
+impl Default for ComposerProps {
+    fn default() -> Self {
+        Self {
+            config_options: Vec::new(),
+            config_enabled: false,
+            turn_active: false,
+            can_send: true,
+            cancelling: false,
+            status_text: None,
+            error: None,
         }
+    }
+}
+
+pub(crate) struct Composer {
+    input: Entity<TextareaState>,
+    props: ComposerProps,
+    window: AnyWindowHandle,
+    pending_draft: Option<String>,
+    _input: Subscription,
+}
+
+impl Composer {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask anything…")
+                .submit_on_enter(true)
+                .auto_grow(1, 8)
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
+            });
+        Self {
+            input,
+            props: ComposerProps::default(),
+            window: window.window_handle(),
+            pending_draft: None,
+            _input: subscription,
+        }
+    }
+
+    pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+
+    pub(crate) fn set_props(&mut self, props: ComposerProps, cx: &mut Context<Self>) {
+        self.props = props;
+        cx.notify();
+    }
+
+    pub(crate) fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_input("", window, cx);
     }
 
     pub(crate) fn restore_draft_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -48,7 +109,7 @@ impl Chat {
         cx.notify();
     }
 
-    pub(crate) fn restore_draft_text_in(
+    pub(crate) fn restore_draft_in(
         &mut self,
         text: String,
         window: &mut Window,
@@ -60,34 +121,39 @@ impl Chat {
         cx.notify();
     }
 
-    pub(crate) fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.status.is_ready_to_send() {
-            return;
-        }
-        let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        self.clear_input(window, cx);
-        if !self.send_prompt(text.clone(), cx) {
-            self.restore_draft_text_in(text, window, cx);
+    fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    fn merged_draft(&self, text: String, cx: &App) -> String {
+        let current = self.input.read(cx).value().to_string();
+        if current.is_empty() {
+            text
+        } else {
+            format!("{text}\n\n{current}")
         }
     }
 
+    fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        cx.emit(ComposerEvent::Submit(text));
+    }
+
     fn render_config_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.config_options.is_empty() {
+        if self.props.config_options.is_empty() {
             return div().into_any_element();
         }
-        let enabled = self.status == ChatStatus::Idle;
+        let enabled = self.props.config_enabled;
         let muted = cx.theme().muted_foreground;
-        let chat = cx.entity();
+        let composer = cx.entity();
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .children(self.config_options.iter().map(|option| {
-                let chat = chat.clone();
+            .children(self.props.config_options.iter().map(|option| {
+                let composer = composer.clone();
                 let (current, choices) = config_choices(option);
                 let current = choices
                     .iter()
@@ -104,15 +170,18 @@ impl Chat {
                     .disabled(!enabled)
                     .dropdown_menu(move |mut menu, _, _| {
                         for (value, label) in &choices {
-                            let chat = chat.clone();
+                            let composer = composer.clone();
                             let config_id = config_id.clone();
                             let value = value.clone();
                             menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
                                 move |_, _, cx| {
                                     let config_id = config_id.clone();
                                     let value = value.clone();
-                                    chat.update(cx, |chat, cx| {
-                                        chat.set_config_choice(config_id, value, cx)
+                                    composer.update(cx, |_, cx| {
+                                        cx.emit(ComposerEvent::ConfigSelected {
+                                            id: config_id,
+                                            value,
+                                        });
                                     });
                                 },
                             ));
@@ -122,36 +191,34 @@ impl Chat {
             }))
             .into_any_element()
     }
+}
 
-    pub(super) fn render_composer(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+impl Render for Composer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(draft) = self.pending_draft.take() {
+            self.input
+                .update(cx, |input, cx| input.set_value(&draft, window, cx));
+        }
+
         let muted = cx.theme().muted_foreground;
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        let notice = self
-            .error()
-            .map(|error| SharedString::from(error.message().to_owned()));
-        let status = if self.status.is_turn_active() && notice.is_none() {
-            self.status_text()
-        } else {
-            None
-        };
-        let action = if self.status.is_turn_active() {
+        let action = if self.props.turn_active {
             Button::new("submit")
                 .icon(IconName::Square)
                 .accessibility_label("Stop generating")
                 .tooltip("Stop")
-                .disabled(self.status == ChatStatus::Cancelling)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_turn(cx)))
+                .disabled(self.props.cancelling)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Stop)))
         } else {
             Button::new("submit")
                 .icon(IconName::ArrowUp)
                 .accessibility_label("Send message")
                 .tooltip("Send")
-                .disabled(!self.status.is_ready_to_send())
-                .on_click(cx.listener(|this, _, window, cx| this.submit_input(window, cx)))
+                .disabled(!self.props.can_send)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.input.read(cx).value().to_string();
+                    cx.emit(ComposerEvent::Submit(text));
+                }))
         };
         let composer = surface(cx)
             .border_color(if focused {
@@ -173,6 +240,7 @@ impl Chat {
                     )
                     .child(action),
             );
+
         div()
             .w_full()
             .px_4()
@@ -183,13 +251,21 @@ impl Chat {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(CONTENT_WIDTH))
+                    .max_w(content_width(cx))
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(notice.map(|notice| Alert::error("chat-error", notice)))
                     .children(
-                        status.map(|status| div().text_sm().text_color(muted).child(status)),
+                        self.props
+                            .error
+                            .clone()
+                            .map(|notice| Alert::error("chat-error", notice)),
+                    )
+                    .children(
+                        self.props
+                            .status_text
+                            .clone()
+                            .map(|status| div().text_sm().text_color(muted).child(status)),
                     )
                     .child(composer),
             )

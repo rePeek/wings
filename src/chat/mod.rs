@@ -1,5 +1,4 @@
-mod card;
-mod composer;
+mod component;
 mod permission;
 pub(crate) mod session;
 pub(crate) mod transcript;
@@ -9,7 +8,7 @@ pub use crate::permission::PermissionId;
 pub use session::{AgentError, ChatStatus};
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 
-use self::card::{Card, CardIndex};
+use self::component::{Composer, ComposerEvent, ComposerProps, Conversation};
 use self::permission::ActivePermission;
 use crate::acp::{Acp, Connection};
 use crate::chat::session::{
@@ -22,13 +21,8 @@ use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
     McpServer, PermissionOptionId, SessionConfigOption, SessionId,
 };
-use gpui_kit::component::{
-    input::{InputEvent, TextareaState},
-    message_scroller::MessageScrollerState,
-};
 use gpui_kit::*;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 struct RunningSession {
     connection: Connection,
@@ -55,13 +49,10 @@ pub(crate) struct Chat {
     setup_generation: u64,
     history_incomplete: bool,
 
-    input: Entity<TextareaState>,
-    cards: Rc<Vec<Entity<Card>>>,
-    card_index: CardIndex,
-    scroll: Entity<MessageScrollerState>,
+    conversation: Entity<Conversation>,
+    composer: Entity<Composer>,
+    _composer: Subscription,
     window: AnyWindowHandle,
-    pending_draft: Option<String>,
-    _input: Subscription,
 }
 
 impl Chat {
@@ -71,21 +62,19 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Ask anything…")
-                .submit_on_enter(true)
-                .auto_grow(1, 8)
-        });
-        input.read(cx).focus_handle(cx).focus(window, cx);
-        let input_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            match event {
-                InputEvent::PressEnter { shift: false, .. } => this.submit_input(window, cx),
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
-                _ => {}
-            }
-        });
-        let scroll = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let conversation = cx.new(Conversation::new);
+        let composer = cx.new(|cx| Composer::new(window, cx));
+        let composer_subscription = cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event, window, cx| match event {
+                ComposerEvent::Submit(text) => this.submit_prompt(text.clone(), window, cx),
+                ComposerEvent::Stop => this.cancel_turn(cx),
+                ComposerEvent::ConfigSelected { id, value } => {
+                    this.set_config_choice(id.clone(), value.clone(), cx)
+                }
+            },
+        );
         Self {
             acp,
             session_id: None,
@@ -102,13 +91,91 @@ impl Chat {
             task_generation: 0,
             setup_generation: 0,
             history_incomplete: false,
-            input,
-            cards: Rc::new(Vec::new()),
-            card_index: CardIndex::default(),
-            scroll,
+            conversation,
+            composer,
+            _composer: composer_subscription,
             window: window.window_handle(),
-            pending_draft: None,
-            _input: input_subscription,
+        }
+    }
+
+    fn status_text(&self) -> Option<&'static str> {
+        match self.status {
+            ChatStatus::Loading if self.session_id.is_none() => Some("Starting session…"),
+            ChatStatus::Loading => Some("Restoring session…"),
+            ChatStatus::Executing => Some("Generating…"),
+            ChatStatus::Cancelling => Some("Stopping…"),
+            ChatStatus::Disconnected => Some("Disconnected · send a message to reconnect"),
+            ChatStatus::Configuring | ChatStatus::Idle => None,
+        }
+    }
+
+    fn notify(&mut self, cx: &mut Context<Self>) {
+        self.sync_views(cx);
+        cx.notify();
+    }
+
+    fn sync_views(&mut self, cx: &mut Context<Self>) {
+        let empty_text = self.status_text().map(SharedString::from);
+        let error = self
+            .error()
+            .map(|error| SharedString::from(error.message().to_owned()));
+        let status_text = if self.status.is_turn_active() && error.is_none() {
+            self.status_text().map(SharedString::from)
+        } else {
+            None
+        };
+        let props = ComposerProps {
+            config_options: self.config_options.clone(),
+            config_enabled: self.status == ChatStatus::Idle,
+            turn_active: self.status.is_turn_active(),
+            can_send: self.status.is_ready_to_send(),
+            cancelling: self.status == ChatStatus::Cancelling,
+            status_text,
+            error,
+        };
+        self.conversation.update(cx, |conversation, cx| {
+            conversation.set_empty_text(empty_text, cx)
+        });
+        self.composer
+            .update(cx, |composer, cx| composer.set_props(props, cx));
+    }
+
+    pub(crate) fn restore_draft_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.restore_draft_text(text, cx));
+        self.notify(cx);
+    }
+
+    pub(crate) fn reload_messages(&mut self, cx: &mut Context<Self>) {
+        let messages = self.transcript.shared();
+        self.conversation.update(cx, |conversation, cx| {
+            conversation.sync_messages(&messages, cx)
+        });
+        self.notify(cx);
+    }
+
+    pub(crate) fn apply_transcript_change(
+        &mut self,
+        change: TranscriptChange,
+        cx: &mut Context<Self>,
+    ) {
+        let messages = self.transcript.shared();
+        self.conversation.update(cx, |conversation, cx| {
+            conversation.apply_transcript_change(&messages, change, cx);
+        });
+        self.notify(cx);
+    }
+
+    fn submit_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.status.is_ready_to_send() || text.trim().is_empty() {
+            return;
+        }
+        self.composer
+            .update(cx, |composer, cx| composer.clear_input(window, cx));
+        if !self.send_prompt(text.clone(), cx) {
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_draft_in(text, window, cx)
+            });
         }
     }
 
@@ -125,7 +192,7 @@ impl Chat {
         } else {
             self.dispatch_pending_prompt(cx);
         }
-        cx.notify();
+        self.notify(cx);
         true
     }
 
@@ -184,7 +251,7 @@ impl Chat {
         self.apply_transcript_change(TranscriptChange::Reset, cx);
         self.status = ChatStatus::Idle;
         self.dispatch_pending_prompt(cx);
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(crate) fn new_session(&mut self, cx: &mut Context<Self>) {
@@ -201,7 +268,7 @@ impl Chat {
         self.error = None;
         self.history_incomplete = false;
         self.reload_messages(cx);
-        cx.notify();
+        self.notify(cx);
     }
 
     fn apply_session_event(&mut self, item: DispatchItem, cx: &mut Context<Self>) {
@@ -220,7 +287,7 @@ impl Chat {
         let resolved = self.permission_queue.resolve(id, selection);
         if resolved {
             self.sync_permission_later(cx);
-            cx.notify();
+            self.notify(cx);
         }
         resolved
     }
@@ -304,7 +371,7 @@ impl Chat {
         self.permission_queue.request(permission);
         if self.permission_queue.view().map(|view| view.id) != before {
             self.sync_permission_later(cx);
-            cx.notify();
+            self.notify(cx);
         }
     }
 
@@ -355,6 +422,6 @@ impl Chat {
 
 impl Focusable for Chat {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.read(cx).focus_handle(cx)
+        self.composer.read(cx).focus_handle(cx)
     }
 }

@@ -1,6 +1,6 @@
-use super::view::{CONTENT_WIDTH, surface};
-use crate::chat::{Message, MessageContent, Role};
+use super::{content_width, surface};
 use crate::chat::transcript::MessageId;
+use crate::chat::{Message, MessageContent, Role};
 use agent_client_protocol::v1::schema::{ContentBlock as Content, ToolCall, ToolCallStatus};
 use gpui_kit::{
     component::{
@@ -14,73 +14,12 @@ use gpui_kit::{
     *,
 };
 use std::collections::HashSet;
-use std::ops::Range;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct CardIndex {
-    starts: Vec<usize>,
-    len: usize,
-}
-
-impl CardIndex {
-    pub(super) fn from_messages(messages: &[Arc<Message>]) -> Self {
-        Self::from_roles(messages.iter().map(|message| message.role))
-    }
-
-    fn from_roles(roles: impl IntoIterator<Item = Role>) -> Self {
-        let mut starts = Vec::new();
-        let mut len = 0;
-        for role in roles {
-            if len == 0 || role == Role::User {
-                starts.push(len);
-            }
-            len += 1;
-        }
-        Self { starts, len }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.starts.len()
-    }
-
-    pub(super) fn message_len(&self) -> usize {
-        self.len
-    }
-
-    pub(super) fn starts(&self) -> &[usize] {
-        &self.starts
-    }
-
-    pub(super) fn start(&self, row: usize) -> usize {
-        self.starts[row]
-    }
-
-    pub(super) fn range(&self, row: usize) -> Range<usize> {
-        let start = self.starts[row];
-        let end = self.starts.get(row + 1).copied().unwrap_or(self.len);
-        start..end
-    }
-
-    pub(super) fn card_for(&self, message_index: usize) -> Option<usize> {
-        self.starts
-            .partition_point(|start| *start <= message_index)
-            .checked_sub(1)
-    }
-
-    pub(super) fn push(&mut self, start: usize, len: usize) {
-        self.starts.push(start);
-        self.len = len;
-    }
-
-    pub(super) fn set_len(&mut self, len: usize) {
-        self.len = len;
-    }
-}
-
-pub(super) struct Card {
+pub(crate) struct Card {
     messages: Vec<Arc<Message>>,
-    expanded: HashSet<(MessageId, usize)>,
+    collapsed: bool,
+    expanded_blocks: HashSet<(MessageId, usize)>,
     scroll: WeakEntity<MessageScrollerState>,
     row: usize,
 }
@@ -93,10 +32,15 @@ impl Card {
     ) -> Self {
         Self {
             messages,
-            expanded: HashSet::new(),
+            collapsed: false,
+            expanded_blocks: HashSet::new(),
             scroll,
             row,
         }
+    }
+
+    pub(super) fn first_message_id(&self) -> Option<MessageId> {
+        self.messages.first().map(|message| message.id)
     }
 
     pub(super) fn set_messages(&mut self, messages: Vec<Arc<Message>>, row: usize) -> bool {
@@ -108,20 +52,88 @@ impl Card {
         changed
     }
 
-    fn toggle(&mut self, key: (MessageId, usize), cx: &mut Context<Self>) {
-        if !self.expanded.insert(key) {
-            self.expanded.remove(&key);
+    pub(super) fn set_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.collapsed == collapsed {
+            return;
         }
+        self.collapsed = collapsed;
+        let row = self.row;
         self.scroll
             .update(cx, |scroll, cx| {
-                scroll.remeasure_items(self.row..self.row + 1, cx);
+                scroll.remeasure_items(row..row + 1, cx);
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn toggle(&mut self, key: (MessageId, usize), cx: &mut Context<Self>) {
+        if !self.expanded_blocks.insert(key) {
+            self.expanded_blocks.remove(&key);
+        }
+        let row = self.row;
+        self.scroll
+            .update(cx, |scroll, cx| {
+                scroll.remeasure_items(row..row + 1, cx);
             })
             .ok();
         cx.notify();
     }
 
     fn is_open(&self, key: (MessageId, usize)) -> bool {
-        self.expanded.contains(&key)
+        self.expanded_blocks.contains(&key)
+    }
+
+    fn preview_markdown(&self) -> SharedString {
+        for prose_only in [true, false] {
+            let mut parts = Vec::new();
+            for message in self.messages.iter().filter(|m| m.role != Role::User) {
+                for content in &message.content {
+                    if prose_only && is_foldable(content) {
+                        continue;
+                    }
+                    let text = markdown(content);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        parts.push(text.to_owned());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return SharedString::from(parts.join("\n\n"));
+            }
+        }
+        SharedString::default()
+    }
+
+    fn render_collapsed(&self, cx: &mut Context<Self>) -> AnyElement {
+        let id = self
+            .first_message_id()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        div()
+            .id(SharedString::from(format!("card-row-{id}")))
+            .w_full()
+            .px_4()
+            .py_1_5()
+            .flex()
+            .justify_center()
+            .child(
+                surface(cx)
+                    .id(SharedString::from(format!("card-{id}")))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(false, cx)))
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("card-preview-{id}")),
+                            self.preview_markdown(),
+                        )
+                        .selectable(false)
+                        .w_full()
+                        .min_w_0()
+                        .max_lines(3),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -163,15 +175,12 @@ impl Card {
                 Collapsible::new()
                     .open(open)
                     .child(
-                        Button::new(SharedString::from(format!(
-                            "{}-attachments",
-                            message.id
-                        )))
-                        .ghost()
-                        .text_color(cx.theme().muted_foreground)
-                        .label(format!("{arrow} Attachments · {count}"))
-                        .aria_expanded(open)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))),
+                        Button::new(SharedString::from(format!("{}-attachments", message.id)))
+                            .ghost()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(format!("{arrow} Attachments · {count}"))
+                            .aria_expanded(open)
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))),
                     )
                     .content(
                         div()
@@ -311,20 +320,26 @@ impl Card {
         SharedString::from(prose.join("\n\n"))
     }
 
-    fn render_footer(&self) -> Option<AnyElement> {
+    fn render_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = self.copy_text();
         if text.is_empty() {
             return None;
         }
         let id = self
-            .messages
-            .first()
-            .map(|message| message.id.to_string())
+            .first_message_id()
+            .map(|id| id.to_string())
             .unwrap_or_default();
         Some(
             div()
                 .flex()
-                .justify_end()
+                .justify_between()
+                .items_center()
+                .child(
+                    Button::new(SharedString::from(format!("card-collapse-{id}")))
+                        .ghost()
+                        .label("Collapse")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(true, cx))),
+                )
                 .child(
                     Clipboard::new(SharedString::from(format!("card-copy-{id}")))
                         .value(text)
@@ -410,14 +425,16 @@ fn pretty(value: &serde_json::Value) -> String {
 
 impl Render for Card {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.collapsed {
+            return self.render_collapsed(cx);
+        }
         let id = self
-            .messages
-            .first()
-            .map(|message| message.id.to_string())
+            .first_message_id()
+            .map(|id| id.to_string())
             .unwrap_or_default();
         let header = self.render_header(cx);
         let body = self.render_body(cx);
-        let footer = self.render_footer();
+        let footer = self.render_footer(cx);
         let divider = header.is_some() && body.is_some();
         div()
             .id(SharedString::from(format!("card-row-{id}")))
@@ -427,56 +444,15 @@ impl Render for Card {
             .flex()
             .justify_center()
             .child(
-                div().w_full().max_w(px(CONTENT_WIDTH)).child(
+                div().w_full().max_w(content_width(cx)).child(
                     surface(cx)
                         .id(SharedString::from(format!("card-{id}")))
                         .children(header)
-                        .children(
-                            divider.then(|| div().w_full().h(px(1.)).bg(cx.theme().border)),
-                        )
+                        .children(divider.then(|| div().w_full().h(px(1.)).bg(cx.theme().border)))
                         .children(body)
                         .children(footer),
                 ),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::CardIndex;
-    use crate::chat::Role;
-
-    #[test]
-    fn groups_leading_assistant_messages_into_one_card() {
-        let index = CardIndex::from_roles([Role::Assistant, Role::Assistant]);
-        assert_eq!(index.starts, vec![0]);
-        assert_eq!(index.range(0), 0..2);
-        assert_eq!(index.card_for(0), Some(0));
-        assert_eq!(index.card_for(1), Some(0));
-    }
-
-    #[test]
-    fn each_user_message_starts_a_new_card() {
-        let index = CardIndex::from_roles([
-            Role::User,
-            Role::Assistant,
-            Role::Assistant,
-            Role::User,
-            Role::Assistant,
-        ]);
-        assert_eq!(index.starts, vec![0, 3]);
-        assert_eq!(index.range(0), 0..3);
-        assert_eq!(index.range(1), 3..5);
-        assert_eq!(index.card_for(2), Some(0));
-        assert_eq!(index.card_for(3), Some(1));
-        assert_eq!(index.card_for(4), Some(1));
-    }
-
-    #[test]
-    fn empty_transcript_has_no_cards() {
-        let index = CardIndex::from_roles([]);
-        assert!(index.starts.is_empty());
-        assert_eq!(index.len(), 0);
-        assert_eq!(index.card_for(0), None);
+            .into_any_element()
     }
 }
