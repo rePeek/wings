@@ -353,6 +353,15 @@ impl Chat {
         })
     }
 
+    fn should_resume(
+        can_load: bool,
+        can_resume: bool,
+        history_incomplete: bool,
+        prefer_load: bool,
+    ) -> bool {
+        can_resume && (!can_load || (!prefer_load && !history_incomplete))
+    }
+
     pub(super) async fn restore_session(
         acp: &Acp,
         session: acp::SessionId,
@@ -369,7 +378,7 @@ impl Chat {
                 "The agent does not support loading this session.",
             ));
         }
-        let resume = can_resume && !prefer_load && (!history_incomplete || !can_load);
+        let resume = Self::should_resume(can_load, can_resume, history_incomplete, prefer_load);
         let (mut active, config_options) = if resume {
             let setup = connection
                 .to()
@@ -678,4 +687,23 @@ pub(crate) async fn dispatch_item(
         .await
         .otherwise_ignore()?;
     Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Chat;
+
+    #[test]
+    fn opening_workspace_prefers_load_for_complete_history() {
+        assert!(!Chat::should_resume(true, true, false, true));
+        assert!(Chat::should_resume(false, true, false, true));
+    }
+
+    #[test]
+    fn reconnect_resumes_unless_history_is_incomplete_and_load_is_available() {
+        assert!(Chat::should_resume(true, true, false, false));
+        assert!(!Chat::should_resume(true, true, true, false));
+        assert!(Chat::should_resume(false, true, true, false));
+        assert!(!Chat::should_resume(true, false, false, false));
+    }
 }
