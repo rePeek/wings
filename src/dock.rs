@@ -6,7 +6,11 @@ use gpui_kit::{
     *,
 };
 
-pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Entity<DockArea> {
+pub(crate) fn new(
+    chat: Entity<Chat>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Entity<DockArea>, Entity<Sidebar>) {
     let sidebar = cx.new(|cx| Sidebar::new(chat.clone(), cx));
     let content = cx.new(|cx| ContentPanel::new(chat, cx));
     let (dock, skin) = DockSkin::dock_area("wings", Some(1), window, cx);
@@ -15,7 +19,7 @@ pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Enti
     skin.set_toggle_button_visible(false, cx);
     skin.set_split_divider_line_visible(false, cx);
 
-    let left = DockLayout::tabs().panel_view(panel_handle(sidebar), cx);
+    let left = DockLayout::tabs().panel_view(panel_handle(sidebar.clone()), cx);
     let center = DockLayout::tabs().panel_view(panel_handle(content), cx);
 
     dock.update(cx, |dock, cx| {
@@ -26,5 +30,5 @@ pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Enti
         dock.set_locked(true, window, cx);
     });
 
-    dock
+    (dock, sidebar)
 }

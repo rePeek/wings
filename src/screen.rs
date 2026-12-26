@@ -1,5 +1,6 @@
 use crate::chat::Chat;
-use crate::keys::{APP_CONTEXT, FocusChat, NewSession, ToggleSidebar};
+use crate::keys::{APP_CONTEXT, FocusChat, NewWorkspace, ToggleSidebar};
+use crate::sidebar::Sidebar;
 use crate::{dock, titlebar};
 use gpui_kit::{
     component::{
@@ -11,6 +12,7 @@ use gpui_kit::{
 
 pub(crate) struct Screen {
     dock: Entity<DockArea>,
+    sidebar: Entity<Sidebar>,
     chat: Entity<Chat>,
     _quit: Subscription,
 }
@@ -22,10 +24,11 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let dock = dock::new(chat.clone(), window, cx);
+        let (dock, sidebar) = dock::new(chat.clone(), window, cx);
 
         Self {
             dock,
+            sidebar,
             chat,
             _quit: quit,
         }
@@ -45,9 +48,9 @@ impl Screen {
         self.chat.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    fn new_session(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat.update(cx, Chat::new_session);
-        self.chat.read(cx).focus_handle(cx).focus(window, cx);
+    fn new_workspace(&mut self, _: &NewWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.open_create_dialog(window, cx));
     }
 }
 
@@ -62,7 +65,7 @@ impl Render for Screen {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::focus_chat))
-            .on_action(cx.listener(Self::new_session))
+            .on_action(cx.listener(Self::new_workspace))
             .child(titlebar::render(self.is_sidebar_visible(cx)))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
     }

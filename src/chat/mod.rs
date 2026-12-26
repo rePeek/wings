@@ -332,15 +332,6 @@ impl Chat {
         true
     }
 
-    pub(crate) fn new_session(&mut self, cx: &mut Context<Self>) {
-        if self.status.is_turn_active() {
-            return;
-        }
-        self.reset_session(cx);
-        self.reload_messages(cx);
-        self.notify(cx);
-    }
-
     fn apply_session_event(&mut self, item: DispatchItem, cx: &mut Context<Self>) {
         match item {
             DispatchItem::Update(update) => self.apply_update(update, cx),

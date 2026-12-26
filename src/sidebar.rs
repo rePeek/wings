@@ -208,7 +208,7 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name"));
         let sidebar = cx.entity();
         let initial_focus = Cell::new(true);
