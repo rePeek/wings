@@ -282,7 +282,12 @@ impl Card {
 
     fn copy_text(&self) -> SharedString {
         let mut prose = Vec::new();
-        for message in &self.messages {
+        let replies: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|message| message.role != Role::User)
+            .collect();
+        for message in &replies {
             for content in &message.content {
                 match content {
                     MessageContent::Text(text) => prose.push(text.clone()),
@@ -297,7 +302,7 @@ impl Card {
         }
         prose.retain(|part| !part.trim().is_empty());
         if prose.is_empty() {
-            for message in &self.messages {
+            for message in &replies {
                 for content in &message.content {
                     let text = markdown(content);
                     if !text.trim().is_empty() {
