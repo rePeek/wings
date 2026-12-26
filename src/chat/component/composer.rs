@@ -1,10 +1,11 @@
 use super::{content_width, surface};
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions,
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, IconName,
+        ActiveTheme, Disableable, IconName, Sizable,
         alert::Alert,
         button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
@@ -140,56 +141,176 @@ impl Composer {
         cx.emit(ComposerEvent::Submit(text));
     }
 
-    fn render_config_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.props.config_options.is_empty() {
-            return div().into_any_element();
-        }
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let controls: Vec<AnyElement> = self
+            .props
+            .config_options
+            .iter()
+            .filter(|option| is_toolbar_option(option))
+            .map(|option| self.render_config_option(option, cx))
+            .collect();
+        let config_menu = self.render_config_menu(cx);
+        let action = self.render_action(cx);
+
+        div()
+            .w_full()
+            .h_7()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .children(controls)
+                    .children(config_menu),
+            )
+            .child(action)
+            .into_any_element()
+    }
+
+    fn render_config_option(
+        &self,
+        option: &SessionConfigOption,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let enabled = self.props.config_enabled;
         let muted = cx.theme().muted_foreground;
         let composer = cx.entity();
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .children(self.props.config_options.iter().map(|option| {
-                let composer = composer.clone();
-                let (current, choices) = config_choices(option);
-                let current = choices
-                    .iter()
-                    .find(|(value, _)| *value == current)
-                    .map(|(_, label)| label.clone())
-                    .unwrap_or_else(|| config_value_label(&current));
-                let config_id = option.id.clone();
-                let button_id = SharedString::from(format!("config-{}", option.id));
-                Button::new(button_id)
-                    .ghost()
-                    .icon(IconName::ChevronDown)
-                    .label(format!("{} · {current}", option.name))
-                    .text_color(muted)
-                    .disabled(!enabled)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (value, label) in &choices {
-                            let composer = composer.clone();
+        let (current, choices) = config_choices(option);
+        let current_label = choices
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| config_value_label(&current));
+        let config_id = option.id.clone();
+        let button_id = SharedString::from(format!("config-{}", option.id));
+        let tooltip = option.name.clone();
+
+        Button::new(button_id)
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .label(current_label)
+            .tooltip(tooltip)
+            .text_color(muted)
+            .min_w_0()
+            .flex_shrink_1()
+            .disabled(!enabled)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (value, label) in &choices {
+                    let checked = *value == current;
+                    let composer = composer.clone();
+                    let config_id = config_id.clone();
+                    let value = value.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(
+                        move |_, _, cx| {
                             let config_id = config_id.clone();
                             let value = value.clone();
-                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, _, cx| {
-                                    let config_id = config_id.clone();
-                                    let value = value.clone();
-                                    composer.update(cx, |_, cx| {
-                                        cx.emit(ComposerEvent::ConfigSelected {
-                                            id: config_id,
-                                            value,
-                                        });
-                                    });
-                                },
-                            ));
-                        }
-                        menu
-                    })
-            }))
+                            composer.update(cx, |_, cx| {
+                                cx.emit(ComposerEvent::ConfigSelected {
+                                    id: config_id,
+                                    value,
+                                });
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
             .into_any_element()
+    }
+
+    fn render_config_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let options: Vec<SessionConfigOption> = self
+            .props
+            .config_options
+            .iter()
+            .filter(|option| !is_toolbar_option(option))
+            .cloned()
+            .collect();
+        if options.is_empty() {
+            return None;
+        }
+
+        let enabled = self.props.config_enabled;
+        let composer = cx.entity();
+        let button = Button::new("config-menu")
+            .ghost()
+            .small()
+            .icon(IconName::Settings)
+            .accessibility_label("Configuration")
+            .tooltip("Configuration")
+            .flex_shrink_0()
+            .disabled(!enabled)
+            .dropdown_menu(move |mut menu, window, cx| {
+                for option in &options {
+                    let config_id = option.id.clone();
+                    let (current, choices) = config_choices(option);
+                    let composer = composer.clone();
+                    menu =
+                        menu.submenu(option.name.clone(), window, cx, move |mut submenu, _, _| {
+                            for (value, label) in &choices {
+                                let checked = *value == current;
+                                let composer = composer.clone();
+                                let config_id = config_id.clone();
+                                let value = value.clone();
+                                submenu = submenu.item(
+                                    PopupMenuItem::new(label.clone()).checked(checked).on_click(
+                                        move |_, _, cx| {
+                                            let config_id = config_id.clone();
+                                            let value = value.clone();
+                                            composer.update(cx, |_, cx| {
+                                                cx.emit(ComposerEvent::ConfigSelected {
+                                                    id: config_id,
+                                                    value,
+                                                });
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            submenu
+                        });
+                }
+                menu
+            })
+            .into_any_element();
+
+        Some(button)
+    }
+
+    fn render_action(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.props.turn_active {
+            Button::new("submit")
+                .primary()
+                .small()
+                .size_7()
+                .icon(IconName::Square)
+                .accessibility_label("Stop generating")
+                .tooltip("Stop")
+                .disabled(self.props.cancelling)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Stop)))
+                .into_any_element()
+        } else {
+            Button::new("submit")
+                .primary()
+                .small()
+                .size_7()
+                .icon(IconName::ArrowUp)
+                .accessibility_label("Send message")
+                .tooltip("Send")
+                .disabled(!self.props.can_send)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.input.read(cx).value().to_string();
+                    cx.emit(ComposerEvent::Submit(text));
+                }))
+                .into_any_element()
+        }
     }
 }
 
@@ -202,44 +323,16 @@ impl Render for Composer {
 
         let muted = cx.theme().muted_foreground;
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        let action = if self.props.turn_active {
-            Button::new("submit")
-                .icon(IconName::Square)
-                .accessibility_label("Stop generating")
-                .tooltip("Stop")
-                .disabled(self.props.cancelling)
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Stop)))
-        } else {
-            Button::new("submit")
-                .icon(IconName::ArrowUp)
-                .accessibility_label("Send message")
-                .tooltip("Send")
-                .disabled(!self.props.can_send)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let text = this.input.read(cx).value().to_string();
-                    cx.emit(ComposerEvent::Submit(text));
-                }))
-        };
+        let toolbar = self.render_toolbar(cx);
         let composer = surface(cx)
+            .p_3()
             .border_color(if focused {
                 cx.theme().ring
             } else {
                 cx.theme().border
             })
             .child(Textarea::new(&self.input).appearance(false).w_full())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.render_config_options(cx)),
-                    )
-                    .child(action),
-            );
+            .child(toolbar);
 
         div()
             .w_full()
@@ -271,6 +364,13 @@ impl Render for Composer {
             )
             .into_any_element()
     }
+}
+
+fn is_toolbar_option(option: &SessionConfigOption) -> bool {
+    matches!(
+        option.category.as_ref(),
+        Some(SessionConfigOptionCategory::Model | SessionConfigOptionCategory::ThoughtLevel)
+    )
 }
 
 fn config_choices(

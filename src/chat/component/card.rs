@@ -114,7 +114,7 @@ impl Card {
             .id(SharedString::from(format!("card-row-{id}")))
             .w_full()
             .px_4()
-            .py_1_5()
+            .py_1p5()
             .flex()
             .justify_center()
             .child(
@@ -440,7 +440,7 @@ impl Render for Card {
             .id(SharedString::from(format!("card-row-{id}")))
             .w_full()
             .px_4()
-            .py_1_5()
+            .py_1p5()
             .flex()
             .justify_center()
             .child(
