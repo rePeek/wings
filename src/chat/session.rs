@@ -359,6 +359,7 @@ impl Chat {
         working_dir: std::path::PathBuf,
         mcp_servers: Vec<acp::McpServer>,
         history_incomplete: bool,
+        prefer_load: bool,
     ) -> Result<SessionSetup, AgentError> {
         let connection = acp.connection().await.map_err(AgentError::new)?;
         let can_load = connection.supports_load();
@@ -368,7 +369,7 @@ impl Chat {
                 "The agent does not support loading this session.",
             ));
         }
-        let resume = can_resume && (!history_incomplete || !can_load);
+        let resume = can_resume && !prefer_load && (!history_incomplete || !can_load);
         let (mut active, config_options) = if resume {
             let setup = connection
                 .to()

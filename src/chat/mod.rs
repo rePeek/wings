@@ -190,7 +190,7 @@ impl Chat {
         self.start_turn(content);
 
         if self.session_id.is_none() || self.status == ChatStatus::Disconnected {
-            self.start_session_setup(cx);
+            self.start_session_setup(false, cx);
         } else {
             self.dispatch_pending_prompt(cx);
         }
@@ -232,6 +232,33 @@ impl Chat {
             replay,
         } = setup;
         let session_id = session.session_id().clone();
+        if kind == SessionKind::New {
+            let save_error = match self.workspace.as_mut() {
+                Some(workspace) => workspace
+                    .set_session_id(session_id.clone())
+                    .err()
+                    .map(|error| error.to_string()),
+                None => Some("No workspace is selected.".to_owned()),
+            };
+            if let Some(message) = save_error {
+                if connection.supports_close() {
+                    connection
+                        .to()
+                        .send_request(agent_client_protocol::v1::schema::CloseSessionRequest::new(
+                            session_id,
+                        ))
+                        .detach();
+                }
+                drop(session);
+                self.status = ChatStatus::Idle;
+                self.restore_unsent_prompt(
+                    AgentError::new(format!("Could not save workspace session: {message}")),
+                    cx,
+                );
+                self.notify(cx);
+                return;
+            }
+        }
         self.stop_session_task(Some(&session_id), cx);
         self.setup_generation = self.setup_generation.wrapping_add(1);
         self.session_id = Some(session_id);
@@ -282,8 +309,12 @@ impl Chat {
             return true;
         }
         self.reset_session(cx);
+        self.session_id = workspace.session_id().cloned();
         self.workspace = Some(workspace);
         self.reload_messages(cx);
+        if self.session_id.is_some() {
+            self.start_session_setup(true, cx);
+        }
         self.notify(cx);
         true
     }
@@ -337,10 +368,7 @@ impl Chat {
         self.on_disconnected(Some(AgentError::new("The agent is not connected.")), cx);
     }
 
-    fn start_session_setup(&mut self, cx: &mut Context<Self>) {
-        self.status = ChatStatus::Loading;
-        let session_id = self.session_id.clone();
-        let acp = self.acp.clone();
+    fn start_session_setup(&mut self, prefer_load: bool, cx: &mut Context<Self>) {
         let Some(working_dir) = self
             .workspace
             .as_ref()
@@ -348,6 +376,9 @@ impl Chat {
         else {
             return;
         };
+        self.status = ChatStatus::Loading;
+        let session_id = self.session_id.clone();
+        let acp = self.acp.clone();
         let mcp_servers = self.mcp_servers.clone();
         let history_incomplete = self.history_incomplete;
         let generation = self.setup_generation;
@@ -356,8 +387,15 @@ impl Chat {
             let setup = match session_id {
                 None => Chat::create_session(&acp, working_dir, mcp_servers).await,
                 Some(id) => {
-                    Chat::restore_session(&acp, id, working_dir, mcp_servers, history_incomplete)
-                        .await
+                    Chat::restore_session(
+                        &acp,
+                        id,
+                        working_dir,
+                        mcp_servers,
+                        history_incomplete,
+                        prefer_load,
+                    )
+                    .await
                 }
             };
             if let Some(chat) = chat.upgrade() {
