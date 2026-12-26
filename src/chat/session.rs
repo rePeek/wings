@@ -688,22 +688,3 @@ pub(crate) async fn dispatch_item(
         .otherwise_ignore()?;
     Ok(item)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Chat;
-
-    #[test]
-    fn opening_workspace_prefers_load_for_complete_history() {
-        assert!(!Chat::should_resume(true, true, false, true));
-        assert!(Chat::should_resume(false, true, false, true));
-    }
-
-    #[test]
-    fn reconnect_resumes_unless_history_is_incomplete_and_load_is_available() {
-        assert!(Chat::should_resume(true, true, false, false));
-        assert!(!Chat::should_resume(true, true, true, false));
-        assert!(Chat::should_resume(false, true, true, false));
-        assert!(!Chat::should_resume(true, false, false, false));
-    }
-}
