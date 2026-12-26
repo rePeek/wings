@@ -86,6 +86,24 @@ impl Composer {
         self.input.read(cx).focus_handle(cx)
     }
 
+    pub(crate) fn draft_text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    pub(crate) fn clear_draft(&mut self, cx: &mut Context<Self>) {
+        let input = self.input.clone();
+        let window = self.window;
+        if window
+            .update(cx, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            })
+            .is_err()
+        {
+            self.pending_draft = Some(String::new());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_props(&mut self, props: ComposerProps, cx: &mut Context<Self>) {
         self.props = props;
         cx.notify();

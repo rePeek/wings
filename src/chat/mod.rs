@@ -97,6 +97,20 @@ impl Chat {
         self.workspace.as_ref()
     }
 
+    pub(crate) fn can_switch_workspace(&self) -> bool {
+        !self.status.is_turn_active()
+            && !matches!(self.status, ChatStatus::Loading | ChatStatus::Configuring)
+    }
+
+    pub(crate) fn has_draft(&self, cx: &App) -> bool {
+        !self.composer.read(cx).draft_text(cx).trim().is_empty()
+    }
+
+    pub(crate) fn discard_draft(&mut self, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.clear_draft(cx));
+    }
+
     fn status_text(&self) -> Option<&'static str> {
         if self.workspace.is_none() {
             return Some("Select or create a workspace to start.");
@@ -296,9 +310,7 @@ impl Chat {
     }
 
     pub(crate) fn open_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) -> bool {
-        if self.status.is_turn_active()
-            || matches!(self.status, ChatStatus::Loading | ChatStatus::Configuring)
-        {
+        if !self.can_switch_workspace() {
             return false;
         }
         if self
@@ -308,6 +320,7 @@ impl Chat {
         {
             return true;
         }
+        self.discard_draft(cx);
         self.reset_session(cx);
         self.session_id = workspace.session_id().cloned();
         self.workspace = Some(workspace);

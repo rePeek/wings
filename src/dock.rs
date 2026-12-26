@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 
 pub(crate) fn new(chat: Entity<Chat>, window: &mut Window, cx: &mut App) -> Entity<DockArea> {
-    let sidebar = cx.new(Sidebar::new);
+    let sidebar = cx.new(|cx| Sidebar::new(chat.clone(), cx));
     let content = cx.new(|cx| ContentPanel::new(chat, cx));
     let (dock, skin) = DockSkin::dock_area("wings", Some(1), window, cx);
 

@@ -1,25 +1,53 @@
-use crate::keys::NewSession;
+use crate::chat::Chat;
+use crate::workspace::Workspace;
 use gpui_kit::{
     component::{
-        ActiveTheme, IconName, Sizable,
+        ActiveTheme, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
+        dialog::{DialogAction, DialogClose, DialogFooter},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
+        input::{Input, InputState},
+        notification::Notification,
     },
+    prelude::FluentBuilder,
     *,
 };
+use std::cell::Cell;
 
 pub(crate) struct Sidebar {
     focus: FocusHandle,
+    chat: Entity<Chat>,
+    workspaces: Vec<Workspace>,
+    error: Option<SharedString>,
 }
 
 impl Sidebar {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(chat: Entity<Chat>, cx: &mut Context<Self>) -> Self {
+        let (workspaces, error) = match Workspace::list() {
+            Ok(workspaces) => (workspaces, None),
+            Err(error) => (Vec::new(), Some(SharedString::from(error.to_string()))),
+        };
         Self {
             focus: cx.focus_handle(),
+            chat,
+            workspaces,
+            error,
         }
     }
 
+    fn refresh_workspaces(&mut self, cx: &mut Context<Self>) {
+        match Workspace::list() {
+            Ok(workspaces) => {
+                self.workspaces = workspaces;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(SharedString::from(error.to_string())),
+        }
+        cx.notify();
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = cx.entity();
         div()
             .flex()
             .flex_col()
@@ -28,16 +56,218 @@ impl Sidebar {
             .border_b_1()
             .border_color(cx.theme().tokens.sidebar_border)
             .child(
-                Button::new("sidebar-new-session")
+                Button::new("sidebar-new-workspace")
                     .ghost()
                     .small()
                     .w_full()
                     .icon(IconName::Plus)
-                    .label("New session")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(NewSession), cx);
+                    .label("New workspace")
+                    .on_click(move |_, window, cx| {
+                        sidebar.update(cx, |sidebar, cx| sidebar.open_create_dialog(window, cx));
                     }),
             )
+    }
+
+    fn render_workspaces(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_path = self
+            .chat
+            .read(cx)
+            .workspace()
+            .map(|workspace| workspace.path().to_path_buf());
+        let hover_bg = cx.theme().sidebar_primary;
+        let active_bg = cx.theme().sidebar_accent;
+        let active_fg = cx.theme().sidebar_accent_foreground;
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+
+        let rows = self.workspaces.iter().map(|workspace| {
+            let active = active_path
+                .as_deref()
+                .is_some_and(|path| path == workspace.path());
+            let name = workspace.name().to_owned();
+            let workspace = workspace.clone();
+            let sidebar = cx.entity();
+            div()
+                .id(SharedString::from(format!("workspace-{name}")))
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .text_sm()
+                .cursor_pointer()
+                .when(active, |this| this.bg(active_bg).text_color(active_fg))
+                .when(!active, |this| this.hover(|style| style.bg(hover_bg)))
+                .on_click(move |_, window, cx| {
+                    let workspace = workspace.clone();
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.request_switch(workspace, window, cx)
+                    });
+                })
+                .child(name)
+        });
+
+        div()
+            .id("sidebar-workspaces")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll()
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| div().text_sm().text_color(danger).child(error)),
+            )
+            .when(self.workspaces.is_empty() && self.error.is_none(), |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("No workspaces yet."),
+                )
+            })
+            .children(rows)
+    }
+
+    fn request_switch(
+        &mut self,
+        workspace: Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat.read(cx).can_switch_workspace() {
+            window.push_notification(
+                Notification::warning("Cannot switch workspace while the agent is busy."),
+                cx,
+            );
+            return;
+        }
+        if self
+            .chat
+            .read(cx)
+            .workspace()
+            .is_some_and(|current| current.path() == workspace.path())
+        {
+            return;
+        }
+        if self.chat.read(cx).has_draft(cx) {
+            self.confirm_switch(workspace, window, cx);
+            return;
+        }
+        self.switch_workspace(workspace, window, cx);
+    }
+
+    fn confirm_switch(
+        &mut self,
+        workspace: Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sidebar = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let sidebar = sidebar.clone();
+            let workspace = workspace.clone();
+            dialog
+                .title("Switch workspace?")
+                .child("Your current draft will be discarded.")
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().trigger(|button| button.label("Cancel")))
+                        .child(
+                            DialogAction::new()
+                                .child(Button::new("workspace-switch-confirm").label("Switch")),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let workspace = workspace.clone();
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.switch_workspace(workspace, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    fn switch_workspace(
+        &mut self,
+        workspace: Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self
+            .chat
+            .update(cx, |chat, cx| chat.open_workspace(workspace, cx));
+        if !opened {
+            window.push_notification(
+                Notification::warning("Cannot switch workspace while the agent is busy."),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name"));
+        let sidebar = cx.entity();
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            let sidebar = sidebar.clone();
+            let input_submit = input.clone();
+            dialog
+                .title("New workspace")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(Input::new(&input).id("workspace-name"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("~/.wings/workspace/"),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().trigger(|button| button.label("Cancel")))
+                        .child(
+                            DialogAction::new()
+                                .child(Button::new("workspace-create").label("Create")),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = input_submit.read(cx).value().to_string();
+                    match Workspace::create(&name) {
+                        Ok(workspace) => {
+                            let opened = sidebar.update(cx, |sidebar, cx| {
+                                sidebar.refresh_workspaces(cx);
+                                sidebar
+                                    .chat
+                                    .update(cx, |chat, cx| chat.open_workspace(workspace, cx))
+                            });
+                            if !opened {
+                                window.push_notification(
+                                    Notification::warning(
+                                        "Cannot switch workspace while the agent is busy.",
+                                    ),
+                                    cx,
+                                );
+                            }
+                            true
+                        }
+                        Err(error) => {
+                            window.push_notification(Notification::error(error.to_string()), cx);
+                            false
+                        }
+                    }
+                })
+        });
     }
 }
 
@@ -89,5 +319,6 @@ impl Render for Sidebar {
             .flex_col()
             .text_color(cx.theme().sidebar_foreground)
             .child(self.render_header(cx))
+            .child(self.render_workspaces(cx))
     }
 }

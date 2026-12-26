@@ -164,9 +164,7 @@ impl Workspace {
             )));
         }
         fs::create_dir(&path).map_err(|error| {
-            WorkspaceError::new(format!(
-                "Could not create workspace \"{name}\": {error}"
-            ))
+            WorkspaceError::new(format!("Could not create workspace \"{name}\": {error}"))
         })?;
 
         let workspace = Self {
@@ -203,12 +201,10 @@ fn validate_name(name: &str) -> Result<(), WorkspaceError> {
 }
 
 fn write_config(path: &Path, config: &WorkspaceConfig) -> Result<(), WorkspaceError> {
-    let contents = toml::to_string(config)
-        .map_err(|error| WorkspaceError::new(format!("Could not encode workspace config: {error}")))?;
-    let temp_path = path.with_file_name(format!(
-        "{CONFIG_FILE}.tmp.{}",
-        std::process::id()
-    ));
+    let contents = toml::to_string(config).map_err(|error| {
+        WorkspaceError::new(format!("Could not encode workspace config: {error}"))
+    })?;
+    let temp_path = path.with_file_name(format!("{CONFIG_FILE}.tmp.{}", std::process::id()));
 
     let write_result = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
