@@ -16,13 +16,13 @@ use crate::chat::session::{
 };
 use crate::chat::transcript::Transcript;
 use crate::permission::{PendingPermission, PermissionQueue};
+use crate::workspace::Workspace;
 use agent_client_protocol::Agent as AgentRole;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
     McpServer, PermissionOptionId, SessionConfigOption, SessionId,
 };
 use gpui_kit::*;
-use std::path::PathBuf;
 
 struct RunningSession {
     connection: Connection,
@@ -34,7 +34,7 @@ pub(crate) struct Chat {
     acp: Acp,
 
     session_id: Option<SessionId>,
-    working_dir: PathBuf,
+    workspace: Option<Workspace>,
     mcp_servers: Vec<McpServer>,
     config_options: Vec<SessionConfigOption>,
     status: ChatStatus,
@@ -56,12 +56,7 @@ pub(crate) struct Chat {
 }
 
 impl Chat {
-    pub(crate) fn new(
-        acp: Acp,
-        working_dir: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub(crate) fn new(acp: Acp, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let conversation = cx.new(Conversation::new);
         let composer = cx.new(|cx| Composer::new(window, cx));
         let composer_subscription = cx.subscribe_in(
@@ -78,7 +73,7 @@ impl Chat {
         Self {
             acp,
             session_id: None,
-            working_dir,
+            workspace: None,
             mcp_servers: Vec::new(),
             config_options: Vec::new(),
             status: ChatStatus::Idle,
@@ -98,7 +93,14 @@ impl Chat {
         }
     }
 
+    pub(crate) fn workspace(&self) -> Option<&Workspace> {
+        self.workspace.as_ref()
+    }
+
     fn status_text(&self) -> Option<&'static str> {
+        if self.workspace.is_none() {
+            return Some("Select or create a workspace to start.");
+        }
         match self.status {
             ChatStatus::Loading if self.session_id.is_none() => Some("Starting session…"),
             ChatStatus::Loading => Some("Restoring session…"),
@@ -128,7 +130,7 @@ impl Chat {
             config_options: self.config_options.clone(),
             config_enabled: self.status == ChatStatus::Idle,
             turn_active: self.status.is_turn_active(),
-            can_send: self.status.is_ready_to_send(),
+            can_send: self.status.is_ready_to_send() && self.workspace.is_some(),
             cancelling: self.status == ChatStatus::Cancelling,
             status_text,
             error,
@@ -167,7 +169,7 @@ impl Chat {
     }
 
     fn submit_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.status.is_ready_to_send() || text.trim().is_empty() {
+        if !self.status.is_ready_to_send() || self.workspace.is_none() || text.trim().is_empty() {
             return;
         }
         self.composer
@@ -180,7 +182,7 @@ impl Chat {
     }
 
     fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        if !self.status.is_ready_to_send() || text.trim().is_empty() {
+        if !self.status.is_ready_to_send() || self.workspace.is_none() || text.trim().is_empty() {
             return false;
         }
         self.error = None;
@@ -254,10 +256,7 @@ impl Chat {
         self.notify(cx);
     }
 
-    pub(crate) fn new_session(&mut self, cx: &mut Context<Self>) {
-        if self.status.is_turn_active() {
-            return;
-        }
+    fn reset_session(&mut self, cx: &mut Context<Self>) {
         self.stop_session_task(None, cx);
         self.setup_generation = self.setup_generation.wrapping_add(1);
         self.session_id = None;
@@ -267,6 +266,33 @@ impl Chat {
         self.active_turn = None;
         self.error = None;
         self.history_incomplete = false;
+    }
+
+    pub(crate) fn open_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) -> bool {
+        if self.status.is_turn_active()
+            || matches!(self.status, ChatStatus::Loading | ChatStatus::Configuring)
+        {
+            return false;
+        }
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|current| current.path() == workspace.path())
+        {
+            return true;
+        }
+        self.reset_session(cx);
+        self.workspace = Some(workspace);
+        self.reload_messages(cx);
+        self.notify(cx);
+        true
+    }
+
+    pub(crate) fn new_session(&mut self, cx: &mut Context<Self>) {
+        if self.status.is_turn_active() {
+            return;
+        }
+        self.reset_session(cx);
         self.reload_messages(cx);
         self.notify(cx);
     }
@@ -315,7 +341,13 @@ impl Chat {
         self.status = ChatStatus::Loading;
         let session_id = self.session_id.clone();
         let acp = self.acp.clone();
-        let working_dir = self.working_dir.clone();
+        let Some(working_dir) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.path().to_path_buf())
+        else {
+            return;
+        };
         let mcp_servers = self.mcp_servers.clone();
         let history_incomplete = self.history_incomplete;
         let generation = self.setup_generation;

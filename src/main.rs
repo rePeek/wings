@@ -26,7 +26,6 @@ fn main() {
             executor,
             std::env::var_os("GOOSE_PATH_ROOT").map(Into::into),
         );
-        let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let quit = cx.on_app_quit({
             let acp = acp.clone();
             move |_| {
@@ -43,7 +42,7 @@ fn main() {
             },
             cx,
             move |window, cx| {
-                let chat = cx.new(|cx| Chat::new(acp, working_dir, window, cx));
+                let chat = cx.new(|cx| Chat::new(acp, window, cx));
                 cx.new(|cx| Screen::new(chat, quit, window, cx))
             },
         )
