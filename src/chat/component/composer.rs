@@ -287,7 +287,7 @@ impl Composer {
     fn render_action(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.props.turn_active {
             Button::new("submit")
-                .primary()
+                .ghost()
                 .small()
                 .size_7()
                 .icon(IconName::Square)
@@ -298,7 +298,7 @@ impl Composer {
                 .into_any_element()
         } else {
             Button::new("submit")
-                .primary()
+                .ghost()
                 .small()
                 .size_7()
                 .icon(IconName::ArrowUp)
