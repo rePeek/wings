@@ -1,26 +1,33 @@
-use super::message::{self, MessageView};
-use crate::chat::{Chat, ChatStatus, Message, TranscriptChange};
+use super::card::{Card, CardIndex};
+use crate::chat::{Chat, ChatStatus, Message, Role, TranscriptChange};
 use crate::keys::DismissPermissionOrCancelTurn;
-use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
-};
 use gpui_kit::{
-    component::{
-        ActiveTheme, Disableable, IconName,
-        alert::Alert,
-        button::{Button, ButtonVariants},
-        input::Textarea,
-        menu::{DropdownMenu, PopupMenuItem},
-        message_scroller::MessageScroller,
-    },
+    component::{ActiveTheme, message_scroller::MessageScroller},
     *,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(super) const CONTENT_WIDTH: f32 = 880.;
+pub(super) const CONTENT_RADIUS: f32 = 4.;
+
+pub(super) fn surface(cx: &App) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .rounded(px(CONTENT_RADIUS))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().popover)
+        .p_4()
+        .gap_2()
+}
+
 impl Chat {
-    fn status_text(&self) -> Option<&'static str> {
+    pub(super) fn status_text(&self) -> Option<&'static str> {
         match self.status {
             ChatStatus::Loading if self.session_id.is_none() => Some("Starting session…"),
             ChatStatus::Loading => Some("Restoring session…"),
@@ -31,104 +38,53 @@ impl Chat {
         }
     }
 
-    fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(text, window, cx));
-    }
-
-    fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_input("", window, cx);
-    }
-
-    fn merged_draft(&self, text: String, cx: &App) -> String {
-        let current = self.input.read(cx).value().to_string();
-        if current.is_empty() {
-            text
-        } else {
-            format!("{text}\n\n{current}")
-        }
-    }
-
-    pub(crate) fn restore_draft_text(&mut self, text: String, cx: &mut Context<Self>) {
-        let restored = self.merged_draft(text, cx);
-        let input = self.input.clone();
-        let window = self.window;
-        if window
-            .update(cx, |_, window, cx| {
-                input.update(cx, |input, cx| input.set_value(&restored, window, cx));
-            })
-            .is_err()
-        {
-            self.pending_draft = Some(restored);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn restore_draft_text_in(
-        &mut self,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let restored = self.merged_draft(text, cx);
-        self.input
-            .update(cx, |input, cx| input.set_value(&restored, window, cx));
-        cx.notify();
-    }
-
-    pub(crate) fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.status.is_ready_to_send() {
-            return;
-        }
-        let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        self.clear_input(window, cx);
-        if !self.send_prompt(text.clone(), cx) {
-            self.restore_draft_text_in(text, window, cx);
-        }
-    }
-
     pub(crate) fn sync_messages(&mut self, messages: &[Arc<Message>], cx: &mut Context<Self>) {
-        let old: HashMap<_, _> = self
-            .views
+        let old_cards = self.cards.clone();
+        let old_index = self.card_index.clone();
+        let old_by_start: HashMap<usize, Entity<Card>> = old_index
+            .starts()
             .iter()
-            .map(|view| (view.read(cx).message.id, view.clone()))
+            .copied()
+            .zip(old_cards.iter().cloned())
             .collect();
-        let mut changed = Vec::new();
-        let next: Vec<_> = messages
-            .iter()
-            .enumerate()
-            .map(|(ix, message)| {
-                if let Some(view) = old.get(&message.id) {
-                    if view.read(cx).message.as_ref() != message.as_ref() {
-                        view.update(cx, |view, cx| {
-                            view.message = message.clone();
-                            cx.notify();
-                        });
-                        changed.push(ix);
+        let next_index = CardIndex::from_messages(messages);
+        let next_len = next_index.len();
+        let mut remeasure = Vec::new();
+        let mut next = Vec::with_capacity(next_len);
+        for row in 0..next_len {
+            let range = next_index.range(row);
+            let slice = messages[range].to_vec();
+            if let Some(card) = old_by_start.get(&next_index.start(row)).cloned() {
+                let changed = card.update(cx, |card, cx| {
+                    let changed = card.set_messages(slice, row);
+                    if changed {
+                        cx.notify();
                     }
-                    view.clone()
-                } else {
-                    let scroll = self.scroll.downgrade();
-                    cx.new(|_| MessageView::new(message.clone(), scroll, ix))
+                    changed
+                });
+                if changed {
+                    remeasure.push(row);
                 }
-            })
-            .collect();
+                next.push(card);
+            } else {
+                let scroll = self.scroll.downgrade();
+                next.push(cx.new(|_| Card::new(slice, scroll, row)));
+            }
+        }
         let prefix = next
             .iter()
-            .zip(self.views.iter())
+            .zip(old_cards.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        let old_len = self.views.len();
-        self.views = Rc::new(next);
+        let old_len = old_cards.len();
+        self.cards = Rc::new(next);
+        self.card_index = next_index;
         self.scroll.update(cx, |scroll, cx| {
-            if prefix != old_len || messages.len() != old_len {
-                scroll.splice(prefix..old_len, messages.len() - prefix, cx);
+            if prefix != old_len || next_len != old_len {
+                scroll.splice(prefix..old_len, next_len - prefix, cx);
             }
-            for ix in changed {
-                scroll.remeasure_items(ix..ix + 1, cx);
+            for row in remeasure {
+                scroll.remeasure_items(row..row + 1, cx);
             }
         });
         cx.notify();
@@ -144,42 +100,82 @@ impl Chat {
         change: TranscriptChange,
         cx: &mut Context<Self>,
     ) {
-        let index = match change {
+        let (index, appended) = match change {
             TranscriptChange::Reset => return self.reload_messages(cx),
-            TranscriptChange::Appended { index } | TranscriptChange::Updated { index } => index,
+            TranscriptChange::Appended { index } => (index, true),
+            TranscriptChange::Updated { index } => (index, false),
         };
         let messages = self.transcript.shared();
         let Some(message) = messages.get(index).cloned() else {
             return self.reload_messages(cx);
         };
-        if index < self.views.len() {
-            let view = self.views[index].clone();
-            if view.read(cx).message.as_ref() != message.as_ref() {
-                view.update(cx, |view, cx| {
-                    view.message = message;
-                    cx.notify();
-                });
-                self.scroll.update(cx, |scroll, cx| {
-                    scroll.remeasure_items(index..index + 1, cx)
-                });
-            }
-            return;
+        if appended && index == self.card_index.message_len() {
+            return self.append_card(&message, index, cx);
         }
-        if index > self.views.len() {
+        if index >= self.card_index.message_len() {
             return self.reload_messages(cx);
         }
-        let scroll = self.scroll.downgrade();
-        let appended = cx.new(|_| MessageView::new(message, scroll, index));
-        let mut views = self.views.as_ref().clone();
-        views.push(appended);
-        self.views = Rc::new(views);
-        self.scroll
-            .update(cx, |scroll, cx| scroll.splice(index..index, 1, cx));
+        let Some(row) = self.card_index.card_for(index) else {
+            return self.reload_messages(cx);
+        };
+        let range = self.card_index.range(row);
+        let slice = messages[range].to_vec();
+        let card = self.cards[row].clone();
+        let changed = card.update(cx, |card, cx| {
+            let changed = card.set_messages(slice, row);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        self.card_index.set_len(messages.len());
+        if changed {
+            self.scroll.update(cx, |scroll, cx| {
+                scroll.remeasure_items(row..row + 1, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn append_card(&mut self, message: &Arc<Message>, index: usize, cx: &mut Context<Self>) {
+        let messages = self.transcript.shared();
+        if message.role == Role::User || self.cards.is_empty() {
+            let start = if self.cards.is_empty() { 0 } else { index };
+            let slice = messages[start..].to_vec();
+            let row = self.cards.len();
+            let scroll = self.scroll.downgrade();
+            let card = cx.new(|_| Card::new(slice, scroll, row));
+            let mut cards = self.cards.as_ref().clone();
+            cards.push(card);
+            self.cards = Rc::new(cards);
+            self.card_index.push(start, messages.len());
+            self.scroll
+                .update(cx, |scroll, cx| scroll.splice(row..row, 1, cx));
+            cx.notify();
+            return;
+        }
+        let row = self.cards.len() - 1;
+        let start = self.card_index.start(row);
+        let slice = messages[start..].to_vec();
+        let card = self.cards[row].clone();
+        let changed = card.update(cx, |card, cx| {
+            let changed = card.set_messages(slice, row);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        self.card_index.set_len(messages.len());
+        if changed {
+            self.scroll.update(cx, |scroll, cx| {
+                scroll.remeasure_items(row..row + 1, cx);
+            });
+        }
         cx.notify();
     }
 
     fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.views.is_empty() {
+        if self.cards.is_empty() {
             return div()
                 .size_full()
                 .flex()
@@ -191,158 +187,12 @@ impl Chat {
                 .children(self.status_text())
                 .into_any_element();
         }
-        let messages = self.views.clone();
+        let cards = self.cards.clone();
         MessageScroller::new("transcript", self.scroll.clone(), move |ix, _, _| {
-            messages[ix].clone()
+            cards[ix].clone()
         })
         .size_full()
         .into_any_element()
-    }
-
-    fn render_config_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.config_options.is_empty() {
-            return div().into_any_element();
-        }
-        let enabled = self.status == ChatStatus::Idle;
-        let muted = cx.theme().muted_foreground;
-        let chat = cx.entity();
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .children(self.config_options.iter().map(|option| {
-                let chat = chat.clone();
-                let (current, choices) = config_choices(option);
-                let current = choices
-                    .iter()
-                    .find(|(value, _)| *value == current)
-                    .map(|(_, label)| label.clone())
-                    .unwrap_or_else(|| config_value_label(&current));
-                let config_id = option.id.clone();
-                let button_id = SharedString::from(format!("config-{}", option.id));
-                Button::new(button_id)
-                    .ghost()
-                    .icon(IconName::ChevronDown)
-                    .label(format!("{} · {current}", option.name))
-                    .text_color(muted)
-                    .disabled(!enabled)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (value, label) in &choices {
-                            let chat = chat.clone();
-                            let config_id = config_id.clone();
-                            let value = value.clone();
-                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, _, cx| {
-                                    let config_id = config_id.clone();
-                                    let value = value.clone();
-                                    chat.update(cx, |chat, cx| {
-                                        chat.set_config_choice(config_id, value, cx)
-                                    });
-                                },
-                            ));
-                        }
-                        menu
-                    })
-            }))
-            .into_any_element()
-    }
-
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let notice = self
-            .error()
-            .map(|error| SharedString::from(error.message().to_owned()));
-        let status = if self.status.is_turn_active() && notice.is_none() {
-            self.status_text()
-        } else {
-            None
-        };
-        let action = if self.status.is_turn_active() {
-            Button::new("submit")
-                .icon(IconName::Square)
-                .accessibility_label("Stop generating")
-                .tooltip("Stop")
-                .disabled(self.status == ChatStatus::Cancelling)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_turn(cx)))
-        } else {
-            Button::new("submit")
-                .icon(IconName::ArrowUp)
-                .accessibility_label("Send message")
-                .tooltip("Send")
-                .disabled(!self.status.is_ready_to_send())
-                .on_click(cx.listener(|this, _, window, cx| this.submit_input(window, cx)))
-        };
-        div().w_full().flex().justify_center().child(
-            div()
-                .w_full()
-                .max_w(px(message::READING_WIDTH))
-                .px_4()
-                .pt_2()
-                .pb_4()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(notice.map(|notice| Alert::error("chat-error", notice)))
-                .children(status.map(|status| div().text_sm().text_color(muted).child(status)))
-                .child(self.render_config_options(cx))
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap_2()
-                        .child(Textarea::new(&self.input).flex_1())
-                        .child(action),
-                ),
-        )
-    }
-}
-
-fn config_choices(
-    option: &SessionConfigOption,
-) -> (
-    SessionConfigOptionValue,
-    Vec<(SessionConfigOptionValue, String)>,
-) {
-    match &option.kind {
-        SessionConfigKind::Select(select) => {
-            let values = match &select.options {
-                SessionConfigSelectOptions::Ungrouped(options) => options.clone(),
-                SessionConfigSelectOptions::Grouped(groups) => groups
-                    .iter()
-                    .flat_map(|group| group.options.iter().cloned())
-                    .collect(),
-                _ => Vec::new(),
-            };
-            (
-                SessionConfigOptionValue::value_id(select.current_value.clone()),
-                values
-                    .into_iter()
-                    .map(|value| {
-                        (
-                            SessionConfigOptionValue::value_id(value.value.clone()),
-                            value.name,
-                        )
-                    })
-                    .collect(),
-            )
-        }
-        SessionConfigKind::Boolean(boolean) => (
-            SessionConfigOptionValue::boolean(boolean.current_value),
-            vec![
-                (SessionConfigOptionValue::boolean(true), "On".to_owned()),
-                (SessionConfigOptionValue::boolean(false), "Off".to_owned()),
-            ],
-        ),
-        _ => (SessionConfigOptionValue::value_id(""), Vec::new()),
-    }
-}
-
-fn config_value_label(value: &SessionConfigOptionValue) -> String {
-    match value {
-        SessionConfigOptionValue::Boolean { value } => value.to_string(),
-        SessionConfigOptionValue::ValueId { value } => value.to_string(),
-        _ => String::new(),
     }
 }
 
@@ -364,6 +214,6 @@ impl Render for Chat {
                 }),
             )
             .child(div().flex_1().min_h_0().child(self.render_transcript(cx)))
-            .child(self.render_composer(cx))
+            .child(self.render_composer(window, cx))
     }
 }

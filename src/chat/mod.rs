@@ -1,4 +1,5 @@
-mod message;
+mod card;
+mod composer;
 mod permission;
 pub(crate) mod session;
 pub(crate) mod transcript;
@@ -8,7 +9,7 @@ pub use crate::permission::PermissionId;
 pub use session::{AgentError, ChatStatus};
 pub use transcript::{Message, MessageContent, Role, TranscriptChange};
 
-use self::message::MessageView;
+use self::card::{Card, CardIndex};
 use self::permission::ActivePermission;
 use crate::acp::{Acp, Connection};
 use crate::chat::session::{
@@ -55,7 +56,8 @@ pub(crate) struct Chat {
     history_incomplete: bool,
 
     input: Entity<TextareaState>,
-    views: Rc<Vec<Entity<MessageView>>>,
+    cards: Rc<Vec<Entity<Card>>>,
+    card_index: CardIndex,
     scroll: Entity<MessageScrollerState>,
     window: AnyWindowHandle,
     pending_draft: Option<String>,
@@ -77,8 +79,10 @@ impl Chat {
         });
         input.read(cx).focus_handle(cx).focus(window, cx);
         let input_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit_input(window, cx);
+            match event {
+                InputEvent::PressEnter { shift: false, .. } => this.submit_input(window, cx),
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
             }
         });
         let scroll = cx.new(|cx| MessageScrollerState::new(0, cx));
@@ -99,7 +103,8 @@ impl Chat {
             setup_generation: 0,
             history_incomplete: false,
             input,
-            views: Rc::new(Vec::new()),
+            cards: Rc::new(Vec::new()),
+            card_index: CardIndex::default(),
             scroll,
             window: window.window_handle(),
             pending_draft: None,
