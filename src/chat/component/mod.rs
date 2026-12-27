@@ -1,7 +1,7 @@
 mod card;
 mod composer;
 mod conversation;
-pub(super) mod permission;
+pub(crate) mod permission;
 
 pub(super) use card::Card;
 pub(super) use composer::{Composer, ComposerEvent, ComposerProps};

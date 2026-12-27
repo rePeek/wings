@@ -1,8 +1,12 @@
 use super::{Block, ConversationError, validate_blocks};
-use serde_json;
+use crate::chat::ChatId;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn path(workspace: &Path, chat: ChatId) -> PathBuf {
+    workspace.join(format!("chat-{chat}.jsonl"))
+}
 
 pub(crate) struct Loaded {
     pub blocks: Vec<Block>,
@@ -109,7 +113,11 @@ fn write_all(path: &Path, blocks: &[Block]) -> Result<(), ConversationError> {
         })?);
         contents.push(b'\n');
     }
-    let temp_path = path.with_file_name(format!(".conversation.jsonl.tmp.{}", std::process::id()));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("conversation");
+    let temp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
     let write_result = (|| -> std::io::Result<()> {
         let mut file = File::create(&temp_path)?;
         file.write_all(&contents)?;

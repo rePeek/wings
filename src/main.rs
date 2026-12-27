@@ -13,6 +13,7 @@ mod workspace;
 use self::acp::Acp;
 use self::chat::Chat;
 use self::screen::Screen;
+use self::workspace::Workspace;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
@@ -42,7 +43,8 @@ fn main() {
             },
             cx,
             move |window, cx| {
-                let chat = cx.new(|cx| Chat::new(acp, window, cx));
+                let workspace = cx.new(|cx| Workspace::new(acp, window, cx));
+                let chat = cx.new(|cx| Chat::new(workspace, window, cx));
                 cx.new(|cx| Screen::new(chat, quit, window, cx))
             },
         )

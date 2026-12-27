@@ -1,14 +1,14 @@
-use crate::acp::{Acp, Connection};
-use crate::chat::Chat;
+use crate::acp::Connection;
+use crate::chat::ChatId;
 use crate::permission::PendingPermission;
+use crate::workspace::Workspace;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};
 use agent_client_protocol::{Agent as AgentRole, Error};
 use async_channel::Receiver;
 use futures::FutureExt;
-use gpui_kit::{AsyncApp, Context, WeakEntity};
+use gpui_kit::{AsyncApp, WeakEntity};
 use std::fmt;
-use std::future::Future;
 use std::task::{Context as TaskContext, Poll, Waker};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,346 +98,8 @@ pub(crate) struct SessionSetup {
 
 pub(crate) struct ActiveTurn {
     pub(crate) id: TurnId,
+    pub(crate) chat: ChatId,
     pub(crate) unsent: Option<Vec<acp::ContentBlock>>,
-}
-
-impl Chat {
-    pub(crate) fn active_turn_id(&self) -> Option<TurnId> {
-        self.active_turn.as_ref().map(|turn| turn.id)
-    }
-
-    pub(crate) fn start_turn(&mut self, content: Vec<acp::ContentBlock>) {
-        debug_assert!(self.active_turn.is_none());
-        self.active_turn = Some(ActiveTurn {
-            id: TurnId::next(),
-            unsent: Some(content),
-        });
-    }
-
-    pub(super) fn dispatch_pending_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = &self.active_turn else {
-            return;
-        };
-        let Some(content) = &active.unsent else {
-            return;
-        };
-        let command = SessionCommand::Prompt {
-            turn: active.id,
-            content: content.clone(),
-        };
-        self.error = None;
-        self.status = ChatStatus::Executing;
-        self.dispatch_command(command, cx);
-    }
-
-    pub(crate) fn on_config_response(
-        &mut self,
-        options: Vec<acp::SessionConfigOption>,
-        cx: &mut Context<Self>,
-    ) {
-        self.config_options = options;
-        self.error = None;
-        self.status = ChatStatus::Idle;
-        self.notify(cx);
-    }
-
-    pub(crate) fn on_config_failure(&mut self, message: String, cx: &mut Context<Self>) {
-        self.error = Some(AgentError::new(message));
-        self.status = ChatStatus::Idle;
-        self.notify(cx);
-    }
-
-    pub(crate) fn set_config_choice(
-        &mut self,
-        config_id: acp::SessionConfigId,
-        value: acp::SessionConfigOptionValue,
-        cx: &mut Context<Self>,
-    ) {
-        if self.status != ChatStatus::Idle || self.session_id().is_none() {
-            return;
-        }
-        let Some(option) = self
-            .config_options
-            .iter()
-            .find(|option| option.id == config_id)
-        else {
-            return;
-        };
-        let valid = matches!(
-            (&option.kind, &value),
-            (
-                acp::SessionConfigKind::Boolean(_),
-                acp::SessionConfigOptionValue::Boolean { .. }
-            ) | (
-                acp::SessionConfigKind::Select(_),
-                acp::SessionConfigOptionValue::ValueId { .. }
-            )
-        );
-        if !valid {
-            return;
-        }
-        self.error = None;
-        self.status = ChatStatus::Configuring;
-        self.dispatch_command(SessionCommand::SetConfigOption { config_id, value }, cx);
-        self.notify(cx);
-    }
-
-    pub(super) fn turn_is_streaming(&self) -> bool {
-        matches!(self.status, ChatStatus::Executing | ChatStatus::Cancelling)
-            && self
-                .active_turn
-                .as_ref()
-                .is_some_and(|turn| turn.unsent.is_none())
-    }
-
-    pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
-        let was_loading = self.status == ChatStatus::Loading;
-        self.cancel_permissions(cx);
-        self.clear_session_task();
-
-        let answer_in_flight = matches!(self.status, ChatStatus::Cancelling)
-            || (self.status == ChatStatus::Executing
-                && self
-                    .active_turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.unsent.is_none()));
-        if answer_in_flight {
-            self.turn_incomplete = true;
-        }
-        self.status = ChatStatus::Disconnected;
-        if self
-            .active_turn
-            .as_ref()
-            .is_some_and(|active| active.unsent.is_some())
-        {
-            let reason = error.unwrap_or_else(|| AgentError::new("The connection dropped."));
-            self.restore_unsent_prompt(reason, cx);
-        } else if self.active_turn.is_some() {
-            let reason = error.unwrap_or_else(|| AgentError::new("The connection dropped."));
-            self.error = Some(AgentError::new(format!(
-                "{reason} The agent may still be processing your message."
-            )));
-            if let Err(save_error) = self.save_pending(cx) {
-                self.conversation_error = Some(AgentError::new(format!(
-                    "Could not save conversation: {save_error}"
-                )));
-            }
-            self.clear_active_turn(cx);
-        } else if let Some(error) = error {
-            self.error = Some(error);
-        } else if was_loading {
-            self.error = Some(AgentError::new("The connection dropped."));
-        }
-        self.sync_pending_view(cx);
-        self.notify(cx);
-    }
-
-    pub(super) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
-        if self.status == ChatStatus::Executing
-            && let Some(turn) = self.active_turn_id()
-        {
-            self.cancel_permissions(cx);
-            self.status = ChatStatus::Cancelling;
-            self.dispatch_command(SessionCommand::Cancel { turn }, cx);
-        }
-        self.notify(cx);
-    }
-
-    pub(crate) fn apply_update(&mut self, update: acp::SessionUpdate, cx: &mut Context<Self>) {
-        match update {
-            acp::SessionUpdate::ConfigOptionUpdate(update) => {
-                self.config_options = update.config_options;
-                self.notify(cx);
-            }
-            acp::SessionUpdate::AgentMessageChunk(chunk)
-                if self.turn_is_streaming() && self.conversation.pending().is_some() =>
-            {
-                if let acp::ContentBlock::Text(text) = chunk.content {
-                    self.conversation.append_answer(&text.text);
-                    self.sync_pending_view(cx);
-                    self.notify(cx);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn finish_turn(
-        &mut self,
-        turn: TurnId,
-        result: Result<acp::PromptResponse, Error>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_turn.as_ref().map(|active| active.id) != Some(turn) {
-            return;
-        }
-        self.cancel_permissions(cx);
-        self.error = match result {
-            Err(error) => Some(AgentError::from_any(error)),
-            Ok(_) => None,
-        };
-        if let Err(save_error) = self.save_pending(cx) {
-            self.conversation_error = Some(AgentError::new(format!(
-                "Could not save conversation: {save_error}"
-            )));
-        }
-        self.status = ChatStatus::Idle;
-        self.clear_active_turn(cx);
-        self.sync_pending_view(cx);
-        self.notify(cx);
-    }
-
-    pub(crate) fn cancel_failure(
-        &mut self,
-        error: AgentError,
-        turn: TurnId,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_turn_id() == Some(turn) && self.status == ChatStatus::Cancelling {
-            self.error = Some(error);
-            self.status = ChatStatus::Executing;
-        }
-        self.notify(cx);
-    }
-
-    fn mark_prompt_sent(&mut self, turn: TurnId, cx: &mut Context<Self>) {
-        let Some(active) = self.active_turn.as_mut().filter(|active| active.id == turn) else {
-            return;
-        };
-        active.unsent.take();
-        self.sync_pending_view(cx);
-        self.notify(cx);
-    }
-
-    pub(super) fn restore_unsent_prompt(&mut self, error: AgentError, cx: &mut Context<Self>) {
-        self.error = Some(error);
-        let Some(content) = self
-            .active_turn
-            .as_mut()
-            .and_then(|turn| turn.unsent.take())
-        else {
-            return;
-        };
-        let draft = content_text(&content);
-        self.active_turn = None;
-        self.conversation.discard_pending();
-        self.viewer
-            .update(cx, |viewer, cx| viewer.discard_pending(cx));
-        self.restore_draft_text(draft, cx);
-    }
-
-    fn clear_active_turn(&mut self, cx: &mut Context<Self>) {
-        self.active_turn = None;
-        self.cancel_permissions(cx);
-    }
-}
-
-impl Chat {
-    pub(super) async fn create_session(
-        acp: &Acp,
-        working_dir: std::path::PathBuf,
-        mcp_servers: Vec<acp::McpServer>,
-    ) -> Result<SessionSetup, AgentError> {
-        let connection = acp.connection().await.map_err(AgentError::new)?;
-        let request = acp::NewSessionRequest::new(working_dir).mcp_servers(mcp_servers);
-        let setup = connection
-            .to()
-            .build_session_from(request)
-            .block_task()
-            .start_session()
-            .await
-            .map_err(AgentError::from_any)?;
-        Ok(SessionSetup {
-            session: setup.session,
-            connection,
-            config_options: setup.response.config_options,
-            kind: SessionKind::New,
-        })
-    }
-
-    pub(super) async fn restore_session(
-        acp: &Acp,
-        session: acp::SessionId,
-        working_dir: std::path::PathBuf,
-        mcp_servers: Vec<acp::McpServer>,
-    ) -> Result<SessionSetup, AgentError> {
-        let connection = acp.connection().await.map_err(AgentError::new)?;
-        let can_load = connection.supports_load();
-        let can_resume = connection.supports_resume();
-        if !can_load && !can_resume {
-            return Err(AgentError::new(
-                "The agent does not support loading this session.",
-            ));
-        }
-        let resume = can_resume;
-        let (mut active, mut config_options) = if resume {
-            let setup = connection
-                .to()
-                .resume_session_from(
-                    acp::ResumeSessionRequest::new(session, working_dir).mcp_servers(mcp_servers),
-                )
-                .block_task()
-                .start_session()
-                .await
-                .map_err(AgentError::from_any)?;
-            (setup.session, setup.response.config_options)
-        } else {
-            let setup = connection
-                .to()
-                .load_session_from(
-                    acp::LoadSessionRequest::new(session, working_dir).mcp_servers(mcp_servers),
-                )
-                .block_task()
-                .start_session()
-                .await
-                .map_err(AgentError::from_any)?;
-            (setup.session, setup.response.config_options)
-        };
-        if !resume {
-            consume_replay(&mut active, &mut config_options)
-                .await
-                .map_err(AgentError::from_any)?;
-        }
-        Ok(SessionSetup {
-            session: active,
-            connection,
-            config_options,
-            kind: if resume {
-                SessionKind::Resumed
-            } else {
-                SessionKind::Loaded
-            },
-        })
-    }
-}
-
-async fn consume_replay(
-    session: &mut ActiveSession<'static, AgentRole>,
-    config_options: &mut Option<Vec<acp::SessionConfigOption>>,
-) -> Result<(), Error> {
-    while let Some(message) = try_read_update(session) {
-        if let SessionMessage::Message(dispatch) = message? {
-            match dispatch_item(dispatch).await? {
-                Some(DispatchItem::Update(acp::SessionUpdate::ConfigOptionUpdate(update))) => {
-                    *config_options = Some(update.config_options);
-                }
-                Some(DispatchItem::Permission(permission)) => permission.select(None),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn content_text(content: &[acp::ContentBlock]) -> String {
-    content
-        .iter()
-        .filter_map(|block| match block {
-            acp::ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub(crate) enum DispatchItem {
@@ -474,7 +136,7 @@ impl SessionTask {
         self,
         connection: Connection,
         commands_rx: Receiver<SessionCommand>,
-        chat: WeakEntity<Chat>,
+        workspace: WeakEntity<Workspace>,
         generation: u64,
         cx: &mut AsyncApp,
     ) {
@@ -500,7 +162,7 @@ impl SessionTask {
             };
             match selected {
                 Selected::Message(message) => {
-                    if !handle_session_message(*message, &chat, generation, cx).await {
+                    if !handle_session_message(*message, &workspace, generation, cx).await {
                         return;
                     }
                 }
@@ -509,38 +171,38 @@ impl SessionTask {
                         let Some(message) = try_read_update(&mut task.session) else {
                             break;
                         };
-                        if !handle_session_message(message, &chat, generation, cx).await {
+                        if !handle_session_message(message, &workspace, generation, cx).await {
                             return;
                         }
                     }
-                    if !update_chat(&chat, generation, cx, |chat, cx| match result {
-                        Ok(options) => chat.on_config_response(options, cx),
-                        Err(error) => chat.on_config_failure(error.to_string(), cx),
+                    if !update_workspace(&workspace, generation, cx, |workspace, cx| match result {
+                        Ok(options) => workspace.on_config_response(options, cx),
+                        Err(error) => workspace.on_config_failure(error.to_string(), cx),
                     }) {
                         return;
                     }
                     let _ = ack.send(()).await;
                 }
                 Selected::Terminated => {
-                    update_chat(&chat, generation, cx, |chat, cx| {
-                        chat.on_disconnected(None, cx);
+                    update_workspace(&workspace, generation, cx, |workspace, cx| {
+                        workspace.on_disconnected(None, cx);
                     });
                     return;
                 }
                 Selected::Command(Some(SessionCommand::Prompt { turn, content })) => {
                     match task.session.send_prompt_blocks(content) {
                         Ok(()) => {
-                            if !update_chat(&chat, generation, cx, |chat, cx| {
-                                chat.mark_prompt_sent(turn, cx);
+                            if !update_workspace(&workspace, generation, cx, |workspace, cx| {
+                                workspace.mark_prompt_sent(turn, cx);
                             }) {
                                 return;
                             }
                         }
                         Err(error) => {
                             let error = AgentError::from_any(error);
-                            update_chat(&chat, generation, cx, |chat, cx| {
-                                if chat.active_turn_id() == Some(turn) {
-                                    chat.on_disconnected(Some(error), cx);
+                            update_workspace(&workspace, generation, cx, |workspace, cx| {
+                                if workspace.active_turn_id() == Some(turn) {
+                                    workspace.on_disconnected(Some(error), cx);
                                 }
                             });
                             return;
@@ -564,8 +226,8 @@ impl SessionTask {
                             }
                             Ok(())
                         },
-                    ) && !update_chat(&chat, generation, cx, |chat, cx| {
-                        chat.on_config_failure(error.to_string(), cx);
+                    ) && !update_workspace(&workspace, generation, cx, |workspace, cx| {
+                        workspace.on_config_failure(error.to_string(), cx);
                     }) {
                         return;
                     }
@@ -577,8 +239,8 @@ impl SessionTask {
                         .send_notification(acp::CancelNotification::new(session_id.clone()))
                     {
                         let error = AgentError::from_any(error);
-                        if !update_chat(&chat, generation, cx, |chat, cx| {
-                            chat.cancel_failure(error, turn, cx);
+                        if !update_workspace(&workspace, generation, cx, |workspace, cx| {
+                            workspace.cancel_failure(error, turn, cx);
                         }) {
                             return;
                         }
@@ -590,20 +252,20 @@ impl SessionTask {
     }
 }
 
-fn update_chat(
-    chat: &WeakEntity<Chat>,
+fn update_workspace(
+    workspace: &WeakEntity<Workspace>,
     generation: u64,
     cx: &mut AsyncApp,
-    update: impl FnOnce(&mut Chat, &mut gpui_kit::Context<Chat>),
+    update: impl FnOnce(&mut Workspace, &mut gpui_kit::Context<Workspace>),
 ) -> bool {
-    let Some(chat) = chat.upgrade() else {
+    let Some(workspace) = workspace.upgrade() else {
         return false;
     };
     let mut matched = false;
-    chat.update(cx, |chat, cx| {
-        if chat.task_generation == generation {
+    workspace.update(cx, |workspace, cx| {
+        if workspace.task_generation == generation {
             matched = true;
-            update(chat, cx);
+            update(workspace, cx);
         }
     });
     matched
@@ -611,34 +273,34 @@ fn update_chat(
 
 async fn handle_session_message(
     message: Result<SessionMessage, Error>,
-    chat: &WeakEntity<Chat>,
+    workspace: &WeakEntity<Workspace>,
     generation: u64,
     cx: &mut AsyncApp,
 ) -> bool {
     match message {
         Ok(SessionMessage::Message(dispatch)) => match dispatch_item(dispatch).await {
-            Ok(Some(item)) => update_chat(chat, generation, cx, |chat, cx| {
-                chat.apply_session_event(item, cx);
+            Ok(Some(item)) => update_workspace(workspace, generation, cx, |workspace, cx| {
+                workspace.apply_session_event(item, cx);
             }),
             Ok(None) => true,
             Err(_) => {
-                update_chat(chat, generation, cx, |chat, cx| {
-                    chat.on_disconnected(None, cx);
+                update_workspace(workspace, generation, cx, |workspace, cx| {
+                    workspace.on_disconnected(None, cx);
                 });
                 false
             }
         },
         Ok(SessionMessage::PromptResponse(result)) => {
-            update_chat(chat, generation, cx, |chat, cx| {
-                if let Some(turn) = chat.active_turn_id() {
-                    chat.finish_turn(turn, result, cx);
+            update_workspace(workspace, generation, cx, |workspace, cx| {
+                if let Some(turn) = workspace.active_turn_id() {
+                    workspace.finish_turn(turn, result, cx);
                 }
             })
         }
         Ok(_) => true,
         Err(_) => {
-            update_chat(chat, generation, cx, |chat, cx| {
-                chat.on_disconnected(None, cx);
+            update_workspace(workspace, generation, cx, |workspace, cx| {
+                workspace.on_disconnected(None, cx);
             });
             false
         }
