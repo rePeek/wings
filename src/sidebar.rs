@@ -1,3 +1,4 @@
+use crate::pane::PaneContent;
 use crate::screen::Screen;
 use crate::workspace::{Workspace, WorkspaceRecord};
 use gpui_kit::{
@@ -5,7 +6,6 @@ use gpui_kit::{
         ActiveTheme, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         dialog::{DialogAction, DialogClose, DialogFooter},
-        dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{Input, InputState},
         notification::Notification,
     },
@@ -225,36 +225,12 @@ impl Focusable for Sidebar {
     }
 }
 
-impl EventEmitter<PanelEvent> for Sidebar {}
-
-impl BasePanel for Sidebar {
-    fn panel_name(&self) -> &'static str {
-        "Sidebar"
+impl PaneContent for Sidebar {
+    fn title(&self, _: &App) -> SharedString {
+        "Workspaces".into()
     }
 
-    fn closable(&self, _: &App) -> bool {
-        false
-    }
-
-    fn zoomable(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Panel for Sidebar {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Sidebar"
-    }
-
-    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        None
-    }
-
-    fn inner_padding(&self, _: &App) -> bool {
-        false
-    }
-
-    fn title_bar(&self, _: &App) -> bool {
+    fn can_close(&self, _: &App) -> bool {
         false
     }
 }

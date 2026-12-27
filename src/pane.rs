@@ -14,19 +14,68 @@ pub(crate) trait PaneContent: Render + Focusable + 'static {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PaneOptions {
+    title_bar: bool,
+    zoomable: bool,
+    border: bool,
+}
+
+impl PaneOptions {
+    pub(crate) fn new() -> Self {
+        Self {
+            title_bar: true,
+            zoomable: true,
+            border: true,
+        }
+    }
+
+    pub(crate) fn title_bar(mut self, title_bar: bool) -> Self {
+        self.title_bar = title_bar;
+        self
+    }
+
+    pub(crate) fn zoomable(mut self, zoomable: bool) -> Self {
+        self.zoomable = zoomable;
+        self
+    }
+
+    pub(crate) fn border(mut self, border: bool) -> Self {
+        self.border = border;
+        self
+    }
+}
+
+impl Default for PaneOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) struct Pane<V> {
     content: Entity<V>,
+    options: PaneOptions,
     _focus_in: Subscription,
     _focus_out: Subscription,
 }
 
 impl<V: PaneContent> Pane<V> {
     pub(crate) fn new(content: Entity<V>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_options(content, PaneOptions::default(), window, cx)
+    }
+
+    pub(crate) fn with_options(
+        content: Entity<V>,
+        options: PaneOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = content.read(cx).focus_handle(cx);
         let focus_in = cx.on_focus_in(&focus, window, |_, _, cx| cx.notify());
         let focus_out = cx.on_focus_out(&focus, window, |_, _, _, cx| cx.notify());
         Self {
             content,
+            options,
             _focus_in: focus_in,
             _focus_out: focus_out,
         }
@@ -51,7 +100,7 @@ impl<V: PaneContent> BasePanel for Pane<V> {
     }
 
     fn zoomable(&self, _: &App) -> bool {
-        true
+        self.options.zoomable
     }
 }
 
@@ -61,7 +110,7 @@ impl<V: PaneContent> Panel for Pane<V> {
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        Some(PanelControl::Toolbar)
+        self.options.zoomable.then_some(PanelControl::Toolbar)
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -69,64 +118,25 @@ impl<V: PaneContent> Panel for Pane<V> {
     }
 
     fn title_bar(&self, _: &App) -> bool {
-        true
+        self.options.title_bar
     }
 }
 
 impl<V: PaneContent> Render for Pane<V> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.content.read(cx).focus_handle(cx).is_focused(window);
-        div()
+        let mut root = div()
             .size_full()
             .min_w_0()
             .min_h_0()
-            .overflow_hidden()
-            .border_1()
-            .border_color(if focused {
+            .overflow_hidden();
+        if self.options.border {
+            root = root.border_1().border_color(if focused {
                 cx.theme().ring
             } else {
                 cx.theme().border
-            })
-            .child(self.content.clone())
-    }
-}
-
-pub(crate) struct EmptyPane {
-    focus: FocusHandle,
-}
-
-impl EmptyPane {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        Self {
-            focus: cx.focus_handle(),
+            });
         }
-    }
-}
-
-impl Focusable for EmptyPane {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl PaneContent for EmptyPane {
-    fn title(&self, _: &App) -> SharedString {
-        "Wings".into()
-    }
-
-    fn can_close(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Render for EmptyPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(cx.theme().muted_foreground)
-            .child("Select or create a workspace to start.")
+        root.child(self.content.clone())
     }
 }

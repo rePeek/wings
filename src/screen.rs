@@ -73,6 +73,7 @@ impl Screen {
         let chat = self
             .focused_chat
             .and_then(|id| self.chats.get(&id))
+            .filter(|open| self.pane_is_mounted(&open.pane, cx))
             .or_else(|| self.chats.values().find(|open| self.pane_is_mounted(&open.pane, cx)))
             .map(|open| open.chat.clone());
         if let Some(chat) = chat {
