@@ -1,4 +1,4 @@
-use crate::chat::{Chat, ChatId};
+use crate::chat::{Chat, ChatEvent, ChatId};
 use crate::chat::conversation::storage;
 use crate::keys::{APP_CONTEXT, FocusChat, NewWorkspace, ToggleSidebar};
 use crate::pane::Pane;
@@ -23,6 +23,7 @@ struct OpenChat {
     chat: Entity<Chat>,
     pane: Entity<Pane<Chat>>,
     _focus_in: Subscription,
+    _events: Subscription,
 }
 
 pub(crate) struct Screen {
@@ -128,12 +129,26 @@ impl Screen {
             screen.focused_chat = Some(id);
             cx.notify();
         });
+        let events = cx.subscribe_in(
+            &chat,
+            window,
+            |screen, _, event: &ChatEvent, window, cx| match event {
+                ChatEvent::OpenBranch { chat, branch } => screen.open_chat_pane(
+                    *branch,
+                    Some(*chat),
+                    Placement::Right,
+                    window,
+                    cx,
+                ),
+            },
+        );
         self.chats.insert(
             id,
             OpenChat {
                 chat: chat.clone(),
                 pane: pane.clone(),
                 _focus_in: focus_in,
+                _events: events,
             },
         );
         self.mount_chat_pane(pane, beside, placement, window, cx);

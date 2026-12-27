@@ -2,7 +2,9 @@ pub(crate) mod component;
 pub(crate) mod conversation;
 mod view;
 
-use self::component::{Composer, ComposerEvent, ComposerProps, ConversationView};
+use self::component::{
+    Composer, ComposerEvent, ComposerProps, ConversationView, ConversationViewEvent,
+};
 use self::conversation::{Conversation, storage};
 use crate::pane::PaneContent;
 use crate::workspace::{AgentError, ChatStatus, Workspace, WorkspaceEvent};
@@ -28,6 +30,13 @@ impl ChatId {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum ChatEvent {
+    OpenBranch { chat: ChatId, branch: ChatId },
+}
+
+impl EventEmitter<ChatEvent> for Chat {}
+
 pub(crate) struct Chat {
     id: ChatId,
     workspace: Entity<Workspace>,
@@ -37,6 +46,7 @@ pub(crate) struct Chat {
     conversation_error: Option<AgentError>,
     viewer: Entity<ConversationView>,
     composer: Entity<Composer>,
+    _viewer: Subscription,
     _composer: Subscription,
     _workspace: Subscription,
 }
@@ -70,6 +80,14 @@ impl Chat {
         let workspace_subscription = cx.subscribe(&workspace, |this, _, event, cx| {
             this.on_workspace_event(event.clone(), cx)
         });
+        let viewer_subscription = cx.subscribe(&viewer, |this, _, event, cx| match event {
+            ConversationViewEvent::OpenBranch(branch) => {
+                cx.emit(ChatEvent::OpenBranch {
+                    chat: this.id,
+                    branch: branch.clone(),
+                });
+            }
+        });
         let mut chat = Self {
             id,
             workspace,
@@ -79,6 +97,7 @@ impl Chat {
             conversation_error: None,
             viewer,
             composer,
+            _viewer: viewer_subscription,
             _composer: composer_subscription,
             _workspace: workspace_subscription,
         };

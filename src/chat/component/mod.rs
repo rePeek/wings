@@ -3,9 +3,9 @@ mod composer;
 mod conversation;
 pub(crate) mod permission;
 
-pub(super) use card::Card;
+pub(super) use card::{Card, CardEvent};
 pub(super) use composer::{Composer, ComposerEvent, ComposerProps};
-pub(super) use conversation::ConversationView;
+pub(super) use conversation::{ConversationView, ConversationViewEvent};
 
 use gpui_kit::{component::ActiveTheme, *};
 

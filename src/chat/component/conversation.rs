@@ -1,4 +1,5 @@
-use super::{Card, content_width};
+use super::{Card, CardEvent, content_width};
+use crate::chat::ChatId;
 use crate::chat::conversation::{Block, BlockId};
 use gpui_kit::{
     StyleRefinement,
@@ -10,8 +11,16 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
+#[derive(Clone)]
+pub(crate) enum ConversationViewEvent {
+    OpenBranch(ChatId),
+}
+
+impl EventEmitter<ConversationViewEvent> for ConversationView {}
+
 pub(crate) struct ConversationView {
     cards: Rc<Vec<Entity<Card>>>,
+    card_subscriptions: Vec<Subscription>,
     scroll: Entity<MessageScrollerState>,
     empty_text: Option<SharedString>,
     pending: Option<BlockId>,
@@ -21,6 +30,7 @@ impl ConversationView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
             cards: Rc::new(Vec::new()),
+            card_subscriptions: Vec::new(),
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             empty_text: None,
             pending: None,
@@ -38,12 +48,18 @@ impl ConversationView {
         let old_len = self.cards.len();
         let next_len = blocks.len();
         let scroll = self.scroll.downgrade();
+        let mut subscriptions = Vec::with_capacity(next_len);
         let next = blocks
             .iter()
             .enumerate()
-            .map(|(row, block)| cx.new(|_| Card::new(block.clone(), scroll.clone(), row, false)))
+            .map(|(row, block)| {
+                let card = cx.new(|_| Card::new(block.clone(), scroll.clone(), row, false));
+                subscriptions.push(self.subscribe_card(&card, cx));
+                card
+            })
             .collect::<Vec<_>>();
         self.cards = Rc::new(next);
+        self.card_subscriptions = subscriptions;
         self.pending = None;
         if old_len == 0 && next_len == 0 {
             cx.notify();
@@ -128,6 +144,7 @@ impl ConversationView {
         let mut next = (*self.cards).clone();
         next.pop();
         self.cards = Rc::new(next);
+        self.card_subscriptions.pop();
         self.scroll.update(cx, |scroll, cx| {
             scroll.splice(old_len - 1..old_len, 0, cx);
         });
@@ -138,13 +155,23 @@ impl ConversationView {
         let row = self.cards.len();
         let scroll = self.scroll.downgrade();
         let card = cx.new(|_| Card::new(block.clone(), scroll, row, streaming));
+        let subscription = self.subscribe_card(&card, cx);
         let mut next = (*self.cards).clone();
         next.push(card);
         self.cards = Rc::new(next);
+        self.card_subscriptions.push(subscription);
         self.scroll.update(cx, |scroll, cx| {
             scroll.splice(row..row, 1, cx);
             scroll.remeasure_items(row..row + 1, cx);
         });
+    }
+
+    fn subscribe_card(&self, card: &Entity<Card>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(card, |_, _, event: &CardEvent, cx| match event {
+            CardEvent::OpenBranch(chat) => {
+                cx.emit(ConversationViewEvent::OpenBranch(chat.clone()));
+            }
+        })
     }
 
     fn update_card(

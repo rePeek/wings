@@ -1,4 +1,5 @@
 use super::{content_width, surface};
+use crate::chat::ChatId;
 use crate::chat::conversation::{Block, BlockId};
 use gpui_kit::{
     component::{
@@ -11,6 +12,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+
+#[derive(Clone)]
+pub(crate) enum CardEvent {
+    OpenBranch(ChatId),
+}
+
+impl EventEmitter<CardEvent> for Card {}
 
 pub(crate) struct Card {
     block: Block,
@@ -100,22 +108,43 @@ impl Card {
         )
     }
 
-    fn render_footer(&self) -> Option<AnyElement> {
-        if self.collapsed || self.block.answer.trim().is_empty() {
+    fn render_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let branches = (!self.block.branches.is_empty()).then(|| {
+            let mut row = div().flex().flex_wrap().items_center().gap_1();
+            for (index, target) in self.block.branches.iter().copied().enumerate() {
+                row = row.child(
+                    Button::new(SharedString::from(format!(
+                        "card-branch-{}-{index}",
+                        self.block.id
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .label(format!("Branch {}", index + 1))
+                    .tooltip(format!("Open branch {target}"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(CardEvent::OpenBranch(target));
+                    })),
+                );
+            }
+            row.into_any_element()
+        });
+        let copy = (!self.collapsed && !self.block.answer.trim().is_empty()).then(|| {
+            Clipboard::new(SharedString::from(format!("card-copy-{}", self.block.id)))
+                .value(SharedString::from(self.block.answer.clone()))
+                .tooltip("Copy")
+                .into_any_element()
+        });
+        if branches.is_none() && copy.is_none() {
             return None;
         }
-        Some(
-            div()
-                .flex()
-                .justify_end()
-                .items_center()
-                .child(
-                    Clipboard::new(SharedString::from(format!("card-copy-{}", self.block.id)))
-                        .value(SharedString::from(self.block.answer.clone()))
-                        .tooltip("Copy"),
-                )
-                .into_any_element(),
-        )
+        let mut footer = div().flex().items_center().gap_2();
+        if let Some(branches) = branches {
+            footer = footer.child(branches);
+        }
+        if let Some(copy) = copy {
+            footer = footer.child(div().ml_auto().child(copy));
+        }
+        Some(footer.into_any_element())
     }
 }
 
@@ -158,7 +187,7 @@ impl Render for Card {
             .child(div().flex_shrink_0().ml_auto().child(toggle));
         let body = self.render_body();
         let divider = body.is_some();
-        let footer = self.render_footer();
+        let footer = self.render_footer(cx);
         let _ = streaming;
         div()
             .id(SharedString::from(format!("card-row-{id}")))
