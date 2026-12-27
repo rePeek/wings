@@ -84,7 +84,7 @@ impl Sidebar {
             .read(cx)
             .workspace()
             .map(|workspace| workspace.path().to_path_buf());
-        let hover_bg = cx.theme().sidebar_primary;
+        let hover_bg = cx.theme().sidebar_accent;
         let active_bg = cx.theme().sidebar_accent;
         let active_fg = cx.theme().sidebar_accent_foreground;
         let muted = cx.theme().muted_foreground;
@@ -104,7 +104,9 @@ impl Sidebar {
                 .text_sm()
                 .cursor_pointer()
                 .when(active, |this| this.bg(active_bg).text_color(active_fg))
-                .when(!active, |this| this.hover(|style| style.bg(hover_bg)))
+                .when(!active, |this| {
+                    this.hover(|style| style.bg(hover_bg).text_color(active_fg))
+                })
                 .on_click(move |_, window, cx| {
                     let path = path.clone();
                     sidebar.update(cx, |sidebar, cx| sidebar.request_switch(path, window, cx));
