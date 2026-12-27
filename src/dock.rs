@@ -85,6 +85,7 @@ pub(crate) fn new(
     skin.set_panel_style(PanelStyle::Auto, cx);
     skin.set_toggle_button_visible(false, cx);
     skin.set_split_divider_line_visible(false, cx);
+    skin.set_close_button_visible(true, cx);
 
     let left = DockLayout::tabs().panel_view(panel_handle(sidebar_pane), cx);
     let center = DockLayout::tabs().panel_view(panel_handle(empty_pane), cx);
@@ -94,7 +95,6 @@ pub(crate) fn new(
         dock.set_dock(DockPlacement::Left, left, window, cx);
         dock.set_dock_size(DockPlacement::Left, px(260.), window, cx);
         dock.set_dock_collapsible(DockPlacement::Left, true, window, cx);
-        dock.set_locked(true, window, cx);
     });
 
     (dock, sidebar)
