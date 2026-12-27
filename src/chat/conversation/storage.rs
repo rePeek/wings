@@ -5,7 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn path(workspace: &Path, chat: ChatId) -> PathBuf {
-    workspace.join(format!("chat-{chat}.jsonl"))
+    workspace
+        .join("conversations")
+        .join(format!("{chat}.jsonl"))
 }
 
 pub(crate) struct Loaded {
@@ -77,6 +79,14 @@ pub(crate) fn append(path: &Path, block: &Block) -> Result<(), ConversationError
     let needs_newline = fs::read(path)
         .map(|bytes| !bytes.is_empty() && bytes.last() != Some(&b'\n'))
         .unwrap_or(false);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            ConversationError::new(format!(
+                "Could not create conversation directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -119,6 +129,9 @@ fn write_all(path: &Path, blocks: &[Block]) -> Result<(), ConversationError> {
         .unwrap_or("conversation");
     let temp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
     let write_result = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let mut file = File::create(&temp_path)?;
         file.write_all(&contents)?;
         file.sync_all()?;

@@ -1,22 +1,29 @@
+use crate::chat::Chat;
 use gpui_kit::{
-    component::dock::{BasePanel, Panel, PanelControl, PanelEvent},
+    component::{
+        ActiveTheme,
+        dock::{BasePanel, Panel, PanelControl, PanelEvent},
+    },
     *,
 };
 
 pub(crate) struct ContentPanel {
-    viewer: AnyView,
+    viewer: Option<AnyView>,
     focus: FocusHandle,
 }
 
 impl ContentPanel {
-    pub(crate) fn new<V>(viewer: Entity<V>, cx: &App) -> Self
-    where
-        V: Render + Focusable + 'static,
-    {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            focus: viewer.read(cx).focus_handle(cx),
-            viewer: viewer.into(),
+            viewer: None,
+            focus: cx.focus_handle(),
         }
+    }
+
+    pub(crate) fn set_chat(&mut self, chat: Entity<Chat>, cx: &mut Context<Self>) {
+        self.focus = chat.read(cx).focus_handle(cx);
+        self.viewer = Some(chat.into());
+        cx.notify();
     }
 }
 
@@ -61,11 +68,22 @@ impl Panel for ContentPanel {
 }
 
 impl Render for ContentPanel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(viewer) = &self.viewer {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(viewer.clone())
+                .into_any_element();
+        }
         div()
             .size_full()
             .flex()
-            .flex_col()
-            .child(self.viewer.clone())
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+            .child("Select or create a workspace to start.")
+            .into_any_element()
     }
 }

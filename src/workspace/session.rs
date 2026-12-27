@@ -1,6 +1,6 @@
+use super::permission::PendingPermission;
 use crate::acp::Connection;
 use crate::chat::ChatId;
-use crate::permission::PendingPermission;
 use crate::workspace::Workspace;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ActiveSession, SessionMessage};

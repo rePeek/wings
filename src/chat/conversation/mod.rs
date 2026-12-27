@@ -1,5 +1,6 @@
+use crate::chat::ChatId;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fmt;
 
 pub(crate) mod storage;
@@ -40,16 +41,17 @@ impl fmt::Display for BlockId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Block {
     pub id: BlockId,
-    pub parents: Vec<BlockId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<ChatId>,
     pub question: String,
     pub answer: String,
 }
 
 impl Block {
-    fn new(question: String, parents: Vec<BlockId>) -> Self {
+    fn new(question: String) -> Self {
         Self {
             id: BlockId::next(),
-            parents,
+            branches: Vec::new(),
             question,
             answer: String::new(),
         }
@@ -82,17 +84,9 @@ impl Conversation {
         self.pending.as_ref()
     }
 
-    pub(crate) fn head(&self) -> Option<&Block> {
-        self.blocks.last()
-    }
-
     pub(crate) fn begin(&mut self, question: String) {
         debug_assert!(self.pending.is_none());
-        let parents = self
-            .head()
-            .map(|block| vec![block.id.clone()])
-            .unwrap_or_default();
-        self.pending = Some(Block::new(question, parents));
+        self.pending = Some(Block::new(question));
     }
 
     pub(crate) fn append_answer(&mut self, text: &str) {
@@ -121,46 +115,6 @@ pub(crate) fn validate_blocks(blocks: &[Block]) -> Result<(), ConversationError>
                 block.id
             )));
         }
-    }
-
-    let indices: HashMap<&BlockId, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| (&block.id, index))
-        .collect();
-    let mut indegree = vec![0usize; blocks.len()];
-    let mut children = vec![Vec::<usize>::new(); blocks.len()];
-
-    for (index, block) in blocks.iter().enumerate() {
-        indegree[index] = block.parents.len();
-        for parent in &block.parents {
-            let Some(&parent_index) = indices.get(parent) else {
-                return Err(ConversationError::new(format!(
-                    "Block {} references missing parent {}",
-                    block.id, parent
-                )));
-            };
-            children[parent_index].push(index);
-        }
-    }
-
-    let mut queue: VecDeque<usize> = indegree
-        .iter()
-        .enumerate()
-        .filter_map(|(index, degree)| (*degree == 0).then_some(index))
-        .collect();
-    let mut visited = 0;
-    while let Some(index) = queue.pop_front() {
-        visited += 1;
-        for &child in &children[index] {
-            indegree[child] -= 1;
-            if indegree[child] == 0 {
-                queue.push_back(child);
-            }
-        }
-    }
-    if visited != blocks.len() {
-        return Err(ConversationError::new("Conversation contains a cycle."));
     }
     Ok(())
 }

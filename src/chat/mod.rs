@@ -1,19 +1,19 @@
 pub(crate) mod component;
 pub(crate) mod conversation;
-pub(crate) mod session;
 mod view;
-
-pub use session::{AgentError, ChatStatus};
 
 use self::component::{Composer, ComposerEvent, ComposerProps, ConversationView};
 use self::conversation::{Conversation, storage};
-use crate::workspace::{Workspace, WorkspaceEvent, WorkspaceRecord};
+use crate::workspace::{AgentError, ChatStatus, Workspace, WorkspaceEvent};
 use agent_client_protocol::v1::schema as acp;
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ChatId(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ChatId(uuid::Uuid);
 
 impl fmt::Display for ChatId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -22,15 +22,15 @@ impl fmt::Display for ChatId {
 }
 
 impl ChatId {
-    fn next() -> Self {
-        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self(IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    pub(crate) fn new() -> Self {
+        Self(uuid::Uuid::now_v7())
     }
 }
 
 pub(crate) struct Chat {
     id: ChatId,
     workspace: Entity<Workspace>,
+    conversation_path: PathBuf,
     conversation: Conversation,
     conversation_ready: bool,
     conversation_error: Option<AgentError>,
@@ -42,7 +42,9 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn new(
+        id: ChatId,
         workspace: Entity<Workspace>,
+        conversation_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -68,8 +70,9 @@ impl Chat {
             this.on_workspace_event(event.clone(), cx)
         });
         let mut chat = Self {
-            id: ChatId::next(),
+            id,
             workspace,
+            conversation_path: conversation_path.clone(),
             conversation: Conversation::new(),
             conversation_ready: true,
             conversation_error: None,
@@ -78,30 +81,37 @@ impl Chat {
             _composer: composer_subscription,
             _workspace: workspace_subscription,
         };
+        chat.load_conversation(&conversation_path);
+        chat.reset_conversation_view(cx);
         chat.sync_views(cx);
         chat
-    }
-
-    pub(crate) fn workspace_path(&self, cx: &App) -> Option<std::path::PathBuf> {
-        self.workspace.read(cx).path().map(ToOwned::to_owned)
-    }
-
-    fn conversation_path(&self, cx: &App) -> Option<std::path::PathBuf> {
-        let workspace = self.workspace_path(cx)?;
-        Some(storage::path(&workspace, self.id))
-    }
-
-    pub(crate) fn can_switch_workspace(&self, cx: &App) -> bool {
-        self.workspace.read(cx).can_switch_workspace()
     }
 
     pub(crate) fn has_draft(&self, cx: &App) -> bool {
         !self.composer.read(cx).draft_text(cx).trim().is_empty()
     }
 
-    fn discard_draft(&mut self, cx: &mut Context<Self>) {
-        self.composer
-            .update(cx, |composer, cx| composer.clear_draft(cx));
+    pub(crate) fn can_close(&self) -> bool {
+        self.conversation.pending().is_none()
+    }
+
+    pub(crate) fn flush_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.conversation.pending().is_none() {
+            return true;
+        }
+        match self.save_pending(cx) {
+            Ok(()) => {
+                self.notify(cx);
+                true
+            }
+            Err(error) => {
+                self.conversation_error = Some(AgentError::new(format!(
+                    "Could not save conversation: {error}"
+                )));
+                self.notify(cx);
+                false
+            }
+        }
     }
 
     fn can_send(&self, cx: &App) -> bool {
@@ -184,10 +194,7 @@ impl Chat {
         let Some(pending) = self.conversation.pending().cloned() else {
             return Ok(());
         };
-        let path = self
-            .conversation_path(cx)
-            .ok_or_else(|| "No workspace is selected.".to_owned())?;
-        storage::append(&path, &pending).map_err(|error| error.to_string())?;
+        storage::append(&self.conversation_path, &pending).map_err(|error| error.to_string())?;
         self.conversation.commit();
         self.conversation_error = None;
         self.viewer
@@ -216,13 +223,7 @@ impl Chat {
         if !self.can_send(cx) || text.trim().is_empty() {
             return;
         }
-        if self.conversation.pending().is_some()
-            && let Err(error) = self.save_pending(cx)
-        {
-            self.conversation_error = Some(AgentError::new(format!(
-                "Could not save conversation: {error}"
-            )));
-            self.notify(cx);
+        if !self.flush_pending(cx) {
             return;
         }
         self.composer
@@ -248,45 +249,6 @@ impl Chat {
             return false;
         }
         self.sync_pending_view(cx);
-        self.notify(cx);
-        true
-    }
-
-    pub(crate) fn open_workspace(
-        &mut self,
-        record: WorkspaceRecord,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.can_switch_workspace(cx) {
-            return false;
-        }
-        if self.workspace_path(cx).as_deref() == Some(record.path()) {
-            return true;
-        }
-        if self.conversation.pending().is_some()
-            && let Err(error) = self.save_pending(cx)
-        {
-            self.conversation_error = Some(AgentError::new(format!(
-                "Could not save conversation: {error}"
-            )));
-            self.notify(cx);
-            return false;
-        }
-        self.discard_draft(cx);
-        self.conversation = Conversation::new();
-        self.conversation_ready = true;
-        self.conversation_error = None;
-        self.reset_conversation_view(cx);
-        if !self
-            .workspace
-            .update(cx, |workspace, cx| workspace.open(record, cx))
-        {
-            return false;
-        }
-        if let Some(path) = self.conversation_path(cx) {
-            self.load_conversation(&path);
-        }
-        self.reset_conversation_view(cx);
         self.notify(cx);
         true
     }

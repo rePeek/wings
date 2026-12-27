@@ -3,7 +3,6 @@ mod chat;
 mod content;
 mod dock;
 mod keys;
-mod permission;
 mod screen;
 mod sidebar;
 mod theme;
@@ -11,7 +10,6 @@ mod titlebar;
 mod workspace;
 
 use self::acp::Acp;
-use self::chat::Chat;
 use self::screen::Screen;
 use self::workspace::Workspace;
 use gpui_kit::component::TitleBar;
@@ -44,8 +42,7 @@ fn main() {
             cx,
             move |window, cx| {
                 let workspace = cx.new(|cx| Workspace::new(acp, window, cx));
-                let chat = cx.new(|cx| Chat::new(workspace, window, cx));
-                cx.new(|cx| Screen::new(chat, quit, window, cx))
+                cx.new(|cx| Screen::new(workspace, quit, window, cx))
             },
         )
         .detach_and_log_err(cx);
