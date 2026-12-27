@@ -55,6 +55,7 @@ impl Default for PaneOptions {
 pub(crate) struct Pane<V> {
     content: Entity<V>,
     options: PaneOptions,
+    focus: FocusHandle,
     _focus_in: Subscription,
     _focus_out: Subscription,
 }
@@ -70,12 +71,13 @@ impl<V: PaneContent> Pane<V> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus = content.read(cx).focus_handle(cx);
+        let focus = cx.focus_handle();
         let focus_in = cx.on_focus_in(&focus, window, |_, _, cx| cx.notify());
         let focus_out = cx.on_focus_out(&focus, window, |_, _, _, cx| cx.notify());
         Self {
             content,
             options,
+            focus,
             _focus_in: focus_in,
             _focus_out: focus_out,
         }
@@ -83,8 +85,8 @@ impl<V: PaneContent> Pane<V> {
 }
 
 impl<V: PaneContent> Focusable for Pane<V> {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.content.read(cx).focus_handle(cx)
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
@@ -124,11 +126,12 @@ impl<V: PaneContent> Panel for Pane<V> {
 
 impl<V: PaneContent> Render for Pane<V> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.content.read(cx).focus_handle(cx).is_focused(window);
+        let focused = self.focus.contains_focused(window, cx);
         let mut root = div()
             .size_full()
             .min_w_0()
             .min_h_0()
+            .track_focus(&self.focus)
             .overflow_hidden();
         if self.options.border {
             root = root.border_1().border_color(if focused {

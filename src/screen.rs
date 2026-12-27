@@ -125,7 +125,7 @@ impl Screen {
         let workspace = self.workspace.clone();
         let chat = cx.new(|cx| Chat::new(id, workspace, conversation_path, window, cx));
         let pane = cx.new(|cx| Pane::new(chat.clone(), window, cx));
-        let focus = chat.read(cx).focus_handle(cx);
+        let focus = pane.read(cx).focus_handle(cx);
         let focus_in = cx.on_focus_in(&focus, window, move |screen: &mut Screen, _, cx| {
             screen.focused_chat = Some(id);
             cx.notify();
