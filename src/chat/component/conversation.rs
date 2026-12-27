@@ -14,6 +14,9 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(crate) enum ConversationViewEvent {
     OpenBranch(ChatId),
+    Fork(BlockId),
+    Delete(BlockId),
+    Edit(BlockId),
 }
 
 impl EventEmitter<ConversationViewEvent> for ConversationView {}
@@ -53,7 +56,7 @@ impl ConversationView {
             .iter()
             .enumerate()
             .map(|(row, block)| {
-                let card = cx.new(|_| Card::new(block.clone(), scroll.clone(), row, false));
+                let card = cx.new(|_| Card::new(block.clone(), scroll.clone(), row, false, false));
                 subscriptions.push(self.subscribe_card(&card, cx));
                 card
             })
@@ -79,14 +82,14 @@ impl ConversationView {
         if let Some(card) = self.cards.last().cloned()
             && card.read(cx).block_id() == &block.id
         {
-            self.update_card(&card, block, old_len - 1, false, cx);
+            self.update_card(&card, block, old_len - 1, false, false, cx);
             if self.pending.as_ref() == Some(&block.id) {
                 self.pending = None;
             }
             cx.notify();
             return;
         }
-        self.append(block, false, cx);
+        self.append(block, false, false, cx);
     }
 
     pub(crate) fn update_pending(
@@ -96,17 +99,17 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let old_len = self.cards.len();
+        self.pending = Some(block.id.clone());
         if let Some(card) = self.cards.last().cloned()
             && card.read(cx).block_id() == &block.id
         {
-            self.update_card(&card, block, old_len - 1, streaming, cx);
+            self.update_card(&card, block, old_len - 1, streaming, true, cx);
         } else {
             if let Some(previous) = self.cards.last().cloned() {
                 previous.update(cx, |card, cx| card.set_collapsed(true, cx));
             }
-            self.append(block, streaming, cx);
+            self.append(block, streaming, true, cx);
         }
-        self.pending = Some(block.id.clone());
         cx.notify();
     }
 
@@ -117,7 +120,7 @@ impl ConversationView {
         };
         let row = self.cards.len() - 1;
         let changed = card.update(cx, |card, cx| {
-            let changed = card.set_streaming(false);
+            let changed = card.finish_streaming();
             if changed {
                 cx.notify();
             }
@@ -151,10 +154,44 @@ impl ConversationView {
         cx.notify();
     }
 
-    fn append(&mut self, block: &Block, streaming: bool, cx: &mut Context<Self>) {
+    pub(crate) fn replace_block(&mut self, block: &Block, cx: &mut Context<Self>) {
+        let Some(row) = self.cards.iter().position(|card| {
+            card.read(cx).block_id() == &block.id
+        }) else {
+            return;
+        };
+        let card = self.cards[row].clone();
+        self.update_card(&card, block, row, false, false, cx);
+    }
+
+    pub(crate) fn remove_block(&mut self, id: &BlockId, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .cards
+            .iter()
+            .position(|card| card.read(cx).block_id() == id)
+        else {
+            return;
+        };
+        let mut next = (*self.cards).clone();
+        next.remove(row);
+        for (new_row, card) in next.iter().enumerate().skip(row) {
+            card.update(cx, |card, _| card.set_row(new_row));
+        }
+        self.cards = Rc::new(next);
+        let _ = self.card_subscriptions.remove(row);
+        if self.pending.as_ref() == Some(id) {
+            self.pending = None;
+        }
+        self.scroll.update(cx, |scroll, cx| {
+            scroll.splice(row..row + 1, 0, cx);
+        });
+        cx.notify();
+    }
+
+    fn append(&mut self, block: &Block, streaming: bool, pending: bool, cx: &mut Context<Self>) {
         let row = self.cards.len();
         let scroll = self.scroll.downgrade();
-        let card = cx.new(|_| Card::new(block.clone(), scroll, row, streaming));
+        let card = cx.new(|_| Card::new(block.clone(), scroll, row, streaming, pending));
         let subscription = self.subscribe_card(&card, cx);
         let mut next = (*self.cards).clone();
         next.push(card);
@@ -171,6 +208,9 @@ impl ConversationView {
             CardEvent::OpenBranch(chat) => {
                 cx.emit(ConversationViewEvent::OpenBranch(chat.clone()));
             }
+            CardEvent::Fork(block) => cx.emit(ConversationViewEvent::Fork(block.clone())),
+            CardEvent::Delete(block) => cx.emit(ConversationViewEvent::Delete(block.clone())),
+            CardEvent::Edit(block) => cx.emit(ConversationViewEvent::Edit(block.clone())),
         })
     }
 
@@ -180,10 +220,11 @@ impl ConversationView {
         block: &Block,
         row: usize,
         streaming: bool,
+        pending: bool,
         cx: &mut Context<Self>,
     ) {
         let changed = card.update(cx, |card, cx| {
-            let changed = card.set_block(block.clone(), row, streaming);
+            let changed = card.set_block(block.clone(), row, streaming, pending);
             if changed {
                 cx.notify();
             }

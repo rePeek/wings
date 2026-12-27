@@ -2,8 +2,9 @@ use super::{content_width, surface};
 use crate::chat::ChatId;
 use crate::chat::conversation::{Block, BlockId};
 use gpui_kit::{
+    assets::IconName as AssetIconName,
     component::{
-        ActiveTheme, IconName, Sizable,
+        ActiveTheme, Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
         message_scroller::MessageScrollerState,
@@ -16,6 +17,9 @@ use gpui_kit::{
 #[derive(Clone)]
 pub(crate) enum CardEvent {
     OpenBranch(ChatId),
+    Fork(BlockId),
+    Delete(BlockId),
+    Edit(BlockId),
 }
 
 impl EventEmitter<CardEvent> for Card {}
@@ -24,6 +28,7 @@ pub(crate) struct Card {
     block: Block,
     collapsed: bool,
     streaming: bool,
+    pending: bool,
     scroll: WeakEntity<MessageScrollerState>,
     row: usize,
 }
@@ -34,11 +39,13 @@ impl Card {
         scroll: WeakEntity<MessageScrollerState>,
         row: usize,
         streaming: bool,
+        pending: bool,
     ) -> Self {
         Self {
             block,
             collapsed: false,
             streaming,
+            pending,
             scroll,
             row,
         }
@@ -48,23 +55,38 @@ impl Card {
         &self.block.id
     }
 
-    pub(super) fn set_block(&mut self, block: Block, row: usize, streaming: bool) -> bool {
+    pub(super) fn set_block(
+        &mut self,
+        block: Block,
+        row: usize,
+        streaming: bool,
+        pending: bool,
+    ) -> bool {
         let mut changed = self.row != row;
         if self.block != block {
             self.block = block;
             changed = true;
         }
-        if self.set_streaming(streaming) {
+        if self.set_state(streaming, pending) {
             changed = true;
         }
         changed
     }
 
-    pub(super) fn set_streaming(&mut self, streaming: bool) -> bool {
-        if self.streaming == streaming {
+    pub(super) fn set_row(&mut self, row: usize) {
+        self.row = row;
+    }
+
+    pub(super) fn finish_streaming(&mut self) -> bool {
+        self.set_state(false, false)
+    }
+
+    fn set_state(&mut self, streaming: bool, pending: bool) -> bool {
+        if self.streaming == streaming && self.pending == pending {
             return false;
         }
         self.streaming = streaming;
+        self.pending = pending;
         if streaming && self.collapsed {
             self.collapsed = false;
         }
@@ -128,21 +150,69 @@ impl Card {
             }
             row.into_any_element()
         });
-        let copy = (!self.collapsed && !self.block.answer.trim().is_empty()).then(|| {
-            Clipboard::new(SharedString::from(format!("card-copy-{}", self.block.id)))
-                .value(SharedString::from(self.block.answer.clone()))
-                .tooltip("Copy")
-                .into_any_element()
+        let actions = (!self.collapsed).then(|| {
+            let disabled = self.streaming || self.pending;
+            let block_id = self.block.id.clone();
+            let fork_id = block_id.clone();
+            let delete_id = block_id.clone();
+            let edit_id = block_id;
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    Button::new(SharedString::from(format!("card-fork-{}", self.block.id)))
+                        .ghost()
+                        .xsmall()
+                        .icon(AssetIconName::GitFork)
+                        .tooltip("Fork")
+                        .accessibility_label("Fork")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(CardEvent::Fork(fork_id.clone()));
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("card-delete-{}", self.block.id)))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Delete")
+                        .accessibility_label("Delete")
+                        .disabled(disabled || !self.block.branches.is_empty())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(CardEvent::Delete(delete_id.clone()));
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("card-edit-{}", self.block.id)))
+                        .ghost()
+                        .xsmall()
+                        .icon(AssetIconName::Pencil)
+                        .tooltip("Edit")
+                        .accessibility_label("Edit")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(CardEvent::Edit(edit_id.clone()));
+                        })),
+                )
+                .child(
+                    Clipboard::new(SharedString::from(format!("card-copy-{}", self.block.id)))
+                        .value(SharedString::from(self.block.answer.clone()))
+                        .tooltip("Copy")
+                        .accessibility_label("Copy"),
+                );
+            actions
         });
-        if branches.is_none() && copy.is_none() {
+        if branches.is_none() && actions.is_none() {
             return None;
         }
         let mut footer = div().flex().items_center().gap_2();
         if let Some(branches) = branches {
             footer = footer.child(branches);
         }
-        if let Some(copy) = copy {
-            footer = footer.child(div().ml_auto().child(copy));
+        if let Some(actions) = actions {
+            footer = footer.child(div().ml_auto().child(actions));
         }
         Some(footer.into_any_element())
     }
@@ -151,7 +221,6 @@ impl Card {
 impl Render for Card {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.block.id.clone();
-        let streaming = self.streaming;
         let collapsed = self.collapsed;
         let prompt = div().flex_1().min_w_0().child(
             TextView::markdown(
@@ -188,7 +257,6 @@ impl Render for Card {
         let body = self.render_body();
         let divider = body.is_some();
         let footer = self.render_footer(cx);
-        let _ = streaming;
         div()
             .id(SharedString::from(format!("card-row-{id}")))
             .w_full()

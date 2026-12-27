@@ -115,6 +115,22 @@ pub(crate) fn append(path: &Path, block: &Block) -> Result<(), ConversationError
         })
 }
 
+pub(crate) fn replace(
+    path: &Path,
+    expected: &[Block],
+    blocks: &[Block],
+) -> Result<(), ConversationError> {
+    validate_blocks(blocks)?;
+    let existing = load(path)?;
+    if existing.warning.is_some() || existing.blocks != expected {
+        return Err(ConversationError::new(format!(
+            "Conversation {} changed on disk",
+            path.display()
+        )));
+    }
+    write_all(path, blocks)
+}
+
 fn write_all(path: &Path, blocks: &[Block]) -> Result<(), ConversationError> {
     let mut contents = Vec::new();
     for block in blocks {
@@ -146,4 +162,42 @@ fn write_all(path: &Path, blocks: &[Block]) -> Result<(), ConversationError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("wings-storage-test-{}", uuid::Uuid::now_v7()))
+            .join("chat.jsonl")
+    }
+
+    #[test]
+    fn replace_persists_edits_and_rejects_stale_expected() {
+        let path = temp_path();
+        let original = vec![Block {
+            id: super::super::BlockId::next(),
+            branches: Vec::new(),
+            question: "question".into(),
+            answer: "answer".into(),
+        }];
+        replace(&path, &[], &original).unwrap();
+
+        let mut edited = original.clone();
+        edited[0].question = "edited".into();
+        edited[0].answer = "updated".into();
+        edited[0].branches.push(ChatId::new());
+        replace(&path, &original, &edited).unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.blocks, edited);
+
+        let stale = replace(&path, &original, &original);
+        assert!(stale.is_err());
+        assert_eq!(load(&path).unwrap().blocks, edited);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
 }

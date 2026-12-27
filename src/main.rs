@@ -1,6 +1,7 @@
 mod acp;
 mod chat;
 mod dock;
+mod icons;
 mod keys;
 mod pane;
 mod screen;
@@ -16,7 +17,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(icons::Assets).run(move |cx| {
         init(cx);
         theme::init(cx);
         keys::bind_keys(cx);

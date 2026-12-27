@@ -104,6 +104,10 @@ impl Conversation {
     pub(crate) fn discard_pending(&mut self) {
         self.pending = None;
     }
+
+    pub(crate) fn set_blocks(&mut self, blocks: Vec<Block>) {
+        self.blocks = blocks;
+    }
 }
 
 pub(crate) fn validate_blocks(blocks: &[Block]) -> Result<(), ConversationError> {

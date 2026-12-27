@@ -1,3 +1,4 @@
+mod actions;
 pub(crate) mod component;
 pub(crate) mod conversation;
 mod view;
@@ -80,14 +81,25 @@ impl Chat {
         let workspace_subscription = cx.subscribe(&workspace, |this, _, event, cx| {
             this.on_workspace_event(event.clone(), cx)
         });
-        let viewer_subscription = cx.subscribe(&viewer, |this, _, event, cx| match event {
-            ConversationViewEvent::OpenBranch(branch) => {
-                cx.emit(ChatEvent::OpenBranch {
-                    chat: this.id,
-                    branch: branch.clone(),
-                });
-            }
-        });
+        let viewer_subscription = cx.subscribe_in(
+            &viewer,
+            window,
+            |this, _, event, window, cx| match event {
+                ConversationViewEvent::OpenBranch(branch) => {
+                    cx.emit(ChatEvent::OpenBranch {
+                        chat: this.id,
+                        branch: branch.clone(),
+                    });
+                }
+                ConversationViewEvent::Fork(block) => this.fork_block(block.clone(), cx),
+                ConversationViewEvent::Edit(block) => {
+                    this.open_edit_dialog(block.clone(), window, cx)
+                }
+                ConversationViewEvent::Delete(block) => {
+                    this.confirm_delete_block(block.clone(), window, cx)
+                }
+            },
+        );
         let mut chat = Self {
             id,
             workspace,
