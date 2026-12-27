@@ -195,8 +195,11 @@ impl Chat {
             status_text,
             error,
         };
-        self.viewer
-            .update(cx, |viewer, cx| viewer.set_empty_text(empty_text, cx));
+        let actions_enabled = self.block_actions_allowed(cx);
+        self.viewer.update(cx, |viewer, cx| {
+            viewer.set_empty_text(empty_text, cx);
+            viewer.set_actions_enabled(actions_enabled, cx);
+        });
         self.composer
             .update(cx, |composer, cx| composer.set_props(props, cx));
     }
@@ -210,9 +213,13 @@ impl Chat {
     pub(super) fn sync_pending_view(&mut self, cx: &mut Context<Self>) {
         let pending = self.conversation.pending().cloned();
         let streaming = self.workspace.read(cx).is_streaming_for(self.id);
-        self.viewer.update(cx, |viewer, cx| match pending {
-            Some(block) => viewer.update_pending(&block, streaming, cx),
-            None => viewer.finish_pending(cx),
+        let actions_enabled = self.block_actions_allowed(cx);
+        self.viewer.update(cx, |viewer, cx| {
+            viewer.set_actions_enabled(actions_enabled, cx);
+            match pending {
+                Some(block) => viewer.update_pending(&block, streaming, cx),
+                None => viewer.finish_pending(cx),
+            }
         });
     }
 

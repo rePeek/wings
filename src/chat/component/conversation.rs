@@ -27,6 +27,7 @@ pub(crate) struct ConversationView {
     scroll: Entity<MessageScrollerState>,
     empty_text: Option<SharedString>,
     pending: Option<BlockId>,
+    actions_enabled: bool,
 }
 
 impl ConversationView {
@@ -37,7 +38,23 @@ impl ConversationView {
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             empty_text: None,
             pending: None,
+            actions_enabled: true,
         }
+    }
+
+    pub(crate) fn set_actions_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.actions_enabled == enabled {
+            return;
+        }
+        self.actions_enabled = enabled;
+        for card in self.cards.iter() {
+            card.update(cx, |card, cx| {
+                if card.set_actions_enabled(enabled) {
+                    cx.notify();
+                }
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_empty_text(&mut self, text: Option<SharedString>, cx: &mut Context<Self>) {
@@ -52,11 +69,21 @@ impl ConversationView {
         let next_len = blocks.len();
         let scroll = self.scroll.downgrade();
         let mut subscriptions = Vec::with_capacity(next_len);
+        let actions_enabled = self.actions_enabled;
         let next = blocks
             .iter()
             .enumerate()
             .map(|(row, block)| {
-                let card = cx.new(|_| Card::new(block.clone(), scroll.clone(), row, false, false));
+                let card = cx.new(|_| {
+                    Card::new(
+                        block.clone(),
+                        scroll.clone(),
+                        row,
+                        false,
+                        false,
+                        actions_enabled,
+                    )
+                });
                 subscriptions.push(self.subscribe_card(&card, cx));
                 card
             })
@@ -191,7 +218,17 @@ impl ConversationView {
     fn append(&mut self, block: &Block, streaming: bool, pending: bool, cx: &mut Context<Self>) {
         let row = self.cards.len();
         let scroll = self.scroll.downgrade();
-        let card = cx.new(|_| Card::new(block.clone(), scroll, row, streaming, pending));
+        let actions_enabled = self.actions_enabled;
+        let card = cx.new(|_| {
+            Card::new(
+                block.clone(),
+                scroll,
+                row,
+                streaming,
+                pending,
+                actions_enabled,
+            )
+        });
         let subscription = self.subscribe_card(&card, cx);
         let mut next = (*self.cards).clone();
         next.push(card);

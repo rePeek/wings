@@ -29,6 +29,7 @@ pub(crate) struct Card {
     collapsed: bool,
     streaming: bool,
     pending: bool,
+    actions_enabled: bool,
     scroll: WeakEntity<MessageScrollerState>,
     row: usize,
 }
@@ -40,12 +41,14 @@ impl Card {
         row: usize,
         streaming: bool,
         pending: bool,
+        actions_enabled: bool,
     ) -> Self {
         Self {
             block,
             collapsed: false,
             streaming,
             pending,
+            actions_enabled,
             scroll,
             row,
         }
@@ -63,6 +66,9 @@ impl Card {
         pending: bool,
     ) -> bool {
         let mut changed = self.row != row;
+        if changed {
+            self.row = row;
+        }
         if self.block != block {
             self.block = block;
             changed = true;
@@ -75,6 +81,14 @@ impl Card {
 
     pub(super) fn set_row(&mut self, row: usize) {
         self.row = row;
+    }
+
+    pub(super) fn set_actions_enabled(&mut self, enabled: bool) -> bool {
+        if self.actions_enabled == enabled {
+            return false;
+        }
+        self.actions_enabled = enabled;
+        true
     }
 
     pub(super) fn finish_streaming(&mut self) -> bool {
@@ -151,7 +165,7 @@ impl Card {
             row.into_any_element()
         });
         let actions = (!self.collapsed).then(|| {
-            let disabled = self.streaming || self.pending;
+            let disabled = self.streaming || self.pending || !self.actions_enabled;
             let block_id = self.block.id.clone();
             let fork_id = block_id.clone();
             let delete_id = block_id.clone();

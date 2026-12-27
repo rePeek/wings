@@ -1,26 +1,22 @@
-use gpui_kit::assets::__private::{AssetSource, GitFork, Pencil, Result, SharedString};
+use gpui_kit::assets::{Assets as DefaultAssets, icon_assets};
+use gpui_kit::*;
 use std::borrow::Cow;
+
+icon_assets!(ExtraAssets, [GitFork, Pencil]);
 
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        for icon in [&GitFork, &Pencil] {
-            if path == icon.0 {
-                return Ok(Some(Cow::Borrowed(icon.1)));
-            }
+        if let Some(bytes) = ExtraAssets.load(path)? {
+            return Ok(Some(bytes));
         }
-        gpui_kit::assets::Assets.load(path)
+        DefaultAssets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut paths = Vec::new();
-        for icon in [&GitFork, &Pencil] {
-            if icon.0.starts_with(path) {
-                paths.push(SharedString::from(icon.0));
-            }
-        }
-        for item in gpui_kit::assets::Assets.list(path)? {
+        let mut paths = ExtraAssets.list(path)?;
+        for item in DefaultAssets.list(path)? {
             if !paths.contains(&item) {
                 paths.push(item);
             }

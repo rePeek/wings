@@ -1,4 +1,4 @@
-use super::conversation::{BlockId, storage};
+use super::conversation::{BlockId, ConversationError, storage};
 use super::{Chat, ChatEvent, ChatId};
 use crate::workspace::AgentError;
 use gpui_kit::{
@@ -6,15 +6,14 @@ use gpui_kit::{
         ActiveTheme, WindowExt,
         button::{Button, ButtonVariants},
         dialog::{DialogAction, DialogClose, DialogFooter},
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Textarea, TextareaState},
     },
     *,
 };
 use std::cell::Cell;
-use std::fs;
 
 impl Chat {
-    fn block_actions_allowed(&self, cx: &App) -> bool {
+    pub(super) fn block_actions_allowed(&self, cx: &App) -> bool {
         self.conversation.pending().is_none()
             && !self.workspace.read(cx).is_streaming_for(self.id)
     }
@@ -40,12 +39,9 @@ impl Chat {
         let mut next = expected.clone();
         next[index].branches.push(branch);
         let updated = next[index].clone();
-        if let Err(error) = storage::replace(&branch_path, &[], &[]) {
-            self.report_action_error(error.to_string(), cx);
-            return;
-        }
-        if let Err(error) = storage::replace(&self.conversation_path, &expected, &next) {
-            let _ = fs::remove_file(&branch_path);
+        if let Err(error) =
+            storage::fork(&self.conversation_path, &branch_path, &expected, &next)
+        {
             self.report_action_error(error.to_string(), cx);
             return;
         }
@@ -79,8 +75,9 @@ impl Chat {
             return;
         };
         let question = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .placeholder("Question")
+                .auto_grow(2, 6)
                 .default_value(block.question)
         });
         let answer = cx.new(|cx| {
@@ -117,7 +114,11 @@ impl Chat {
                                         .text_color(cx.theme().muted_foreground)
                                         .child("Question"),
                                 )
-                                .child(Input::new(&question).w_full()),
+                                .child(
+                                    Textarea::new(&question)
+                                        .appearance(false)
+                                        .w_full(),
+                                ),
                         )
                         .child(
                             div()
@@ -149,12 +150,12 @@ impl Chat {
                 .on_ok(move |_, _, cx| {
                     let question = question_value.read(cx).value().to_string();
                     let answer = answer_value.read(cx).value().to_string();
-                    if let Some(chat) = chat.upgrade() {
-                        let _ = chat.update(cx, |chat, cx| {
-                            chat.edit_block(block_id.clone(), question, answer, cx);
-                        });
-                    }
-                    true
+                    chat.upgrade().is_none_or(|chat| {
+                        chat.update(cx, |chat, cx| {
+                            chat.edit_block(block_id.clone(), question, answer, cx)
+                        })
+                        .is_ok()
+                    })
                 })
         });
     }
@@ -165,23 +166,27 @@ impl Chat {
         question: String,
         answer: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), ConversationError> {
         if !self.block_actions_allowed(cx) {
-            return;
+            let error = ConversationError::new(
+                "Block actions are unavailable while a response is running",
+            );
+            self.report_action_error(error.to_string(), cx);
+            return Err(error);
         }
         let expected = self.conversation.blocks().to_vec();
         let Some(index) = expected.iter().position(|block| block.id == block_id) else {
-            return;
+            return Ok(());
         };
         let mut next = expected.clone();
         next[index].question = question;
         next[index].answer = answer;
         if next == expected {
-            return;
+            return Ok(());
         }
         if let Err(error) = storage::replace(&self.conversation_path, &expected, &next) {
             self.report_action_error(error.to_string(), cx);
-            return;
+            return Err(error);
         }
         let updated = next[index].clone();
         self.conversation.set_blocks(next);
@@ -189,6 +194,7 @@ impl Chat {
         self.viewer
             .update(cx, |viewer, cx| viewer.replace_block(&updated, cx));
         self.notify(cx);
+        Ok(())
     }
 
     pub(super) fn confirm_delete_block(
@@ -232,38 +238,48 @@ impl Chat {
                         ),
                 )
                 .on_ok(move |_, _, cx| {
-                    if let Some(chat) = chat.upgrade() {
-                        let _ = chat.update(cx, |chat, cx| {
-                            chat.delete_block(block_id.clone(), cx);
-                        });
-                    }
-                    true
+                    chat.upgrade().is_none_or(|chat| {
+                        chat.update(cx, |chat, cx| {
+                            chat.delete_block(block_id.clone(), cx)
+                        })
+                        .is_ok()
+                    })
                 })
         });
     }
 
-    pub(super) fn delete_block(&mut self, block_id: BlockId, cx: &mut Context<Self>) {
+    pub(super) fn delete_block(
+        &mut self,
+        block_id: BlockId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ConversationError> {
         if !self.block_actions_allowed(cx) {
-            return;
+            let error = ConversationError::new(
+                "Block actions are unavailable while a response is running",
+            );
+            self.report_action_error(error.to_string(), cx);
+            return Err(error);
         }
         let expected = self.conversation.blocks().to_vec();
         let Some(index) = expected.iter().position(|block| block.id == block_id) else {
-            return;
+            return Ok(());
         };
         if !expected[index].branches.is_empty() {
-            self.report_action_error("Cannot delete a block with branches", cx);
-            return;
+            let error = ConversationError::new("Cannot delete a block with branches");
+            self.report_action_error(error.to_string(), cx);
+            return Err(error);
         }
         let mut next = expected.clone();
         next.remove(index);
         if let Err(error) = storage::replace(&self.conversation_path, &expected, &next) {
             self.report_action_error(error.to_string(), cx);
-            return;
+            return Err(error);
         }
         self.conversation.set_blocks(next);
         self.conversation_error = None;
         self.viewer
             .update(cx, |viewer, cx| viewer.remove_block(&block_id, cx));
         self.notify(cx);
+        Ok(())
     }
 }

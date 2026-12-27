@@ -131,6 +131,20 @@ pub(crate) fn replace(
     write_all(path, blocks)
 }
 
+pub(crate) fn fork(
+    parent_path: &Path,
+    branch_path: &Path,
+    expected: &[Block],
+    blocks: &[Block],
+) -> Result<(), ConversationError> {
+    replace(branch_path, &[], &[])?;
+    if let Err(error) = replace(parent_path, expected, blocks) {
+        let _ = fs::remove_file(branch_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn write_all(path: &Path, blocks: &[Block]) -> Result<(), ConversationError> {
     let mut contents = Vec::new();
     for block in blocks {
@@ -199,5 +213,69 @@ mod tests {
         assert_eq!(load(&path).unwrap().blocks, edited);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn replace_preserves_multiline_content_and_delete() {
+        let path = temp_path();
+        let first = Block {
+            id: super::super::BlockId::next(),
+            branches: Vec::new(),
+            question: "line 1\n\tline 2\n\nline 4".into(),
+            answer: "answer line 1\n\tanswer line 2".into(),
+        };
+        let second = Block {
+            id: super::super::BlockId::next(),
+            branches: Vec::new(),
+            question: "second".into(),
+            answer: "answer".into(),
+        };
+        let original = vec![first.clone(), second.clone()];
+        replace(&path, &[], &original).unwrap();
+
+        let mut edited = original.clone();
+        edited[0].question = "edited line 1\n\tedited line 2".into();
+        edited[0].answer = "edited answer 1\nedited answer 2".into();
+        replace(&path, &original, &edited).unwrap();
+        assert_eq!(load(&path).unwrap().blocks, edited);
+
+        let after_delete = vec![edited[1].clone()];
+        replace(&path, &edited, &after_delete).unwrap();
+        assert_eq!(load(&path).unwrap().blocks, after_delete);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn fork_rolls_back_branch_file_when_parent_conflicts() {
+        let parent = temp_path();
+        let branch = parent.with_file_name("branch.jsonl");
+        let original = vec![Block {
+            id: super::super::BlockId::next(),
+            branches: Vec::new(),
+            question: "question".into(),
+            answer: "answer".into(),
+        }];
+        replace(&parent, &[], &original).unwrap();
+
+        let mut external = original.clone();
+        external[0].answer = "external edit".into();
+        replace(&parent, &original, &external).unwrap();
+
+        let mut forked = original.clone();
+        forked[0].branches.push(ChatId::new());
+        let result = fork(&parent, &branch, &original, &forked);
+        assert!(result.is_err());
+        assert!(!branch.exists());
+        assert_eq!(load(&parent).unwrap().blocks, external);
+
+        let branch_id = forked[0].branches[0];
+        fork(&parent, &branch, &external, &forked).unwrap();
+        assert!(branch.exists());
+        assert_eq!(load(&branch).unwrap().blocks, Vec::<Block>::new());
+        assert_eq!(load(&parent).unwrap().blocks, forked);
+        assert_eq!(forked[0].branches, vec![branch_id]);
+
+        let _ = fs::remove_dir_all(parent.parent().unwrap());
     }
 }
