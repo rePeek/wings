@@ -10,7 +10,7 @@ pub(crate) struct Loaded {
 }
 
 pub(crate) fn load(path: &Path) -> Result<Loaded, ConversationError> {
-    let contents = match fs::read_to_string(path) {
+    let contents = match fs::read(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Loaded {
@@ -26,17 +26,19 @@ pub(crate) fn load(path: &Path) -> Result<Loaded, ConversationError> {
         }
     };
 
-    let lines: Vec<&str> = contents.lines().collect();
+    let lines: Vec<&[u8]> = contents.split(|byte| *byte == b'\n').collect();
     let mut blocks = Vec::new();
     let mut warning = None;
     for (index, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        match serde_json::from_str::<Block>(line) {
+        match serde_json::from_slice::<Block>(line) {
             Ok(block) => blocks.push(block),
             Err(error) => {
-                let is_last = lines[index + 1..].iter().all(|line| line.trim().is_empty());
+                let is_last = lines[index + 1..]
+                    .iter()
+                    .all(|line| line.iter().all(|byte| byte.is_ascii_whitespace()));
                 if is_last {
                     warning = Some(format!(
                         "Ignored a damaged last conversation record: {error}"

@@ -94,7 +94,6 @@ pub(crate) struct SessionSetup {
     pub(crate) connection: Connection,
     pub(crate) config_options: Option<Vec<acp::SessionConfigOption>>,
     pub(crate) kind: SessionKind,
-    pub(crate) replay: Vec<DispatchItem>,
 }
 
 pub(crate) struct ActiveTurn {
@@ -183,6 +182,14 @@ impl Chat {
         self.notify(cx);
     }
 
+    pub(super) fn turn_is_streaming(&self) -> bool {
+        matches!(self.status, ChatStatus::Executing | ChatStatus::Cancelling)
+            && self
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.unsent.is_none())
+    }
+
     pub(crate) fn on_disconnected(&mut self, error: Option<AgentError>, cx: &mut Context<Self>) {
         let was_loading = self.status == ChatStatus::Loading;
         self.cancel_permissions(cx);
@@ -195,7 +202,7 @@ impl Chat {
                     .as_ref()
                     .is_some_and(|turn| turn.unsent.is_none()));
         if answer_in_flight {
-            self.history_incomplete = true;
+            self.turn_incomplete = true;
         }
         self.status = ChatStatus::Disconnected;
         if self
@@ -207,17 +214,21 @@ impl Chat {
             self.restore_unsent_prompt(reason, cx);
         } else if self.active_turn.is_some() {
             let reason = error.unwrap_or_else(|| AgentError::new("The connection dropped."));
-            let mut message = format!("{reason} The agent may still be processing your message.");
+            self.error = Some(AgentError::new(format!(
+                "{reason} The agent may still be processing your message."
+            )));
             if let Err(save_error) = self.save_pending(cx) {
-                message.push_str(&format!(" Could not save conversation: {save_error}"));
+                self.conversation_error = Some(AgentError::new(format!(
+                    "Could not save conversation: {save_error}"
+                )));
             }
-            self.error = Some(AgentError::new(message));
             self.clear_active_turn(cx);
         } else if let Some(error) = error {
             self.error = Some(error);
         } else if was_loading {
             self.error = Some(AgentError::new("The connection dropped."));
         }
+        self.sync_pending_view(cx);
         self.notify(cx);
     }
 
@@ -238,13 +249,13 @@ impl Chat {
                 self.config_options = update.config_options;
                 self.notify(cx);
             }
-            acp::SessionUpdate::AgentMessageChunk(chunk) if self.status != ChatStatus::Loading => {
+            acp::SessionUpdate::AgentMessageChunk(chunk)
+                if self.turn_is_streaming() && self.conversation.pending().is_some() =>
+            {
                 if let acp::ContentBlock::Text(text) = chunk.content {
-                    if self.conversation.pending().is_some() {
-                        self.conversation.append_answer(&text.text);
-                        self.sync_conversation_view(cx);
-                        self.notify(cx);
-                    }
+                    self.conversation.append_answer(&text.text);
+                    self.sync_pending_view(cx);
+                    self.notify(cx);
                 }
             }
             _ => {}
@@ -261,29 +272,18 @@ impl Chat {
             return;
         }
         self.cancel_permissions(cx);
-        let failure = match result {
-            Err(error) => {
-                self.history_incomplete = true;
-                Some(AgentError::from_any(error))
-            }
+        self.error = match result {
+            Err(error) => Some(AgentError::from_any(error)),
             Ok(_) => None,
         };
         if let Err(save_error) = self.save_pending(cx) {
-            let message = match failure {
-                Some(error) => {
-                    format!(
-                        "{} Could not save conversation: {save_error}",
-                        error.message()
-                    )
-                }
-                None => format!("Could not save conversation: {save_error}"),
-            };
-            self.error = Some(AgentError::new(message));
-        } else if let Some(error) = failure {
-            self.error = Some(error);
+            self.conversation_error = Some(AgentError::new(format!(
+                "Could not save conversation: {save_error}"
+            )));
         }
         self.status = ChatStatus::Idle;
         self.clear_active_turn(cx);
+        self.sync_pending_view(cx);
         self.notify(cx);
     }
 
@@ -305,6 +305,7 @@ impl Chat {
             return;
         };
         active.unsent.take();
+        self.sync_pending_view(cx);
         self.notify(cx);
     }
 
@@ -320,7 +321,8 @@ impl Chat {
         let draft = content_text(&content);
         self.active_turn = None;
         self.conversation.discard_pending();
-        self.sync_conversation_view(cx);
+        self.viewer
+            .update(cx, |viewer, cx| viewer.discard_pending(cx));
         self.restore_draft_text(draft, cx);
     }
 
@@ -350,17 +352,7 @@ impl Chat {
             connection,
             config_options: setup.response.config_options,
             kind: SessionKind::New,
-            replay: Vec::new(),
         })
-    }
-
-    fn should_resume(
-        can_load: bool,
-        can_resume: bool,
-        history_incomplete: bool,
-        prefer_load: bool,
-    ) -> bool {
-        can_resume && (!can_load || (!prefer_load && !history_incomplete))
     }
 
     pub(super) async fn restore_session(
@@ -368,8 +360,6 @@ impl Chat {
         session: acp::SessionId,
         working_dir: std::path::PathBuf,
         mcp_servers: Vec<acp::McpServer>,
-        history_incomplete: bool,
-        prefer_load: bool,
     ) -> Result<SessionSetup, AgentError> {
         let connection = acp.connection().await.map_err(AgentError::new)?;
         let can_load = connection.supports_load();
@@ -379,8 +369,8 @@ impl Chat {
                 "The agent does not support loading this session.",
             ));
         }
-        let resume = Self::should_resume(can_load, can_resume, history_incomplete, prefer_load);
-        let (mut active, config_options) = if resume {
+        let resume = can_resume;
+        let (mut active, mut config_options) = if resume {
             let setup = connection
                 .to()
                 .resume_session_from(
@@ -403,13 +393,11 @@ impl Chat {
                 .map_err(AgentError::from_any)?;
             (setup.session, setup.response.config_options)
         };
-        let replay = if resume {
-            Vec::new()
-        } else {
-            collect_replay(&mut active)
+        if !resume {
+            consume_replay(&mut active, &mut config_options)
                 .await
-                .map_err(AgentError::from_any)?
-        };
+                .map_err(AgentError::from_any)?;
+        }
         Ok(SessionSetup {
             session: active,
             connection,
@@ -419,23 +407,26 @@ impl Chat {
             } else {
                 SessionKind::Loaded
             },
-            replay,
         })
     }
 }
 
-async fn collect_replay(
+async fn consume_replay(
     session: &mut ActiveSession<'static, AgentRole>,
-) -> Result<Vec<DispatchItem>, Error> {
-    let mut items = Vec::new();
+    config_options: &mut Option<Vec<acp::SessionConfigOption>>,
+) -> Result<(), Error> {
     while let Some(message) = try_read_update(session) {
-        if let SessionMessage::Message(dispatch) = message?
-            && let Some(item) = dispatch_item(dispatch).await?
-        {
-            items.push(item);
+        if let SessionMessage::Message(dispatch) = message? {
+            match dispatch_item(dispatch).await? {
+                Some(DispatchItem::Update(acp::SessionUpdate::ConfigOptionUpdate(update))) => {
+                    *config_options = Some(update.config_options);
+                }
+                Some(DispatchItem::Permission(permission)) => permission.select(None),
+                _ => {}
+            }
         }
     }
-    Ok(items)
+    Ok(())
 }
 
 fn content_text(content: &[acp::ContentBlock]) -> String {

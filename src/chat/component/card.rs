@@ -41,19 +41,26 @@ impl Card {
     }
 
     pub(super) fn set_block(&mut self, block: Block, row: usize, streaming: bool) -> bool {
-        let mut changed = self.row != row || self.streaming != streaming;
+        let mut changed = self.row != row;
         if self.block != block {
             self.block = block;
             changed = true;
         }
-        if self.streaming != streaming {
-            self.streaming = streaming;
-            if streaming && self.collapsed {
-                self.collapsed = false;
-                changed = true;
-            }
+        if self.set_streaming(streaming) {
+            changed = true;
         }
         changed
+    }
+
+    pub(super) fn set_streaming(&mut self, streaming: bool) -> bool {
+        if self.streaming == streaming {
+            return false;
+        }
+        self.streaming = streaming;
+        if streaming && self.collapsed {
+            self.collapsed = false;
+        }
+        true
     }
 
     pub(super) fn set_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {

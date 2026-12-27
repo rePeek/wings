@@ -37,6 +37,8 @@ pub(crate) struct Chat {
     config_options: Vec<SessionConfigOption>,
     status: ChatStatus,
     conversation: Conversation,
+    conversation_ready: bool,
+    conversation_error: Option<AgentError>,
     active_turn: Option<ActiveTurn>,
     error: Option<AgentError>,
     permission_queue: PermissionQueue,
@@ -45,7 +47,7 @@ pub(crate) struct Chat {
     running: Option<RunningSession>,
     task_generation: u64,
     setup_generation: u64,
-    history_incomplete: bool,
+    turn_incomplete: bool,
 
     viewer: Entity<ConversationView>,
     composer: Entity<Composer>,
@@ -75,6 +77,8 @@ impl Chat {
             config_options: Vec::new(),
             status: ChatStatus::Idle,
             conversation: Conversation::new(),
+            conversation_ready: true,
+            conversation_error: None,
             active_turn: None,
             error: None,
             permission_queue: PermissionQueue::new(),
@@ -82,7 +86,7 @@ impl Chat {
             running: None,
             task_generation: 0,
             setup_generation: 0,
-            history_incomplete: false,
+            turn_incomplete: false,
             viewer,
             composer,
             _composer: composer_subscription,
@@ -145,7 +149,9 @@ impl Chat {
             config_options: self.config_options.clone(),
             config_enabled: self.status == ChatStatus::Idle,
             turn_active: self.status.is_turn_active(),
-            can_send: self.status.is_ready_to_send() && self.workspace.is_some(),
+            can_send: self.status.is_ready_to_send()
+                && self.workspace.is_some()
+                && self.conversation_ready,
             cancelling: self.status == ChatStatus::Cancelling,
             status_text,
             error,
@@ -162,15 +168,19 @@ impl Chat {
         self.notify(cx);
     }
 
-    pub(super) fn sync_conversation_view(&mut self, cx: &mut Context<Self>) {
-        let mut blocks = self.conversation.blocks().to_vec();
-        let streaming = self.conversation.pending().map(|block| block.id.clone());
-        if let Some(pending) = self.conversation.pending() {
-            blocks.push(pending.clone());
-        }
-        self.viewer.update(cx, |viewer, cx| {
-            viewer.sync_blocks(&blocks, streaming.as_ref(), cx)
+    pub(super) fn sync_pending_view(&mut self, cx: &mut Context<Self>) {
+        let pending = self.conversation.pending().cloned();
+        let streaming = self.turn_is_streaming();
+        self.viewer.update(cx, |viewer, cx| match pending {
+            Some(block) => viewer.update_pending(&block, streaming, cx),
+            None => viewer.finish_pending(cx),
         });
+    }
+
+    pub(super) fn reset_conversation_view(&mut self, cx: &mut Context<Self>) {
+        let blocks = self.conversation.blocks().to_vec();
+        self.viewer
+            .update(cx, |viewer, cx| viewer.reset(&blocks, cx));
     }
 
     pub(super) fn save_pending(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -184,7 +194,9 @@ impl Chat {
             .ok_or_else(|| "No workspace is selected.".to_owned())?;
         storage::append(&path, &pending).map_err(|error| error.to_string())?;
         self.conversation.commit();
-        self.sync_conversation_view(cx);
+        self.conversation_error = None;
+        self.viewer
+            .update(cx, |viewer, cx| viewer.push(&pending, cx));
         Ok(())
     }
 
@@ -192,11 +204,13 @@ impl Chat {
         match storage::load(path) {
             Ok(loaded) => {
                 self.conversation = Conversation::from_blocks(loaded.blocks);
-                self.error = loaded.warning.map(AgentError::new);
+                self.conversation_ready = true;
+                self.conversation_error = loaded.warning.map(AgentError::new);
             }
             Err(error) => {
                 self.conversation = Conversation::new();
-                self.error = Some(AgentError::new(format!(
+                self.conversation_ready = false;
+                self.conversation_error = Some(AgentError::new(format!(
                     "Could not load conversation: {error}"
                 )));
             }
@@ -204,12 +218,16 @@ impl Chat {
     }
 
     fn submit_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.status.is_ready_to_send() || self.workspace.is_none() || text.trim().is_empty() {
+        if !self.status.is_ready_to_send()
+            || self.workspace.is_none()
+            || !self.conversation_ready
+            || text.trim().is_empty()
+        {
             return;
         }
         if self.conversation.pending().is_some() {
             if let Err(error) = self.save_pending(cx) {
-                self.error = Some(AgentError::new(format!(
+                self.conversation_error = Some(AgentError::new(format!(
                     "Could not save conversation: {error}"
                 )));
                 self.notify(cx);
@@ -226,17 +244,22 @@ impl Chat {
     }
 
     fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        if !self.status.is_ready_to_send() || self.workspace.is_none() || text.trim().is_empty() {
+        if !self.status.is_ready_to_send()
+            || self.workspace.is_none()
+            || !self.conversation_ready
+            || text.trim().is_empty()
+        {
             return false;
         }
         self.error = None;
+        self.turn_incomplete = false;
         self.conversation.begin(text.clone());
         let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
         self.start_turn(content);
-        self.sync_conversation_view(cx);
+        self.sync_pending_view(cx);
 
         if self.session_id().is_none() || self.status == ChatStatus::Disconnected {
-            self.start_session_setup(false, cx);
+            self.start_session_setup(cx);
         } else {
             self.dispatch_pending_prompt(cx);
         }
@@ -260,7 +283,6 @@ impl Chat {
             Ok(setup) => self.activate_session(setup, cx),
             Err(error) => {
                 if self.session_id().is_some() {
-                    self.history_incomplete = true;
                     self.on_disconnected(Some(error), cx);
                 } else {
                     self.status = ChatStatus::Idle;
@@ -276,7 +298,6 @@ impl Chat {
             connection,
             config_options,
             kind,
-            replay,
         } = setup;
         let session_id = session.session_id().clone();
         if kind == SessionKind::New {
@@ -309,13 +330,7 @@ impl Chat {
         self.stop_session_task(Some(&session_id), cx);
         self.setup_generation = self.setup_generation.wrapping_add(1);
         self.status = ChatStatus::Loading;
-        if kind != SessionKind::Resumed {
-            self.history_incomplete = false;
-        }
         self.error = None;
-        for item in replay {
-            self.apply_session_event(item, cx);
-        }
         if let Some(options) = config_options {
             self.config_options = options;
         } else if kind == SessionKind::New {
@@ -333,9 +348,11 @@ impl Chat {
         self.status = ChatStatus::Idle;
         self.config_options.clear();
         self.conversation = Conversation::new();
+        self.conversation_ready = true;
+        self.conversation_error = None;
         self.active_turn = None;
         self.error = None;
-        self.history_incomplete = false;
+        self.turn_incomplete = false;
     }
 
     pub(crate) fn open_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) -> bool {
@@ -351,7 +368,7 @@ impl Chat {
         }
         if self.conversation.pending().is_some() {
             if let Err(error) = self.save_pending(cx) {
-                self.error = Some(AgentError::new(format!(
+                self.conversation_error = Some(AgentError::new(format!(
                     "Could not save conversation: {error}"
                 )));
                 self.notify(cx);
@@ -363,9 +380,9 @@ impl Chat {
         let path = workspace.conversation_path();
         self.workspace = Some(workspace);
         self.load_conversation(&path);
-        self.sync_conversation_view(cx);
+        self.reset_conversation_view(cx);
         if self.session_id().is_some() {
-            self.start_session_setup(true, cx);
+            self.start_session_setup(cx);
         }
         self.notify(cx);
         true
@@ -393,13 +410,20 @@ impl Chat {
     }
 
     pub(crate) fn error(&self) -> Option<AgentError> {
-        self.error.clone().or_else(|| {
-            self.history_incomplete.then(|| {
-                AgentError::new(
-                    "The connection dropped while the agent was responding. Session history may be incomplete.",
-                )
-            })
-        })
+        let mut messages = Vec::new();
+        if let Some(error) = &self.conversation_error {
+            messages.push(error.message().to_owned());
+        }
+        if let Some(error) = &self.error {
+            messages.push(error.message().to_owned());
+        }
+        if self.turn_incomplete {
+            messages.push(
+                "The connection dropped while the agent was responding. The answer may be incomplete."
+                    .to_owned(),
+            );
+        }
+        (!messages.is_empty()).then(|| AgentError::new(messages.join(" ")))
     }
 
     fn dispatch_command(&mut self, command: SessionCommand, cx: &mut Context<Self>) {
@@ -411,7 +435,7 @@ impl Chat {
         self.on_disconnected(Some(AgentError::new("The agent is not connected.")), cx);
     }
 
-    fn start_session_setup(&mut self, prefer_load: bool, cx: &mut Context<Self>) {
+    fn start_session_setup(&mut self, cx: &mut Context<Self>) {
         let Some(working_dir) = self
             .workspace
             .as_ref()
@@ -423,23 +447,12 @@ impl Chat {
         let session_id = self.session_id().cloned();
         let acp = self.acp.clone();
         let mcp_servers = self.mcp_servers.clone();
-        let history_incomplete = self.history_incomplete;
         let generation = self.setup_generation;
         let chat = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             let setup = match session_id {
                 None => Chat::create_session(&acp, working_dir, mcp_servers).await,
-                Some(id) => {
-                    Chat::restore_session(
-                        &acp,
-                        id,
-                        working_dir,
-                        mcp_servers,
-                        history_incomplete,
-                        prefer_load,
-                    )
-                    .await
-                }
+                Some(id) => Chat::restore_session(&acp, id, working_dir, mcp_servers).await,
             };
             if let Some(chat) = chat.upgrade() {
                 chat.update(cx, |chat, cx| {
