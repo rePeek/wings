@@ -1,7 +1,6 @@
 use super::{Card, content_width};
 use crate::chat::conversation::{Block, BlockId};
 use gpui_kit::{
-    StyleRefinement,
     component::{
         ActiveTheme,
         message_scroller::{MessageScroller, MessageScrollerState},
@@ -10,11 +9,14 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
+const CONNECTOR_HEIGHT: f32 = 16.0;
+
 pub(crate) struct ConversationView {
     cards: Rc<Vec<Entity<Card>>>,
     scroll: Entity<MessageScrollerState>,
     empty_text: Option<SharedString>,
     pending: Option<BlockId>,
+    links: Rc<Vec<bool>>,
 }
 
 impl ConversationView {
@@ -24,6 +26,7 @@ impl ConversationView {
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             empty_text: None,
             pending: None,
+            links: Rc::new(Vec::new()),
         }
     }
 
@@ -43,6 +46,14 @@ impl ConversationView {
             .enumerate()
             .map(|(row, block)| cx.new(|_| Card::new(block.clone(), scroll.clone(), row, false)))
             .collect::<Vec<_>>();
+        let mut links = blocks
+            .windows(2)
+            .map(|pair| pair[1].parents.contains(&pair[0].id))
+            .collect::<Vec<_>>();
+        if next_len > 0 {
+            links.push(false);
+        }
+        self.links = Rc::new(links);
         self.cards = Rc::new(next);
         self.pending = None;
         if old_len == 0 && next_len == 0 {
@@ -127,21 +138,47 @@ impl ConversationView {
         let mut next = (*self.cards).clone();
         next.pop();
         self.cards = Rc::new(next);
+        let mut links = (*self.links).clone();
+        links.pop();
+        let prev_changed = if let Some(last) = links.last_mut() {
+            *last = false;
+            true
+        } else {
+            false
+        };
+        self.links = Rc::new(links);
         self.scroll.update(cx, |scroll, cx| {
             scroll.splice(old_len - 1..old_len, 0, cx);
         });
+        if prev_changed {
+            self.remeasure(old_len - 2, cx);
+        }
         cx.notify();
     }
 
     fn append(&mut self, block: &Block, streaming: bool, cx: &mut Context<Self>) {
         let row = self.cards.len();
+        let connected = row > 0
+            && self
+                .cards
+                .last()
+                .is_some_and(|previous| block.parents.contains(previous.read(cx).block_id()));
         let scroll = self.scroll.downgrade();
         let card = cx.new(|_| Card::new(block.clone(), scroll, row, streaming));
         let mut next = (*self.cards).clone();
         next.push(card);
         self.cards = Rc::new(next);
+        let mut links = (*self.links).clone();
+        if let Some(link) = links.last_mut() {
+            *link = connected;
+        }
+        links.push(false);
+        self.links = Rc::new(links);
         self.scroll.update(cx, |scroll, cx| {
             scroll.splice(row..row, 1, cx);
+            if row > 0 {
+                scroll.remeasure_items(row - 1..row, cx);
+            }
             scroll.remeasure_items(row..row + 1, cx);
         });
     }
@@ -197,11 +234,31 @@ impl Render for ConversationView {
         }
 
         let cards = self.cards.clone();
-        MessageScroller::new("conversation", self.scroll.clone(), move |ix, _, _| {
-            cards[ix].clone()
+        let links = self.links.clone();
+        MessageScroller::new("conversation", self.scroll.clone(), move |ix, _, cx| {
+            let connected = links.get(ix).copied().unwrap_or(false);
+            let row = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(cards[ix].clone());
+            if connected {
+                row.child(render_connector(cx))
+            } else {
+                row
+            }
         })
         .size_full()
-        .with_row_style(StyleRefinement::default().pb(px(8.)))
         .into_any_element()
     }
+}
+
+fn render_connector(cx: &App) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(CONNECTOR_HEIGHT))
+        .flex()
+        .justify_center()
+        .child(div().w(px(1.0)).h_full().bg(cx.theme().border))
 }
