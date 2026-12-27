@@ -328,6 +328,8 @@ impl Focusable for Chat {
 }
 
 impl PaneContent for Chat {
+    const NAME: &'static str = "chat";
+
     fn title(&self, _: &App) -> SharedString {
         "Chat".into()
     }

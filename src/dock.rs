@@ -29,6 +29,8 @@ impl Focusable for EmptyContent {
 }
 
 impl PaneContent for EmptyContent {
+    const NAME: &'static str = "empty";
+
     fn title(&self, _: &App) -> SharedString {
         "Wings".into()
     }

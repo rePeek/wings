@@ -7,6 +7,8 @@ use gpui_kit::{
 };
 
 pub(crate) trait PaneContent: Render + Focusable + 'static {
+    const NAME: &'static str;
+
     fn title(&self, cx: &App) -> SharedString;
 
     fn can_close(&self, _: &App) -> bool {
@@ -90,11 +92,16 @@ impl<V: PaneContent> Focusable for Pane<V> {
     }
 }
 
+pub(crate) enum PaneEvent {
+    Removed,
+}
+
 impl<V: PaneContent> EventEmitter<PanelEvent> for Pane<V> {}
+impl<V: PaneContent> EventEmitter<PaneEvent> for Pane<V> {}
 
 impl<V: PaneContent> BasePanel for Pane<V> {
     fn panel_name(&self) -> &'static str {
-        "Pane"
+        V::NAME
     }
 
     fn closable(&self, cx: &App) -> bool {
@@ -103,6 +110,10 @@ impl<V: PaneContent> BasePanel for Pane<V> {
 
     fn zoomable(&self, _: &App) -> bool {
         self.options.zoomable
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PaneEvent::Removed);
     }
 }
 

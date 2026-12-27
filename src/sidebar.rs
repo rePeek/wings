@@ -226,6 +226,8 @@ impl Focusable for Sidebar {
 }
 
 impl PaneContent for Sidebar {
+    const NAME: &'static str = "sidebar";
+
     fn title(&self, _: &App) -> SharedString {
         "Workspaces".into()
     }
