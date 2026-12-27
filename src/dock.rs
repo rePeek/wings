@@ -1,4 +1,4 @@
-use crate::content::ContentPanel;
+use crate::pane::{EmptyPane, Pane};
 use crate::screen::Screen;
 use crate::sidebar::Sidebar;
 use crate::workspace::Workspace;
@@ -12,9 +12,10 @@ pub(crate) fn new(
     screen: WeakEntity<Screen>,
     window: &mut Window,
     cx: &mut App,
-) -> (Entity<DockArea>, Entity<Sidebar>, Entity<ContentPanel>) {
+) -> (Entity<DockArea>, Entity<Sidebar>) {
     let sidebar = cx.new(|cx| Sidebar::new(workspace, screen, cx));
-    let content = cx.new(ContentPanel::new);
+    let empty = cx.new(EmptyPane::new);
+    let pane = cx.new(|cx| Pane::new(empty, window, cx));
     let (dock, skin) = DockSkin::dock_area("wings", Some(1), window, cx);
 
     skin.set_panel_style(PanelStyle::Auto, cx);
@@ -22,7 +23,7 @@ pub(crate) fn new(
     skin.set_split_divider_line_visible(false, cx);
 
     let left = DockLayout::tabs().panel_view(panel_handle(sidebar.clone()), cx);
-    let center = DockLayout::tabs().panel_view(panel_handle(content.clone()), cx);
+    let center = DockLayout::tabs().panel_view(panel_handle(pane), cx);
 
     dock.update(cx, |dock, cx| {
         dock.set_center(center, window, cx);
@@ -32,5 +33,5 @@ pub(crate) fn new(
         dock.set_locked(true, window, cx);
     });
 
-    (dock, sidebar, content)
+    (dock, sidebar)
 }

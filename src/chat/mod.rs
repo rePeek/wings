@@ -4,6 +4,7 @@ mod view;
 
 use self::component::{Composer, ComposerEvent, ComposerProps, ConversationView};
 use self::conversation::{Conversation, storage};
+use crate::pane::PaneContent;
 use crate::workspace::{AgentError, ChatStatus, Workspace, WorkspaceEvent};
 use agent_client_protocol::v1::schema as acp;
 use gpui_kit::*;
@@ -304,5 +305,15 @@ impl Chat {
 impl Focusable for Chat {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.read(cx).focus_handle(cx)
+    }
+}
+
+impl PaneContent for Chat {
+    fn title(&self, _: &App) -> SharedString {
+        "Chat".into()
+    }
+
+    fn can_close(&self, _: &App) -> bool {
+        Chat::can_close(self)
     }
 }

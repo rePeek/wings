@@ -1,7 +1,7 @@
 use crate::chat::Chat;
 use crate::chat::conversation::storage;
-use crate::content::ContentPanel;
 use crate::keys::{APP_CONTEXT, FocusChat, NewWorkspace, ToggleSidebar};
+use crate::pane::Pane;
 use crate::sidebar::Sidebar;
 use crate::workspace::{Workspace, WorkspaceRecord};
 use crate::{dock, titlebar};
@@ -10,7 +10,7 @@ use gpui_kit::{
         ActiveTheme, WindowExt,
         button::Button,
         dialog::{DialogAction, DialogClose, DialogFooter},
-        dock::{DockArea, DockPlacement},
+        dock::{DockArea, DockLayout, DockPlacement, panel_handle},
         notification::Notification,
     },
     *,
@@ -20,7 +20,6 @@ use std::path::PathBuf;
 pub(crate) struct Screen {
     dock: Entity<DockArea>,
     sidebar: Entity<Sidebar>,
-    content: Entity<ContentPanel>,
     workspace: Entity<Workspace>,
     chat: Option<Entity<Chat>>,
     _quit: Subscription,
@@ -34,11 +33,10 @@ impl Screen {
         cx: &mut Context<Self>,
     ) -> Self {
         let screen = cx.weak_entity();
-        let (dock, sidebar, content) = dock::new(workspace.clone(), screen, window, cx);
+        let (dock, sidebar) = dock::new(workspace.clone(), screen, window, cx);
         Self {
             dock,
             sidebar,
-            content,
             workspace,
             chat: None,
             _quit: quit,
@@ -174,8 +172,10 @@ impl Screen {
         let conversation_path = storage::path(&path, id.clone());
         let workspace = self.workspace.clone();
         let chat = cx.new(|cx| Chat::new(id, workspace, conversation_path, window, cx));
-        self.content
-            .update(cx, |content, cx| content.set_chat(chat.clone(), cx));
+        let pane = cx.new(|cx| Pane::new(chat.clone(), window, cx));
+        let layout = DockLayout::tabs().panel_view(panel_handle(pane), cx);
+        self.dock
+            .update(cx, |dock, cx| dock.set_center(layout, window, cx));
         self.chat = Some(chat);
         cx.notify();
     }
