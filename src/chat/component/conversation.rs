@@ -1,6 +1,7 @@
 use super::{Card, content_width};
 use crate::chat::conversation::{Block, BlockId};
 use gpui_kit::{
+    StyleRefinement,
     component::{
         ActiveTheme,
         message_scroller::{MessageScroller, MessageScrollerState},
@@ -249,6 +250,7 @@ impl Render for ConversationView {
                 row
             }
         })
+        .with_row_style(StyleRefinement::default().pb(px(0.)))
         .size_full()
         .into_any_element()
     }
