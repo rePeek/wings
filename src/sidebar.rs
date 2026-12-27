@@ -1,5 +1,4 @@
 use crate::pane::PaneContent;
-use crate::screen::Screen;
 use crate::workspace::{Workspace, WorkspaceRecord};
 use gpui_kit::{
     component::{
@@ -7,7 +6,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         dialog::{DialogAction, DialogClose, DialogFooter},
         input::{Input, InputState},
-        notification::Notification,
     },
     prelude::FluentBuilder,
     *,
@@ -17,10 +15,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
+pub(crate) enum SidebarEvent {
+    OpenWorkspace(PathBuf),
+    CreateWorkspace(String),
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+
 pub(crate) struct Sidebar {
     focus: FocusHandle,
     workspace: Entity<Workspace>,
-    screen: WeakEntity<Screen>,
     workspaces: Vec<PathBuf>,
     error: Option<SharedString>,
 }
@@ -33,11 +38,7 @@ fn workspace_name(path: &Path) -> String {
 }
 
 impl Sidebar {
-    pub(crate) fn new(
-        workspace: Entity<Workspace>,
-        screen: WeakEntity<Screen>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub(crate) fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         let (workspaces, error) = match WorkspaceRecord::list() {
             Ok(workspaces) => (workspaces, None),
             Err(error) => (Vec::new(), Some(SharedString::from(error.to_string()))),
@@ -45,13 +46,12 @@ impl Sidebar {
         Self {
             focus: cx.focus_handle(),
             workspace,
-            screen,
             workspaces,
             error,
         }
     }
 
-    fn refresh_workspaces(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_workspaces(&mut self, cx: &mut Context<Self>) {
         match WorkspaceRecord::list() {
             Ok(workspaces) => {
                 self.workspaces = workspaces;
@@ -109,9 +109,9 @@ impl Sidebar {
                 .when(!active, |this| {
                     this.hover(|style| style.bg(hover_bg).text_color(active_fg))
                 })
-                .on_click(move |_, window, cx| {
+                .on_click(move |_, _, cx| {
                     let path = path.clone();
-                    sidebar.update(cx, |sidebar, cx| sidebar.request_switch(path, window, cx));
+                    sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::OpenWorkspace(path)));
                 })
                 .child(name)
         });
@@ -139,15 +139,6 @@ impl Sidebar {
                 )
             })
             .children(rows)
-    }
-
-    fn request_switch(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(screen) = self.screen.upgrade() else {
-            return;
-        };
-        screen.update(cx, |screen, cx| {
-            screen.request_switch_workspace(path, window, cx);
-        });
     }
 
     pub(crate) fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -183,37 +174,11 @@ impl Sidebar {
                                 .child(Button::new("workspace-create").label("Create")),
                         ),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, _, cx| {
                     let sidebar = sidebar.clone();
-                    let Some(screen) = sidebar.read(cx).screen.upgrade() else {
-                        return false;
-                    };
-                    if !screen.read(cx).can_switch_workspace(cx) {
-                        window.push_notification(
-                            Notification::warning(
-                                "Cannot switch workspace while the agent is busy.",
-                            ),
-                            cx,
-                        );
-                        return false;
-                    }
                     let name = input_submit.read(cx).value().to_string();
-                    match WorkspaceRecord::create(&name) {
-                        Ok(workspace) => {
-                            let path = workspace.path().to_path_buf();
-                            sidebar.update(cx, |sidebar, cx| sidebar.refresh_workspaces(cx));
-                            window.defer(cx, move |window, cx| {
-                                sidebar.update(cx, |sidebar, cx| {
-                                    sidebar.request_switch(path, window, cx)
-                                });
-                            });
-                            true
-                        }
-                        Err(error) => {
-                            window.push_notification(Notification::error(error.to_string()), cx);
-                            false
-                        }
-                    }
+                    sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::CreateWorkspace(name)));
+                    true
                 })
         });
     }

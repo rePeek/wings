@@ -1,5 +1,4 @@
 use crate::pane::{Pane, PaneContent, PaneOptions};
-use crate::screen::Screen;
 use crate::sidebar::Sidebar;
 use crate::workspace::Workspace;
 use gpui_kit::{
@@ -54,11 +53,10 @@ impl Render for EmptyContent {
 
 pub(crate) fn new(
     workspace: Entity<Workspace>,
-    screen: WeakEntity<Screen>,
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<DockArea>, Entity<Sidebar>) {
-    let sidebar = cx.new(|cx| Sidebar::new(workspace, screen, cx));
+    let sidebar = cx.new(|cx| Sidebar::new(workspace, cx));
     let sidebar_pane = cx.new(|cx| {
         Pane::with_options(
             sidebar.clone(),

@@ -2,7 +2,7 @@ use crate::chat::{Chat, ChatEvent, ChatId};
 use crate::chat::conversation::storage;
 use crate::keys::{APP_CONTEXT, FocusChat, NewWorkspace, ToggleSidebar};
 use crate::pane::{Pane, PaneEvent};
-use crate::sidebar::Sidebar;
+use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::workspace::{Workspace, WorkspaceRecord};
 use crate::{dock, titlebar};
 use gpui_kit::{
@@ -33,6 +33,7 @@ pub(crate) struct Screen {
     workspace: Entity<Workspace>,
     chats: HashMap<ChatId, OpenChat>,
     focused_chat: Option<ChatId>,
+    _sidebar_events: Subscription,
     _quit: Subscription,
 }
 
@@ -43,14 +44,26 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let screen = cx.weak_entity();
-        let (dock, sidebar) = dock::new(workspace.clone(), screen, window, cx);
+        let (dock, sidebar) = dock::new(workspace.clone(), window, cx);
+        let sidebar_events = cx.subscribe_in(
+            &sidebar,
+            window,
+            |screen: &mut Screen, _, event: &SidebarEvent, window, cx| match event {
+                SidebarEvent::OpenWorkspace(path) => {
+                    screen.request_switch_workspace(path.clone(), window, cx);
+                }
+                SidebarEvent::CreateWorkspace(name) => {
+                    screen.create_workspace(name.clone(), window, cx);
+                }
+            },
+        );
         Self {
             dock,
             sidebar,
             workspace,
             chats: HashMap::new(),
             focused_chat: None,
+            _sidebar_events: sidebar_events,
             _quit: quit,
         }
     }
@@ -219,6 +232,34 @@ impl Screen {
     fn new_workspace(&mut self, _: &NewWorkspace, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.open_create_dialog(window, cx));
+    }
+
+    fn create_workspace(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_switch_workspace(cx) {
+            window.push_notification(
+                Notification::warning("Cannot switch workspace while the agent is busy."),
+                cx,
+            );
+            return;
+        }
+        match WorkspaceRecord::create(&name) {
+            Ok(workspace) => {
+                let path = workspace.path().to_path_buf();
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.refresh_workspaces(cx));
+                let screen = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    if let Some(screen) = screen.upgrade() {
+                        screen.update(cx, |screen, cx| {
+                            screen.request_switch_workspace(path, window, cx);
+                        });
+                    }
+                });
+            }
+            Err(error) => {
+                window.push_notification(Notification::error(error.to_string()), cx);
+            }
+        }
     }
 
     pub(crate) fn request_switch_workspace(
