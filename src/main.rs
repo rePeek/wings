@@ -7,7 +7,6 @@ mod pane;
 mod screen;
 mod sidebar;
 mod theme;
-mod titlebar;
 mod workspace;
 
 use self::acp::Acp;

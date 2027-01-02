@@ -170,7 +170,7 @@ impl Card {
             let fork_id = block_id.clone();
             let delete_id = block_id.clone();
             let edit_id = block_id;
-            let actions = div()
+            div()
                 .flex()
                 .items_center()
                 .gap_0p5()
@@ -215,8 +215,7 @@ impl Card {
                         .value(SharedString::from(self.block.answer.clone()))
                         .tooltip("Copy")
                         .accessibility_label("Copy"),
-                );
-            actions
+                )
         });
         if branches.is_none() && actions.is_none() {
             return None;

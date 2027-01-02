@@ -103,7 +103,7 @@ impl WorkspaceRecord {
     }
 
     pub(crate) fn main_chat(&self) -> Option<ChatId> {
-        self.config.main_chat.clone()
+        self.config.main_chat
     }
 
     pub fn set_session_id(&mut self, id: SessionId) -> Result<(), WorkspaceError> {
@@ -122,7 +122,7 @@ impl WorkspaceRecord {
                 dir.display()
             ))
         })?;
-        if let Some(id) = self.config.main_chat.clone() {
+        if let Some(id) = self.config.main_chat {
             return Ok(id);
         }
 

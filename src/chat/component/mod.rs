@@ -1,11 +1,13 @@
 mod card;
 mod composer;
 mod conversation;
+mod header;
 pub(crate) mod permission;
 
 pub(super) use card::{Card, CardEvent};
 pub(super) use composer::{Composer, ComposerEvent, ComposerProps};
 pub(super) use conversation::{ConversationView, ConversationViewEvent};
+pub(super) use header::render as render_header;
 
 use gpui_kit::{component::ActiveTheme, *};
 

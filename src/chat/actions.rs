@@ -14,8 +14,7 @@ use std::cell::Cell;
 
 impl Chat {
     pub(super) fn block_actions_allowed(&self, cx: &App) -> bool {
-        self.conversation.pending().is_none()
-            && !self.workspace.read(cx).is_streaming_for(self.id)
+        self.conversation.pending().is_none() && !self.workspace.read(cx).is_streaming_for(self.id)
     }
 
     fn report_action_error(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
@@ -39,9 +38,7 @@ impl Chat {
         let mut next = expected.clone();
         next[index].branches.push(branch);
         let updated = next[index].clone();
-        if let Err(error) =
-            storage::fork(&self.conversation_path, &branch_path, &expected, &next)
-        {
+        if let Err(error) = storage::fork(&self.conversation_path, &branch_path, &expected, &next) {
             self.report_action_error(error.to_string(), cx);
             return;
         }
@@ -114,11 +111,7 @@ impl Chat {
                                         .text_color(cx.theme().muted_foreground)
                                         .child("Question"),
                                 )
-                                .child(
-                                    Textarea::new(&question)
-                                        .appearance(false)
-                                        .w_full(),
-                                ),
+                                .child(Textarea::new(&question).appearance(false).w_full()),
                         )
                         .child(
                             div()
@@ -143,8 +136,7 @@ impl Chat {
                     DialogFooter::new()
                         .child(DialogClose::new().trigger(|button| button.label("Cancel")))
                         .child(
-                            DialogAction::new()
-                                .child(Button::new("block-edit-save").label("Save")),
+                            DialogAction::new().child(Button::new("block-edit-save").label("Save")),
                         ),
                 )
                 .on_ok(move |_, _, cx| {
@@ -168,9 +160,8 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Result<(), ConversationError> {
         if !self.block_actions_allowed(cx) {
-            let error = ConversationError::new(
-                "Block actions are unavailable while a response is running",
-            );
+            let error =
+                ConversationError::new("Block actions are unavailable while a response is running");
             self.report_action_error(error.to_string(), cx);
             return Err(error);
         }
@@ -231,18 +222,14 @@ impl Chat {
                         .child(DialogClose::new().trigger(|button| button.label("Cancel")))
                         .child(
                             DialogAction::new().child(
-                                Button::new("block-delete-confirm")
-                                    .danger()
-                                    .label("Delete"),
+                                Button::new("block-delete-confirm").danger().label("Delete"),
                             ),
                         ),
                 )
                 .on_ok(move |_, _, cx| {
                     chat.upgrade().is_none_or(|chat| {
-                        chat.update(cx, |chat, cx| {
-                            chat.delete_block(block_id.clone(), cx)
-                        })
-                        .is_ok()
+                        chat.update(cx, |chat, cx| chat.delete_block(block_id.clone(), cx))
+                            .is_ok()
                     })
                 })
         });
@@ -254,9 +241,8 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Result<(), ConversationError> {
         if !self.block_actions_allowed(cx) {
-            let error = ConversationError::new(
-                "Block actions are unavailable while a response is running",
-            );
+            let error =
+                ConversationError::new("Block actions are unavailable while a response is running");
             self.report_action_error(error.to_string(), cx);
             return Err(error);
         }

@@ -1,8 +1,11 @@
+use crate::keys::ToggleSidebar;
 use crate::pane::PaneContent;
 use crate::workspace::{Workspace, WorkspaceRecord};
 use gpui_kit::{
+    assets::IconName as FullIconName,
+    base::{InteractiveElementExt, StyledExt},
     component::{
-        ActiveTheme, IconName, Sizable, WindowExt,
+        ActiveTheme, Icon, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         dialog::{DialogAction, DialogClose, DialogFooter},
         input::{Input, InputState},
@@ -13,6 +16,7 @@ use gpui_kit::{
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 #[derive(Clone)]
@@ -28,6 +32,7 @@ pub(crate) struct Sidebar {
     workspace: Entity<Workspace>,
     workspaces: Vec<PathBuf>,
     error: Option<SharedString>,
+    drag: Rc<Cell<bool>>,
 }
 
 fn workspace_name(path: &Path) -> String {
@@ -35,6 +40,34 @@ fn workspace_name(path: &Path) -> String {
         Some(name) => name.to_owned(),
         None => path.to_string_lossy().into_owned(),
     }
+}
+
+fn attach_window_drag(header: Stateful<Div>, should_move: Rc<Cell<bool>>) -> Stateful<Div> {
+    let down = should_move.clone();
+    let up = should_move.clone();
+    header
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            down.set(!window.default_prevented());
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, _| {
+            up.set(false);
+        })
+        .on_mouse_move(move |event, window, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                should_move.set(false);
+                return;
+            }
+            if should_move.replace(false) {
+                cx.stop_active_drag(window);
+                window.start_window_move();
+            }
+        })
+        .on_double_click(|_, window, _| {
+            if !window.default_prevented() {
+                window.zoom_window();
+            }
+        })
 }
 
 impl Sidebar {
@@ -48,6 +81,7 @@ impl Sidebar {
             workspace,
             workspaces,
             error,
+            drag: Rc::new(Cell::new(false)),
         }
     }
 
@@ -62,26 +96,64 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = cx.entity();
-        div()
+    fn render_header(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.focus.clone();
+        let header = div()
+            .id("sidebar-header")
+            .h(px(52.))
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .border_b_1()
-            .border_color(cx.theme().tokens.sidebar_border)
+            .items_center()
+            .justify_between()
+            .px_3()
             .child(
-                Button::new("sidebar-new-workspace")
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(FullIconName::Feather).with_size(px(18.)))
+                    .child(div().text_sm().font_semibold().child("Wings")),
+            )
+            .child(
+                Button::new("sidebar-collapse")
                     .ghost()
                     .small()
-                    .w_full()
-                    .icon(IconName::Plus)
-                    .label("New workspace")
+                    .w(px(36.))
+                    .h(px(36.))
+                    .icon(IconName::PanelLeftClose)
+                    .accessibility_label("Collapse sidebar")
+                    .tooltip("Collapse sidebar")
                     .on_click(move |_, window, cx| {
-                        sidebar.update(cx, |sidebar, cx| sidebar.open_create_dialog(window, cx));
+                        focus.focus(window, cx);
+                        window.dispatch_action(Box::new(ToggleSidebar), cx);
                     }),
-            )
+            );
+        attach_window_drag(header, self.drag.clone())
+    }
+
+    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = cx.entity();
+        let hover_bg = cx.theme().sidebar_accent;
+        let radius = cx.theme().radius;
+        div().px_3().child(
+            div()
+                .id("sidebar-new-workspace")
+                .h(px(36.))
+                .w_full()
+                .px_2()
+                .rounded(radius)
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .on_click(move |_, window, cx| {
+                    sidebar.update(cx, |sidebar, cx| sidebar.open_create_dialog(window, cx));
+                })
+                .child(Icon::new(IconName::Plus).with_size(px(18.)))
+                .child("New workspace"),
+        )
     }
 
     fn render_workspaces(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -91,54 +163,87 @@ impl Sidebar {
         let active_fg = cx.theme().sidebar_accent_foreground;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
+        let radius = cx.theme().radius;
 
         let rows = self.workspaces.iter().map(|path| {
             let active = active_path.as_deref() == Some(path.as_path());
             let name = workspace_name(path);
             let path = path.clone();
             let sidebar = cx.entity();
+            let icon = if active {
+                IconName::FolderOpen
+            } else {
+                IconName::FolderClosed
+            };
             div()
                 .id(SharedString::from(format!("workspace-{name}")))
+                .h(px(36.))
                 .w_full()
                 .px_2()
-                .py_1()
-                .rounded(cx.theme().radius)
+                .rounded(radius)
+                .flex()
+                .items_center()
+                .gap_2()
                 .text_sm()
                 .cursor_pointer()
                 .when(active, |this| this.bg(active_bg).text_color(active_fg))
                 .when(!active, |this| {
-                    this.hover(|style| style.bg(hover_bg).text_color(active_fg))
+                    this.hover(move |style| style.bg(hover_bg).text_color(active_fg))
                 })
                 .on_click(move |_, _, cx| {
                     let path = path.clone();
                     sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::OpenWorkspace(path)));
                 })
-                .child(name)
+                .child(Icon::new(icon).with_size(px(18.)))
+                .child(div().flex_1().min_w_0().truncate().child(name))
         });
 
         div()
-            .id("sidebar-workspaces")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap_1()
-            .p_2()
-            .overflow_y_scroll()
-            .children(
-                self.error
-                    .clone()
-                    .map(|error| div().text_sm().text_color(danger).child(error)),
+            .px_3()
+            .pb_3()
+            .child(
+                div()
+                    .pt_4()
+                    .pb_1()
+                    .px_2()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(muted)
+                    .child("Workspaces"),
             )
-            .when(self.workspaces.is_empty() && self.error.is_none(), |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("No workspaces yet."),
-                )
-            })
-            .children(rows)
+            .child(
+                div()
+                    .id("sidebar-workspaces")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .children(self.error.clone().map(|error| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .text_color(danger)
+                            .child(error)
+                    }))
+                    .when(self.workspaces.is_empty() && self.error.is_none(), |this| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("No workspaces yet."),
+                        )
+                    })
+                    .children(rows),
+            )
     }
 
     pub(crate) fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,11 +310,14 @@ impl PaneContent for Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
+            .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .child(self.render_header(cx))
+            .child(self.render_actions(cx))
             .child(self.render_workspaces(cx))
     }
 }

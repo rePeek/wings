@@ -182,9 +182,11 @@ impl ConversationView {
     }
 
     pub(crate) fn replace_block(&mut self, block: &Block, cx: &mut Context<Self>) {
-        let Some(row) = self.cards.iter().position(|card| {
-            card.read(cx).block_id() == &block.id
-        }) else {
+        let Some(row) = self
+            .cards
+            .iter()
+            .position(|card| card.read(cx).block_id() == &block.id)
+        else {
             return;
         };
         let card = self.cards[row].clone();
@@ -243,7 +245,7 @@ impl ConversationView {
     fn subscribe_card(&self, card: &Entity<Card>, cx: &mut Context<Self>) -> Subscription {
         cx.subscribe(card, |_, _, event: &CardEvent, cx| match event {
             CardEvent::OpenBranch(chat) => {
-                cx.emit(ConversationViewEvent::OpenBranch(chat.clone()));
+                cx.emit(ConversationViewEvent::OpenBranch(*chat));
             }
             CardEvent::Fork(block) => cx.emit(ConversationViewEvent::Fork(block.clone())),
             CardEvent::Delete(block) => cx.emit(ConversationViewEvent::Delete(block.clone())),

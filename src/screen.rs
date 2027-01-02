@@ -1,10 +1,10 @@
-use crate::chat::{Chat, ChatEvent, ChatId};
 use crate::chat::conversation::storage;
+use crate::chat::{Chat, ChatEvent, ChatId};
+use crate::dock;
 use crate::keys::{APP_CONTEXT, FocusChat, GoBack, NewWorkspace, ToggleSidebar};
-use crate::pane::{Pane, PaneEvent};
+use crate::pane::{Pane, PaneEvent, PaneOptions};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::workspace::{Workspace, WorkspaceRecord};
-use crate::{dock, titlebar};
 use gpui_kit::{
     component::{
         ActiveTheme, WindowExt,
@@ -73,7 +73,10 @@ impl Screen {
 
     pub(crate) fn can_switch_workspace(&self, cx: &App) -> bool {
         self.workspace.read(cx).can_switch_workspace()
-            && self.chats.values().all(|open| open.chat.read(cx).can_close())
+            && self
+                .chats
+                .values()
+                .all(|open| open.chat.read(cx).can_close())
     }
 
     fn is_sidebar_visible(&self, cx: &App) -> bool {
@@ -84,6 +87,17 @@ impl Screen {
         self.dock.update(cx, |dock, cx| {
             dock.toggle_dock(DockPlacement::Left, window, cx);
         });
+        self.sync_chat_chrome(cx);
+    }
+
+    fn sync_chat_chrome(&mut self, cx: &mut Context<Self>) {
+        let sidebar_visible = self.is_sidebar_visible(cx);
+        let can_go_back = !self.history.is_empty();
+        for open in self.chats.values() {
+            open.chat.update(cx, |chat, cx| {
+                chat.set_chrome(sidebar_visible, can_go_back, cx);
+            });
+        }
     }
 
     fn focus_chat(&mut self, _: &FocusChat, window: &mut Window, cx: &mut Context<Self>) {
@@ -91,7 +105,11 @@ impl Screen {
             .focused_chat
             .and_then(|id| self.chats.get(&id))
             .filter(|open| self.pane_is_mounted(&open.pane, cx))
-            .or_else(|| self.chats.values().find(|open| self.pane_is_mounted(&open.pane, cx)))
+            .or_else(|| {
+                self.chats
+                    .values()
+                    .find(|open| self.pane_is_mounted(&open.pane, cx))
+            })
             .map(|open| open.chat.clone());
         if let Some(chat) = chat {
             chat.read(cx).focus_handle(cx).focus(window, cx);
@@ -124,6 +142,7 @@ impl Screen {
         self.mount_center(window, cx);
         self.focused_chat = Some(id);
         chat.read(cx).focus_handle(cx).focus(window, cx);
+        self.sync_chat_chrome(cx);
         cx.notify();
     }
 
@@ -165,6 +184,7 @@ impl Screen {
         if let Some(open) = self.chats.get(&branch) {
             open.chat.read(cx).focus_handle(cx).focus(window, cx);
         }
+        self.sync_chat_chrome(cx);
         cx.notify();
     }
 
@@ -202,6 +222,7 @@ impl Screen {
         {
             open.chat.read(cx).focus_handle(cx).focus(window, cx);
         }
+        self.sync_chat_chrome(cx);
         cx.notify();
     }
 
@@ -219,21 +240,32 @@ impl Screen {
         let conversation_path = storage::path(&path, id);
         let workspace = self.workspace.clone();
         let chat = cx.new(|cx| Chat::new(id, workspace, conversation_path, window, cx));
-        let pane = cx.new(|cx| Pane::new(chat.clone(), window, cx));
+        let pane = cx.new(|cx| {
+            Pane::with_options(
+                chat.clone(),
+                PaneOptions::new()
+                    .title_bar(false)
+                    .border(false)
+                    .zoomable(false),
+                window,
+                cx,
+            )
+        });
         let focus = pane.read(cx).focus_handle(cx);
         let focus_in = cx.on_focus_in(&focus, window, move |screen: &mut Screen, _, cx| {
             screen.focused_chat = Some(id);
             cx.notify();
         });
-        let events = cx.subscribe_in(
-            &chat,
-            window,
-            |screen, _, event: &ChatEvent, window, cx| match event {
-                ChatEvent::OpenBranch { chat, branch } => {
-                    screen.open_branch(*chat, *branch, window, cx);
-                }
-            },
-        );
+        let events =
+            cx.subscribe_in(
+                &chat,
+                window,
+                |screen, _, event: &ChatEvent, window, cx| match event {
+                    ChatEvent::OpenBranch { chat, branch } => {
+                        screen.open_branch(*chat, *branch, window, cx);
+                    }
+                },
+            );
         let pane_events = cx.subscribe_in(
             &pane,
             window,
@@ -242,13 +274,9 @@ impl Screen {
              _: &PaneEvent,
              _: &mut Window,
              cx: &mut Context<Screen>| {
-                let Some(id) = screen
-                    .chats
-                    .iter()
-                    .find_map(|(id, open)| {
-                        (open.pane.entity_id() == pane.entity_id()).then_some(*id)
-                    })
-                else {
+                let Some(id) = screen.chats.iter().find_map(|(id, open)| {
+                    (open.pane.entity_id() == pane.entity_id()).then_some(*id)
+                }) else {
                     return;
                 };
                 if screen.focused_chat == Some(id) {
@@ -348,7 +376,11 @@ impl Screen {
             self.switch_workspace(path, window, cx);
             return;
         }
-        if !self.chats.values().all(|open| open.chat.read(cx).can_close()) {
+        if !self
+            .chats
+            .values()
+            .all(|open| open.chat.read(cx).can_close())
+        {
             window.push_notification(
                 Notification::warning(
                     "Cannot switch workspace while a conversation has an unsaved answer.",
@@ -450,10 +482,6 @@ impl Render for Screen {
             .on_action(cx.listener(Self::focus_chat))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::new_workspace))
-            .child(titlebar::render(
-                self.is_sidebar_visible(cx),
-                !self.history.is_empty(),
-            ))
-            .child(div().flex_1().min_h_0().child(self.dock.clone()))
+            .child(self.dock.clone())
     }
 }

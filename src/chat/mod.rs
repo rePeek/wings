@@ -12,8 +12,7 @@ use crate::workspace::{AgentError, ChatStatus, Workspace, WorkspaceEvent};
 use agent_client_protocol::v1::schema as acp;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::path::PathBuf;
+use std::{cell::Cell, fmt, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -47,6 +46,9 @@ pub(crate) struct Chat {
     conversation_error: Option<AgentError>,
     viewer: Entity<ConversationView>,
     composer: Entity<Composer>,
+    sidebar_visible: bool,
+    can_go_back: bool,
+    drag: Rc<Cell<bool>>,
     _viewer: Subscription,
     _composer: Subscription,
     _workspace: Subscription,
@@ -81,14 +83,12 @@ impl Chat {
         let workspace_subscription = cx.subscribe(&workspace, |this, _, event, cx| {
             this.on_workspace_event(event.clone(), cx)
         });
-        let viewer_subscription = cx.subscribe_in(
-            &viewer,
-            window,
-            |this, _, event, window, cx| match event {
+        let viewer_subscription =
+            cx.subscribe_in(&viewer, window, |this, _, event, window, cx| match event {
                 ConversationViewEvent::OpenBranch(branch) => {
                     cx.emit(ChatEvent::OpenBranch {
                         chat: this.id,
-                        branch: branch.clone(),
+                        branch: *branch,
                     });
                 }
                 ConversationViewEvent::Fork(block) => this.fork_block(block.clone(), cx),
@@ -98,8 +98,7 @@ impl Chat {
                 ConversationViewEvent::Delete(block) => {
                     this.confirm_delete_block(block.clone(), window, cx)
                 }
-            },
-        );
+            });
         let mut chat = Self {
             id,
             workspace,
@@ -109,6 +108,9 @@ impl Chat {
             conversation_error: None,
             viewer,
             composer,
+            sidebar_visible: true,
+            can_go_back: false,
+            drag: Rc::new(Cell::new(false)),
             _viewer: viewer_subscription,
             _composer: composer_subscription,
             _workspace: workspace_subscription,
@@ -125,6 +127,28 @@ impl Chat {
 
     pub(crate) fn can_close(&self) -> bool {
         self.conversation.pending().is_none()
+    }
+
+    pub(crate) fn set_chrome(
+        &mut self,
+        sidebar_visible: bool,
+        can_go_back: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_visible != sidebar_visible || self.can_go_back != can_go_back {
+            self.sidebar_visible = sidebar_visible;
+            self.can_go_back = can_go_back;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn branch_latest(&mut self, cx: &mut Context<Self>) {
+        if !self.block_actions_allowed(cx) {
+            return;
+        }
+        if let Some(block) = self.conversation.blocks().last().cloned() {
+            self.fork_block(block.id, cx);
+        }
     }
 
     pub(crate) fn flush_pending(&mut self, cx: &mut Context<Self>) -> bool {

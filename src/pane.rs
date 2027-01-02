@@ -63,10 +63,6 @@ pub(crate) struct Pane<V> {
 }
 
 impl<V: PaneContent> Pane<V> {
-    pub(crate) fn new(content: Entity<V>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_options(content, PaneOptions::default(), window, cx)
-    }
-
     pub(crate) fn with_options(
         content: Entity<V>,
         options: PaneOptions,
