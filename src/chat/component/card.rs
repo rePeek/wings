@@ -221,12 +221,12 @@ impl Card {
         if branches.is_none() && actions.is_none() {
             return None;
         }
-        let mut footer = div().flex().items_center().gap_2();
+        let mut footer = div().w_full().flex().items_center().gap_2();
         if let Some(branches) = branches {
-            footer = footer.child(branches);
+            footer = footer.child(div().flex_1().min_w_0().child(branches));
         }
         if let Some(actions) = actions {
-            footer = footer.child(div().ml_auto().child(actions));
+            footer = footer.child(div().ml_auto().flex_shrink_0().child(actions));
         }
         Some(footer.into_any_element())
     }
