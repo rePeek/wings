@@ -1,6 +1,6 @@
 use crate::chat::{Chat, ChatEvent, ChatId};
 use crate::chat::conversation::storage;
-use crate::keys::{APP_CONTEXT, FocusChat, NewWorkspace, ToggleSidebar};
+use crate::keys::{APP_CONTEXT, FocusChat, GoBack, NewWorkspace, ToggleSidebar};
 use crate::pane::{Pane, PaneEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::workspace::{Workspace, WorkspaceRecord};
@@ -32,6 +32,7 @@ pub(crate) struct Screen {
     workspace: Entity<Workspace>,
     chats: HashMap<ChatId, OpenChat>,
     center_chats: Vec<ChatId>,
+    history: Vec<Vec<ChatId>>,
     focused_chat: Option<ChatId>,
     _sidebar_events: Subscription,
     _quit: Subscription,
@@ -63,6 +64,7 @@ impl Screen {
             workspace,
             chats: HashMap::new(),
             center_chats: Vec::new(),
+            history: Vec::new(),
             focused_chat: None,
             _sidebar_events: sidebar_events,
             _quit: quit,
@@ -118,6 +120,7 @@ impl Screen {
             return;
         };
         self.center_chats = vec![id];
+        self.history.clear();
         self.mount_center(window, cx);
         self.focused_chat = Some(id);
         chat.read(cx).focus_handle(cx).focus(window, cx);
@@ -153,10 +156,50 @@ impl Screen {
         {
             return;
         }
+        if self.center_chats != next && !self.center_chats.is_empty() {
+            self.history.push(self.center_chats.clone());
+        }
         self.center_chats = next;
         self.mount_center(window, cx);
         self.focused_chat = Some(branch);
         if let Some(open) = self.chats.get(&branch) {
+            open.chat.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(previous) = self.history.last().cloned() else {
+            return;
+        };
+        for id in self.center_chats.clone() {
+            if previous.contains(&id) {
+                continue;
+            }
+            let closable = self
+                .chats
+                .get(&id)
+                .is_none_or(|open| open.chat.read(cx).can_close());
+            if !closable {
+                window.push_notification(
+                    Notification::warning("Cannot switch branch while a response is running."),
+                    cx,
+                );
+                return;
+            }
+        }
+        for id in &previous {
+            if self.ensure_chat(*id, window, cx).is_none() {
+                return;
+            }
+        }
+        self.history.pop();
+        self.center_chats = previous;
+        self.mount_center(window, cx);
+        self.focused_chat = self.center_chats.last().copied();
+        if let Some(id) = self.focused_chat
+            && let Some(open) = self.chats.get(&id)
+        {
             open.chat.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -385,6 +428,7 @@ impl Screen {
         }
         self.chats.clear();
         self.center_chats.clear();
+        self.history.clear();
         self.focused_chat = None;
         let Some(id) = self.workspace.read(cx).main_chat() else {
             return;
@@ -404,8 +448,12 @@ impl Render for Screen {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::focus_chat))
+            .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::new_workspace))
-            .child(titlebar::render(self.is_sidebar_visible(cx)))
+            .child(titlebar::render(
+                self.is_sidebar_visible(cx),
+                !self.history.is_empty(),
+            ))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
     }
 }
