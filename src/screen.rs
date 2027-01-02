@@ -15,7 +15,6 @@ use gpui_kit::{
     },
     *,
 };
-use gpui_kit::base::Placement;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -32,6 +31,7 @@ pub(crate) struct Screen {
     sidebar: Entity<Sidebar>,
     workspace: Entity<Workspace>,
     chats: HashMap<ChatId, OpenChat>,
+    center_chats: Vec<ChatId>,
     focused_chat: Option<ChatId>,
     _sidebar_events: Subscription,
     _quit: Subscription,
@@ -62,6 +62,7 @@ impl Screen {
             sidebar,
             workspace,
             chats: HashMap::new(),
+            center_chats: Vec::new(),
             focused_chat: None,
             _sidebar_events: sidebar_events,
             _quit: quit,
@@ -110,31 +111,68 @@ impl Screen {
     pub(crate) fn open_chat_pane(
         &mut self,
         id: ChatId,
-        beside: Option<ChatId>,
-        placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(open) = self.chats.get(&id) {
-            let chat = open.chat.clone();
-            let pane = open.pane.clone();
-            if self.pane_is_mounted(&pane, cx) {
-                let panel = PanelId::from(pane.entity_id());
-                self.dock.update(cx, |dock, cx| {
-                    dock.select_panel(panel, window, cx);
-                });
-            } else {
-                self.mount_chat_pane(pane, beside, placement, window, cx);
-            }
-            self.focused_chat = Some(id);
-            chat.read(cx).focus_handle(cx).focus(window, cx);
-            cx.notify();
-            return;
-        }
-
-        let Some(path) = self.workspace.read(cx).path().map(ToOwned::to_owned) else {
+        let Some(chat) = self.ensure_chat(id, window, cx) else {
             return;
         };
+        self.center_chats = vec![id];
+        self.mount_center(window, cx);
+        self.focused_chat = Some(id);
+        chat.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_branch(
+        &mut self,
+        from: ChatId,
+        branch: ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = vec![from, branch];
+        for id in self.center_chats.clone() {
+            if next.contains(&id) {
+                continue;
+            }
+            let closable = self
+                .chats
+                .get(&id)
+                .is_none_or(|open| open.chat.read(cx).can_close());
+            if !closable {
+                window.push_notification(
+                    Notification::warning("Cannot switch branch while a response is running."),
+                    cx,
+                );
+                return;
+            }
+        }
+        if self.ensure_chat(from, window, cx).is_none()
+            || self.ensure_chat(branch, window, cx).is_none()
+        {
+            return;
+        }
+        self.center_chats = next;
+        self.mount_center(window, cx);
+        self.focused_chat = Some(branch);
+        if let Some(open) = self.chats.get(&branch) {
+            open.chat.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_chat(
+        &mut self,
+        id: ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Chat>> {
+        if let Some(open) = self.chats.get(&id) {
+            return Some(open.chat.clone());
+        }
+
+        let path = self.workspace.read(cx).path().map(ToOwned::to_owned)?;
         let conversation_path = storage::path(&path, id);
         let workspace = self.workspace.clone();
         let chat = cx.new(|cx| Chat::new(id, workspace, conversation_path, window, cx));
@@ -148,13 +186,9 @@ impl Screen {
             &chat,
             window,
             |screen, _, event: &ChatEvent, window, cx| match event {
-                ChatEvent::OpenBranch { chat, branch } => screen.open_chat_pane(
-                    *branch,
-                    Some(*chat),
-                    Placement::Right,
-                    window,
-                    cx,
-                ),
+                ChatEvent::OpenBranch { chat, branch } => {
+                    screen.open_branch(*chat, *branch, window, cx);
+                }
             },
         );
         let pane_events = cx.subscribe_in(
@@ -178,6 +212,7 @@ impl Screen {
                     screen.focused_chat = None;
                 }
                 screen.chats.remove(&id);
+                screen.center_chats.retain(|chat| *chat != id);
                 cx.notify();
             },
         );
@@ -185,48 +220,36 @@ impl Screen {
             id,
             OpenChat {
                 chat: chat.clone(),
-                pane: pane.clone(),
+                pane,
                 _focus_in: focus_in,
                 _events: events,
                 _pane_events: pane_events,
             },
         );
-        self.mount_chat_pane(pane, beside, placement, window, cx);
-        self.focused_chat = Some(id);
-        chat.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
+        Some(chat)
     }
 
-    fn mount_chat_pane(
-        &mut self,
-        pane: Entity<Pane<Chat>>,
-        beside: Option<ChatId>,
-        placement: Placement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = beside
-            .and_then(|id| self.chats.get(&id))
-            .and_then(|open| self.pane_node(&open.pane, cx))
-            .or_else(|| {
-                self.chats
-                    .values()
-                    .find_map(|open| self.pane_node(&open.pane, cx))
-            });
-
-        let Some(target) = target else {
-            let layout = DockLayout::tabs().panel_view(panel_handle(pane), cx);
-            self.dock
-                .update(cx, |dock, cx| dock.set_center(layout, window, cx));
-            return;
+    fn mount_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panes: Vec<_> = self
+            .center_chats
+            .iter()
+            .filter_map(|id| self.chats.get(id).map(|open| open.pane.clone()))
+            .collect();
+        let layout = match panes.as_slice() {
+            [] => return,
+            [pane] => DockLayout::tabs().panel_view(panel_handle(pane.clone()), cx),
+            [left, right, ..] => DockLayout::h_split()
+                .child(
+                    DockLayout::tabs().panel_view(panel_handle(left.clone()), cx),
+                    None,
+                )
+                .child(
+                    DockLayout::tabs().panel_view(panel_handle(right.clone()), cx),
+                    None,
+                ),
         };
-
-        let panel = PanelId::from(pane.entity_id());
-        let handle = panel_handle(pane);
-        self.dock.update(cx, |dock, cx| {
-            dock.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            dock.split_at(target, panel, placement, window, cx);
-        });
+        self.dock
+            .update(cx, |dock, cx| dock.set_center(layout, window, cx));
     }
 
     fn new_workspace(&mut self, _: &NewWorkspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -361,11 +384,12 @@ impl Screen {
             return;
         }
         self.chats.clear();
+        self.center_chats.clear();
         self.focused_chat = None;
         let Some(id) = self.workspace.read(cx).main_chat() else {
             return;
         };
-        self.open_chat_pane(id, None, Placement::Right, window, cx);
+        self.open_chat_pane(id, window, cx);
     }
 }
 
